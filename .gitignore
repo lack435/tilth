@@ -32,3 +32,8 @@ benchmark/results/*.md
 # Brand (petals) — pulled from the plotplot umbrella, kept local (never committed)
 .petalsrc
 .brand/
+
+# Cross-review binary (downloaded, see tools/cross-review/README.md) and agent worktrees
+/tools/cross-review/cross-review.exe
+/.claude/worktrees/
+/.claude/settings.local.json

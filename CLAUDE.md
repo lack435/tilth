@@ -109,6 +109,21 @@ which get the pedantic config. An inner attribute reaches only its own crate roo
 config sat in `lib.rs`, `src/main.rs`, `tests/oracle.rs` and `examples/*` were compiled but never
 linted. Add a new lint allow to the Cargo.toml table, not to `lib.rs`.
 
+## How changes land
+
+This is for the `lack435/tilth` fork. `/orchestrate` runs it with subagents; the rules hold either way.
+
+1. Work on a branch from `origin/main`, never on `main`.
+2. Run the gate, `py -3 tools/gate.py`, until it passes. Push and open a PR against the fork, not `jahala/tilth`.
+3. Have Codex review it through the `cross-review` MCP server until the review reports `converged`. Any later commit, including a merge from `main`, needs another review turn. A review by the same model doesn't count.
+4. Merge once CI has passed on the reviewed commit. The agent may do this without asking.
+
+Stop and ask the user when a review ends in `escalate`, `rebaseline` or a tool error, and for every release. The release commit is the one commit that goes straight to `main`.
+
+The repository is public. Never name or quote private repositories, their paths or their code in commits, PRs, issues or review instructions. Turn such a finding into a synthetic fixture first.
+
+Setup is in `tools/cross-review/README.md`.
+
 ## Version bumps
 
 Update version in **three** places: `Cargo.toml`, `npm/package.json`, and `Cargo.lock` (via `cargo update --workspace`, which relocks only `tilth` itself). Then tag `v<version>` on main. The release workflow builds with `--locked`, which refuses a lockfile whose recorded version disagrees with the manifest, so all three must agree. `version-check` compares all three against the tag and fails the release in one cheap job before the build matrix starts — it names the file and the fix. Verify with `cargo build --release --locked` before tagging.
