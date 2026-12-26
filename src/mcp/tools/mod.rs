@@ -95,8 +95,10 @@ pub(super) fn resolve_scope(
     // apply the require-root discipline to a value the caller never passed.
     if scope_arg.is_none() {
         let resolved = raw.canonicalize().unwrap_or(raw);
-        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        if resolved == cwd {
+        // Both sides canonical: on Windows `canonicalize` adds a `\\?\` prefix that
+        // `current_dir` does not have, so comparing the two directly never matched there.
+        let cwd = std::env::current_dir().and_then(|d| d.canonicalize());
+        if cwd.is_ok_and(|c| c == resolved) {
             return Ok(".".into());
         }
         return Ok(resolved);
@@ -309,10 +311,19 @@ mod tests {
         );
     }
 
+    /// `unix` as an absolute path on this platform: Windows needs a drive for that.
+    fn absolute(unix: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{unix}")
+        } else {
+            unix.to_string()
+        }
+    }
+
     #[test]
     fn resolve_scope_missing_scope_no_root_errors() {
         // Same refusal with no root available — there was never a safe fallback here.
-        let args = serde_json::json!({ "scope": "/nonexistent/directory/zzz" });
+        let args = serde_json::json!({ "scope": absolute("/nonexistent/directory/zzz") });
         let err = resolve_scope(&args, None).unwrap_err();
         assert!(
             err.contains("/nonexistent/directory/zzz") && err.contains("does not exist"),
@@ -357,8 +368,8 @@ mod tests {
         // Absolute paths must be used as-is regardless of root.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let abs = std::path::Path::new("/tmp/other/file.rs");
-        let result = resolve_read_path(abs, Some(root)).unwrap();
+        let abs = PathBuf::from(absolute("/tmp/other/file.rs"));
+        let result = resolve_read_path(&abs, Some(root)).unwrap();
         assert_eq!(result, abs);
     }
 
@@ -408,9 +419,9 @@ mod tests {
         // A path like "../../y" with root "/x" produces "/x/../../y", not "/y".
         // This pins the current behavior so any future traversal normalization is
         // a deliberate, reviewed change — not an accidental side-effect.
-        let root = std::path::Path::new("/x");
+        let root = PathBuf::from(absolute("/x"));
         let raw = std::path::Path::new("../../y");
-        let result = anchor_path(raw, Some(root), "path").unwrap();
-        assert_eq!(result, std::path::PathBuf::from("/x/../../y"));
+        let result = anchor_path(raw, Some(&root), "path").unwrap();
+        assert_eq!(result, PathBuf::from(absolute("/x/../../y")));
     }
 }
