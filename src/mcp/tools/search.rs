@@ -164,19 +164,17 @@ pub(in crate::mcp) fn tool_search(
             }
             out
         }),
-        "regex" => {
-            let result =
-                crate::search::content::search(query, &scope, true, context, glob, false, case)
-                    .map_err(|e| e.to_string())?;
-            crate::search::format_raw_result(&result, cache).map(|mut out| {
-                if result.total_found == 0 {
-                    if let Some(hint) = multiterm_zero_hint(query) {
-                        out.push_str(&hint);
-                    }
+        "regex" => crate::search::search_regex_expanded_counted(
+            query, &scope, cache, session, expand, context, glob, false, budget, case,
+        )
+        .map(|(mut out, total)| {
+            if total == 0 {
+                if let Some(hint) = multiterm_zero_hint(query) {
+                    out.push_str(&hint);
                 }
-                out
-            })
-        }
+            }
+            out
+        }),
         "callers" => {
             let targets = split_symbol_list(query);
             match targets.len() {
@@ -583,8 +581,8 @@ mod tests {
         );
     }
 
-    /// The same false-zero note must ride the `kind:regex` arm, which runs through a
-    /// different code path (`content::search` + `format_raw_result`) than content.
+    /// The same false-zero note must ride the `kind:regex` arm, which has its own entry
+    /// point (`search_regex_expanded_counted`) and match arm.
     #[test]
     fn regex_comma_query_zero_result_emits_multiterm_hint() {
         let tmp = tempfile::tempdir().unwrap();
@@ -606,6 +604,185 @@ mod tests {
             out.contains("multi-term") && out.contains("2 separate terms"),
             "regex zero comma-query must carry the multi-term hint: {out}"
         );
+    }
+
+    /// Write a C++ file of 50+ lines whose class body holds `needles` as `(line, text)`.
+    fn write_long_class(path: &std::path::Path, needles: &[(usize, &str)]) {
+        let mut lines: Vec<String> = (1..=82).map(|i| format!("\t\tFill({i});")).collect();
+        lines[0] = "class FSampleTool".into();
+        lines[1] = "{".into();
+        lines[2] = "\tvoid BuildInputSchema()".into();
+        lines[3] = "\t{".into();
+        lines[80] = "\t}".into();
+        lines[81] = "};".into();
+        for (line, text) in needles {
+            lines[line - 1] = format!("\t\t{text}");
+        }
+        // Past the whole-file expansion threshold, so an expansion is a real ±10 window.
+        lines.extend((0..400).map(|i| format!("// trailing filler line number {i}")));
+        std::fs::write(path, lines.join("\n")).unwrap();
+    }
+
+    fn run_search(dir: &std::path::Path, extra: &serde_json::Value) -> String {
+        let mut args = serde_json::json!({ "scope": dir.to_str().unwrap() });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        let cache = OutlineCache::new();
+        let session = Session::new();
+        let bloom = std::sync::Arc::new(BloomFilterCache::new());
+        tool_search(&args, &cache, &session, &bloom).unwrap()
+    }
+
+    /// #150: the regex arm hardcoded `expand` to 0, so a caller needed one read per match.
+    #[test]
+    fn regex_honours_expand_like_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_long_class(
+            &tmp.path().join("SampleTool.cpp"),
+            &[(58, "Use(WidgetReloadMode.Silent);")],
+        );
+
+        let regex = run_search(
+            tmp.path(),
+            &serde_json::json!({"query": r"WidgetReloadMode\.\w+", "kind": "regex", "expand": 5}),
+        );
+        let content = run_search(
+            tmp.path(),
+            &serde_json::json!({"query": "WidgetReloadMode.Silent", "kind": "content", "expand": 5}),
+        );
+
+        for out in [&regex, &content] {
+            assert!(out.contains("SampleTool.cpp:48-68"), "no window: {out}");
+            assert_eq!(
+                out.matches("Use(WidgetReloadMode.Silent)").count(),
+                1,
+                "{out}"
+            );
+        }
+    }
+
+    /// #150: `budget` must reach value-based allocation, and that allocation must give up
+    /// context before it gives up a match's location.
+    #[test]
+    fn small_budget_drops_context_before_locations() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a.cpp", "b.cpp", "c.cpp"] {
+            write_long_class(&tmp.path().join(name), &[(58, "Use(NeedleMode.Silent);")]);
+        }
+        for kind in ["content", "regex"] {
+            let out = run_search(
+                tmp.path(),
+                &serde_json::json!({
+                    "query": "NeedleMode", "kind": kind, "expand": 3, "budget": 300
+                }),
+            );
+            assert!(out.contains("shortened to fit budget"), "{kind}: {out}");
+            for name in ["a.cpp:58", "b.cpp:58", "c.cpp:58"] {
+                assert!(out.contains(name), "{kind}: lost {name}: {out}");
+            }
+        }
+    }
+
+    /// A group whose lines do not fit falls back to its line list.
+    #[test]
+    fn small_budget_keeps_group_locations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = format!("Use(NeedleMode, \"{}\");", "pad ".repeat(25));
+        let needles: Vec<(usize, &str)> = (20..30).map(|l| (l, text.as_str())).collect();
+        write_long_class(&tmp.path().join("a.cpp"), &needles);
+        for kind in ["content", "regex"] {
+            let out = run_search(
+                tmp.path(),
+                &serde_json::json!({"query": "NeedleMode", "kind": kind, "budget": 200}),
+            );
+            assert!(out.contains("a.cpp:20-29 [10 usages"), "{kind}: {out}");
+        }
+    }
+
+    /// One huge line must not push its own match out of the output.
+    #[test]
+    fn huge_matching_line_is_cut_not_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = format!("Use(NeedleMode, \"{}\");", "é".repeat(100_000));
+        write_long_class(&tmp.path().join("a.cpp"), &[(58, &text)]);
+        for kind in ["content", "regex"] {
+            for expand in [0, 2] {
+                let out = run_search(
+                    tmp.path(),
+                    &serde_json::json!({"query": "NeedleMode", "kind": kind, "expand": expand}),
+                );
+                assert!(out.contains("a.cpp:58"), "{kind} {expand}: {out}");
+                assert!(out.contains("Use(NeedleMode"), "{kind} {expand}: {out}");
+                assert!(out.contains("more chars)"), "{kind} {expand}: {out}");
+            }
+        }
+    }
+
+    /// #150: past the `expand` limit a match in a 50+ line file rendered only its outline.
+    #[test]
+    fn unexpanded_matches_show_their_own_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            write_long_class(
+                &tmp.path().join(format!("{name}.cpp")),
+                &[(58, &format!("Use(NeedleMode.In_{name});"))],
+            );
+        }
+        for kind in ["content", "regex"] {
+            for expand in [0, 1] {
+                let out = run_search(
+                    tmp.path(),
+                    &serde_json::json!({"query": "NeedleMode", "kind": kind, "expand": expand}),
+                );
+                for name in ["a", "b", "c"] {
+                    let line = format!("Use(NeedleMode.In_{name});");
+                    assert_eq!(
+                        out.matches(&line).count(),
+                        1,
+                        "{kind} expand={expand}: {line} must appear once: {out}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An expansion that cannot be read as UTF-8 must still leave the matching line behind.
+    #[test]
+    fn failed_expansion_still_shows_the_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("latin1.cpp");
+        write_long_class(&path, &[(58, "Use(NeedleMode.Silent);")]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"\n// caf\xe9\n");
+        std::fs::write(&path, bytes).unwrap();
+        let out = run_search(
+            tmp.path(),
+            &serde_json::json!({"query": "NeedleMode", "kind": "regex", "expand": 1}),
+        );
+        assert!(out.contains("Use(NeedleMode.Silent);"), "{out}");
+    }
+
+    /// #150: usages collapsed into one entry had the same gap — line numbers, no text.
+    #[test]
+    fn grouped_usages_show_every_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_long_class(
+            &tmp.path().join("SampleTool.cpp"),
+            &[
+                (20, "Use(NeedleMode.First);"),
+                (58, "Use(NeedleMode.Second);"),
+            ],
+        );
+        for kind in ["content", "regex"] {
+            let out = run_search(
+                tmp.path(),
+                &serde_json::json!({"query": "NeedleMode", "kind": kind}),
+            );
+            assert!(out.contains("[2 usages"), "expected a group: {out}");
+            assert!(out.contains("Use(NeedleMode.First);"), "{kind}: {out}");
+            assert!(out.contains("Use(NeedleMode.Second);"), "{kind}: {out}");
+        }
     }
 
     #[test]

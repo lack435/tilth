@@ -50,22 +50,37 @@ pub(crate) fn select_within_budget(items: &[(i64, u64)], budget: u64) -> Vec<boo
     keep
 }
 
+/// One rendered match entry within the assembled output.
+pub(crate) struct Block {
+    pub value: i64,
+    /// Byte range of the entry in the body.
+    pub start: usize,
+    pub end: usize,
+    /// A smaller rendering that still says where the match is, used when the full one does
+    /// not fit. `None` when the entry has no smaller form: it is then kept or dropped whole.
+    pub compact: Option<String>,
+}
+
+/// Tokens held back from the blocks for the omission notes and the caller's token footer.
+/// Without it those lines push the result back over budget, and `budget::apply`'s position
+/// cut then removes the last entry this selection chose to keep.
+const NOTE_RESERVE_TOKENS: u64 = 50;
+
 /// Fit assembled search output to `budget_tokens`, keeping the highest-value
-/// match blocks. `blocks` are `(value, byte_start, byte_end)` for each match
-/// block within `body`, in ascending `byte_start` order with no overlap; every
+/// match blocks. `blocks` are in ascending `start` order with no overlap; every
 /// other byte is structural (headers, facet labels, hidden-tails) and always
 /// kept.
+///
+/// Every block is first placed in its smallest form, then upgraded to its full
+/// form in value order while budget remains, so a match loses its context before
+/// any match loses its location.
 ///
 /// When `body` is already within budget it is returned UNCHANGED (byte-identical
 /// to the streamed output). Over budget, the lowest-value blocks are dropped
 /// (not the trailing ones), so the most relevant matches survive whichever facet
 /// they landed in. Byte ranges come from `String::len()` snapshots taken during
 /// assembly, so every slice lands on a char boundary.
-pub(crate) fn fit_to_budget(
-    body: &str,
-    blocks: &[(i64, usize, usize)],
-    budget_tokens: u64,
-) -> String {
+pub(crate) fn fit_to_budget(body: &str, blocks: &[Block], budget_tokens: u64) -> String {
     // Invariant the slicing below relies on: blocks are ascending, non-overlapping,
     // within `body`, and on char boundaries. They come from `String::len()`
     // snapshots taken during assembly; assert it in debug so a future regression in
@@ -74,7 +89,7 @@ pub(crate) fn fit_to_budget(
     #[cfg(debug_assertions)]
     {
         let mut prev_end = 0usize;
-        for &(_, start, end) in blocks {
+        for &Block { start, end, .. } in blocks {
             debug_assert!(start >= prev_end, "blocks overlap or are out of order");
             debug_assert!(end >= start, "block end precedes start");
             debug_assert!(end <= body.len(), "block end exceeds body length");
@@ -93,39 +108,74 @@ pub(crate) fn fit_to_budget(
 
     // Structural bytes (everything outside a block) are always kept; the value
     // selection only spends the budget left after reserving them.
-    let block_bytes: usize = blocks.iter().map(|&(_, s, e)| e.saturating_sub(s)).sum();
+    let block_bytes: usize = blocks.iter().map(|b| b.end.saturating_sub(b.start)).sum();
     let structural_tokens = estimate_tokens(body.len().saturating_sub(block_bytes) as u64);
 
-    // If structural bytes alone already meet or exceed the budget, value selection
-    // can't help: every block would be dropped, leaving a still-over-budget string
-    // plus a misleading "lower-value omitted" note. Hand the whole body back and
-    // let `budget::apply`'s position cut handle it.
-    if structural_tokens >= budget_tokens {
+    // If structural bytes (plus the notes) already meet or exceed the budget, value
+    // selection can't help: every block would be dropped, leaving a misleading
+    // "lower-value omitted" note. Hand the whole body back and let `budget::apply`'s
+    // position cut handle it.
+    let reserved_tokens = structural_tokens.saturating_add(NOTE_RESERVE_TOKENS);
+    if reserved_tokens >= budget_tokens {
         return body.to_string();
     }
 
-    let block_budget = budget_tokens.saturating_sub(structural_tokens);
+    let block_budget = budget_tokens - reserved_tokens;
 
+    let full_cost = |b: &Block| estimate_tokens(b.end.saturating_sub(b.start) as u64);
     let items: Vec<(i64, u64)> = blocks
         .iter()
-        .map(|&(v, s, e)| (v, estimate_tokens(e.saturating_sub(s) as u64)))
+        .map(|b| {
+            let full = full_cost(b);
+            let smallest = b
+                .compact
+                .as_ref()
+                .map_or(full, |c| full.min(estimate_tokens(c.len() as u64)));
+            (b.value, smallest)
+        })
         .collect();
     let keep = select_within_budget(&items, block_budget);
+
+    // Spend what is left on full renderings, highest value first.
+    let mut remaining = block_budget;
+    for (i, &(_, cost)) in items.iter().enumerate() {
+        if keep[i] {
+            remaining = remaining.saturating_sub(cost);
+        }
+    }
+    let mut full = vec![false; blocks.len()];
+    let mut order: Vec<usize> = (0..blocks.len()).filter(|&i| keep[i]).collect();
+    order.sort_by(|&a, &b| items[b].0.cmp(&items[a].0).then(a.cmp(&b)));
+    for i in order {
+        let extra = full_cost(&blocks[i]) - items[i].1;
+        if extra <= remaining {
+            full[i] = true;
+            remaining -= extra;
+        }
+    }
 
     let mut out = String::with_capacity(body.len());
     let mut cursor = 0usize;
     let mut dropped = 0usize;
-    for (i, &(_, start, end)) in blocks.iter().enumerate() {
-        out.push_str(&body[cursor..start]); // structural gap before this block
-        if keep[i] {
-            out.push_str(&body[start..end]);
-        } else {
-            dropped += 1;
+    let mut shortened = 0usize;
+    for (i, block) in blocks.iter().enumerate() {
+        out.push_str(&body[cursor..block.start]); // structural gap before this block
+        match &block.compact {
+            _ if !keep[i] => dropped += 1,
+            Some(compact) if !full[i] => {
+                out.push_str(compact);
+                shortened += 1;
+            }
+            _ => out.push_str(&body[block.start..block.end]),
         }
-        cursor = end;
+        cursor = block.end;
     }
     out.push_str(&body[cursor..]); // trailing structural bytes
 
+    if shortened > 0 {
+        let noun = if shortened == 1 { "entry" } else { "entries" };
+        let _ = write!(out, "\n\n... {shortened} {noun} shortened to fit budget");
+    }
     if dropped > 0 {
         let _ = write!(
             out,
@@ -138,6 +188,15 @@ pub(crate) fn fit_to_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn whole(value: i64, start: usize, end: usize) -> Block {
+        Block {
+            value,
+            start,
+            end,
+            compact: None,
+        }
+    }
 
     #[test]
     fn keeps_all_when_under_budget() {
@@ -195,26 +254,26 @@ mod tests {
     #[test]
     fn fit_to_budget_under_budget_is_byte_identical() {
         let body = "HEADER\n## a\nbody-a\n## b\nbody-b".to_string();
-        let blocks = [(1i64, 7, 20), (2i64, 20, body.len())];
+        let blocks = [whole(1, 7, 20), whole(2, 20, body.len())];
         assert_eq!(fit_to_budget(&body, &blocks, 100_000), body);
     }
 
     #[test]
     fn fit_to_budget_drops_low_value_keeps_high_and_structural() {
-        // HEADER (structural) + two ~200-byte blocks. Budget fits structural +
+        // HEADER (structural) + two ~800-byte blocks. Budget fits structural +
         // one block only → the high-value one survives, the low-value one drops.
-        let high = "AAAA".repeat(50);
-        let low = "BBBB".repeat(50);
+        let high = "AAAA".repeat(200);
+        let low = "BBBB".repeat(200);
         let body = format!("HEADER\n{high}\n{low}");
         let a_start = body.find(&high).unwrap();
         let a_end = a_start + high.len();
         let b_start = body.find(&low).unwrap();
         let b_end = b_start + low.len();
-        let blocks = [(10i64, a_start, a_end), (1i64, b_start, b_end)];
+        let blocks = [whole(10, a_start, a_end), whole(1, b_start, b_end)];
 
-        // body ~408 bytes (~102 tokens); structural ~8 bytes (~2 tokens); each
-        // block ~50 tokens. Budget 55 → fits structural + one block.
-        let out = fit_to_budget(&body, &blocks, 55);
+        // body ~1608 bytes (~402 tokens); structural ~8 bytes (~2 tokens); each
+        // block ~200 tokens. Budget 205 + the note reserve → fits structural + one block.
+        let out = fit_to_budget(&body, &blocks, 205 + NOTE_RESERVE_TOKENS);
         assert!(
             out.starts_with("HEADER"),
             "structural header must survive: {out}"
@@ -239,7 +298,7 @@ mod tests {
         let header = "H".repeat(400); // ~100 tokens of structural bytes
         let body = format!("{header}## x\nbody-x");
         let blk_start = body.find("body-x").unwrap();
-        let blocks = [(1i64, blk_start, body.len())];
+        let blocks = [whole(1, blk_start, body.len())];
         // Budget 10 tokens « structural ~100 tokens.
         let out = fit_to_budget(&body, &blocks, 10);
         assert_eq!(
@@ -250,5 +309,29 @@ mod tests {
             !out.contains("omitted"),
             "no misleading omitted note when nothing was value-dropped: {out}"
         );
+    }
+
+    /// Every location survives before any block gets its full form, and the leftover goes to
+    /// the highest-value block.
+    #[test]
+    fn fit_to_budget_shortens_before_dropping() {
+        let (a, b) = ("A".repeat(400), "B".repeat(400));
+        let body = format!("H\n{a}{b}");
+        let compact = |t: &str| Some(t.to_string());
+        let blocks = [
+            Block {
+                compact: compact("a-loc"),
+                ..whole(1, 2, 402)
+            },
+            Block {
+                compact: compact("b-loc"),
+                ..whole(5, 402, 802)
+            },
+        ];
+        let out = fit_to_budget(&body, &blocks, 110 + NOTE_RESERVE_TOKENS);
+        assert!(out.contains("a-loc") && out.contains(&b), "{out}");
+        assert!(out.contains("1 entry shortened"), "{out}");
+        assert!(!out.contains("omitted"), "{out}");
+        assert!(estimate_tokens(out.len() as u64) <= 110 + NOTE_RESERVE_TOKENS);
     }
 }

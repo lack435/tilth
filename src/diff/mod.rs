@@ -1928,11 +1928,11 @@ mod tests {
     }
 
     fn files_of(m: Option<ScopeMatch>) -> Vec<usize> {
-        m.map(|m| m.files).unwrap_or_default()
+        m.map_or_default(|m| m.files)
     }
 
     fn under_of(m: Option<ScopeMatch>) -> Vec<usize> {
-        m.map(|m| m.under).unwrap_or_default()
+        m.map_or_default(|m| m.under)
     }
 
     #[test]

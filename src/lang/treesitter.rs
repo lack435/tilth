@@ -2905,10 +2905,7 @@ mod tests {
             let mut children = Vec::new();
             if cursor.goto_first_child() {
                 loop {
-                    let field = cursor
-                        .field_name()
-                        .map(|f| format!("{f}:"))
-                        .unwrap_or_default();
+                    let field = cursor.field_name().map_or_default(|f| format!("{f}:"));
                     children.push(format!("{field}{}", cursor.node().kind()));
                     if !cursor.goto_next_sibling() {
                         break;
