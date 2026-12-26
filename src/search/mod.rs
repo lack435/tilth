@@ -456,7 +456,7 @@ pub fn search_multi_symbol_expanded(
             result.definitions,
             result.usages,
         );
-        let mut segments: Vec<(i64, usize, usize)> = Vec::new();
+        let mut segments: Vec<alloc::Block> = Vec::new();
         format_matches(
             &result.matches,
             &result.scope,
@@ -568,9 +568,31 @@ pub fn search_regex_expanded(
     budget: Option<u64>,
     case: crate::types::CaseMode,
 ) -> Result<String, TilthError> {
+    search_regex_expanded_counted(
+        pattern, scope, cache, session, expand, context, glob, full, budget, case,
+    )
+    .map(|(out, _)| out)
+}
+
+/// Like [`search_regex_expanded`], but also returns the total match count, for the same
+/// reason as [`search_content_expanded_counted`].
+pub fn search_regex_expanded_counted(
+    pattern: &str,
+    scope: &Path,
+    cache: &OutlineCache,
+    session: &Session,
+    expand: usize,
+    context: Option<&Path>,
+    glob: Option<&str>,
+    full: bool,
+    budget: Option<u64>,
+    case: crate::types::CaseMode,
+) -> Result<(String, usize), TilthError> {
     let result = content::search(pattern, scope, true, context, glob, full, case)?;
+    let total = result.total_found;
     let bloom = crate::index::bloom::BloomFilterCache::new();
-    format_search_result(&result, cache, Some(session), &bloom, expand, budget)
+    let out = format_search_result(&result, cache, Some(session), &bloom, expand, budget)?;
+    Ok((out, total))
 }
 
 /// Raw symbol search — returns structured result for programmatic inspection.
@@ -655,7 +677,7 @@ fn format_matches(
     expand_remaining: &mut usize,
     expanded_files: &mut HashSet<PathBuf>,
     out: &mut String,
-    segments: &mut Vec<(i64, usize, usize)>,
+    segments: &mut Vec<alloc::Block>,
 ) {
     // Every rendered entry goes through here, so this is where scope annotations get
     // resolved — see `warm_match_labels`.
@@ -675,6 +697,7 @@ fn format_matches(
         if group.len() == 1 {
             // Single match — format as before
             let start = out.len();
+            let expand_before = *expand_remaining;
             format_single_match(
                 group[0],
                 scope,
@@ -686,17 +709,47 @@ fn format_matches(
                 multi_file,
                 out,
             );
-            segments.push((i64::from(group[0].def_weight), start, out.len()));
+            // An expanded usage can fall back to the entry it would have had without
+            // expansion. Definitions stay whole: their body is what was asked for.
+            let is_usage = !group[0].is_definition && group[0].impl_target.is_none();
+            let compact = (is_usage && *expand_remaining < expand_before).then(|| {
+                let mut s = String::new();
+                format_single_match(
+                    group[0],
+                    scope,
+                    cache,
+                    session,
+                    bloom,
+                    &mut 0,
+                    expanded_files,
+                    multi_file,
+                    &mut s,
+                );
+                s
+            });
+            segments.push(alloc::Block {
+                value: i64::from(group[0].def_weight),
+                start,
+                end: out.len(),
+                compact,
+            });
         } else {
             // Multiple usages collapsed into one entry
             let start = out.len();
-            format_grouped_usages(group, scope, cache, out);
+            format_grouped_usages(group, scope, cache, true, out);
+            let mut compact = String::new();
+            format_grouped_usages(group, scope, cache, false, &mut compact);
             let value = group
                 .iter()
                 .map(|m| i64::from(m.def_weight))
                 .max()
                 .unwrap_or(0);
-            segments.push((value, start, out.len()));
+            segments.push(alloc::Block {
+                value,
+                start,
+                end: out.len(),
+                compact: Some(compact),
+            });
         }
     }
 }
@@ -785,8 +838,37 @@ fn group_matches<'a>(matches: &'a [Match], cache: &OutlineCache) -> Vec<Vec<&'a 
     groups
 }
 
-/// Format a group of usages collapsed into a single entry.
-fn format_grouped_usages(group: &[&Match], scope: &Path, cache: &OutlineCache, out: &mut String) {
+/// Longest matching line printed in full, in characters. Embedded data and generated code
+/// can put hundreds of KB on one line, enough for a single match to exceed the whole budget.
+const MATCH_LINE_MAX_CHARS: usize = 500;
+
+/// Cut `line` to `MATCH_LINE_MAX_CHARS`, saying how much was cut.
+fn cap_line(line: &str) -> std::borrow::Cow<'_, str> {
+    match line.char_indices().nth(MATCH_LINE_MAX_CHARS) {
+        None => line.into(),
+        Some((cut, _)) => format!(
+            "{}… ({} more chars)",
+            &line[..cut],
+            line[cut..].chars().count()
+        )
+        .into(),
+    }
+}
+
+/// Print the matching line itself: `-> [58]   text`.
+fn write_match_line(out: &mut String, m: &Match) {
+    let _ = write!(out, "\n-> [{}]   {}", m.line, cap_line(&m.text));
+}
+
+/// Format a group of usages collapsed into a single entry. `show_lines: false` gives the
+/// compact form, with line numbers but not the text of each line.
+fn format_grouped_usages(
+    group: &[&Match],
+    scope: &Path,
+    cache: &OutlineCache,
+    show_lines: bool,
+    out: &mut String,
+) {
     let first = group[0];
     let path_str = rel(&first.path, scope);
 
@@ -801,6 +883,12 @@ fn format_grouped_usages(group: &[&Match], scope: &Path, cache: &OutlineCache, o
         let _ = write!(out, " in {label}");
     }
     out.push(']');
+
+    if show_lines {
+        for m in group {
+            write_match_line(out, m);
+        }
+    }
 
     // Show outline context once for the group
     if let Some(context) = outline_context_for_match(&first.path, first.line, cache) {
@@ -965,14 +1053,20 @@ fn format_single_match(
         *expand_remaining > 0 && !deduped && !(multi_file && expanded_files.contains(&m.path));
 
     // Skip outline for small files — the expanded code speaks for itself
-    if m.file_lines < 50 {
-        if !fence_will_follow {
-            let _ = write!(out, "\n-> [{}]   {}", m.line, m.text);
-        }
-    } else if let Some(context) = outline_context_for_match(&m.path, m.line, cache) {
+    let outline_context = if m.file_lines < 50 {
+        None
+    } else {
+        outline_context_for_match(&m.path, m.line, cache)
+    };
+    // The outline entry already carries a definition's signature, but for a usage it only
+    // names the enclosing symbol, so the matching line has to be printed as well (#150).
+    let outline_shows_match =
+        outline_context.is_some() && (m.is_definition || m.impl_target.is_some());
+    if !fence_will_follow && !outline_shows_match {
+        write_match_line(out, m);
+    }
+    if let Some(context) = outline_context {
         out.push_str(&context);
-    } else if !fence_will_follow {
-        let _ = write!(out, "\n-> [{}]   {}", m.line, m.text);
     }
 
     if *expand_remaining > 0 {
@@ -1168,6 +1262,9 @@ fn format_single_match(
 
                     *expand_remaining -= 1;
                     expanded_files.insert(m.path.clone());
+                } else {
+                    // The promised fence never came (e.g. a file that is not valid UTF-8).
+                    write_match_line(out, m);
                 }
             }
         }
@@ -1370,7 +1467,7 @@ fn format_search_result(
     let mut out = header;
     let mut expand_remaining = expand;
     let mut expanded_files = HashSet::new();
-    let mut segments: Vec<(i64, usize, usize)> = Vec::new();
+    let mut segments: Vec<alloc::Block> = Vec::new();
 
     // File-level retrieval: when a file basename matches the query exactly,
     // prepend a compact outline so the agent gets file-level context first.
@@ -1457,7 +1554,7 @@ fn format_search_result(
                     "\n  {}:{} — {}",
                     rel(&m.path, &result.scope),
                     m.line,
-                    m.text.trim()
+                    cap_line(m.text.trim())
                 );
             }
             write_hidden_tail(&mut out, faceted.tests.len(), totals.tests, "tests");
@@ -3932,7 +4029,7 @@ mod tests {
         let group: Vec<&Match> = vec![&m1, &m2, &m3];
         let cache = OutlineCache::new();
         let mut out = String::new();
-        format_grouped_usages(&group, tmp.path(), &cache, &mut out);
+        format_grouped_usages(&group, tmp.path(), &cache, true, &mut out);
 
         assert!(
             out.starts_with("\n\n### "),
@@ -3973,7 +4070,7 @@ mod tests {
         let cache = OutlineCache::new();
         let bloom = BloomFilterCache::new();
         let mut out = String::from("HEADER");
-        let mut segments: Vec<(i64, usize, usize)> = Vec::new();
+        let mut segments: Vec<alloc::Block> = Vec::new();
         let mut expand_remaining = 0usize;
         let mut expanded_files = HashSet::new();
 
@@ -3993,13 +4090,13 @@ mod tests {
         assert_eq!(segments.len(), 3, "expected one segment per match");
 
         // Values must match def_weight casts.
-        assert_eq!(segments[0].0, 30i64);
-        assert_eq!(segments[1].0, 10i64);
-        assert_eq!(segments[2].0, 50i64);
+        assert_eq!(segments[0].value, 30i64);
+        assert_eq!(segments[1].value, 10i64);
+        assert_eq!(segments[2].value, 50i64);
 
         // Ranges must be valid, non-empty, and non-overlapping.
         let mut cursor = "HEADER".len();
-        for (i, &(_, start, end)) in segments.iter().enumerate() {
+        for (i, &alloc::Block { start, end, .. }) in segments.iter().enumerate() {
             assert!(start >= cursor, "segment {i} start < cursor");
             assert!(end > start, "segment {i} is empty");
             assert!(end <= out.len(), "segment {i} end out of bounds");
@@ -4347,7 +4444,7 @@ mod tests {
     /// explicit budget, the positional tail-cut (`budget::apply`) keeps
     /// whatever rendered first (the low-value usage) and severs the
     /// definition; value-based selection (`fit_to_budget`) keeps the
-    /// definition (highest value) and drops the usage instead.
+    /// definition (highest value) whole and shortens the usage instead.
     #[test]
     fn search_symbol_expanded_threads_real_budget_into_value_selection() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4360,8 +4457,8 @@ mod tests {
         // definition's own boosts (def_weight*10 + definition_name_boost) so
         // this usage renders FIRST in the linear (<=5 match) format path.
         // Padded with filler lines so its expanded block is large enough that
-        // budget 400 must drop ONE of the two blocks — proving which one a
-        // real budget drops (positional: whichever renders last; value-based:
+        // budget 400 must cut ONE of the two blocks — proving which one a
+        // real budget cuts (positional: whichever renders last; value-based:
         // the lower-value one, regardless of render order).
         let mut usage_body = String::from("fn calls_it() {\n    budget_probe_target();\n");
         for i in 0..60 {
@@ -4394,8 +4491,10 @@ mod tests {
              definition) even though it rendered last: {out}"
         );
         assert!(
-            out.contains("lower-value match(es) omitted to fit budget"),
-            "must show fit_to_budget's value-based omission marker, not \
+            out.contains("1 entry shortened to fit budget")
+                && out.contains("budget_probe_target.rs:2 [usage")
+                && !out.contains("filler_30"),
+            "must shorten the usage through fit_to_budget, not \
              budget::apply's positional \"... truncated\" marker: {out}"
         );
         assert!(
