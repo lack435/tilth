@@ -854,7 +854,13 @@ fn render(surface: &Surface, root: &Path) -> String {
     // slashes on both, and on Linux its `a/`/`b/` convention also strips the leading `/`, so
     // `/tmp/.tmpXXX` comes back as `tmp/.tmpXXX` (that one passed on Windows but failed CI). The
     // verbatim `\\?\` and doubled-backslash forms are older Windows spellings, kept as no-ops.
+    //
+    // The canonical path goes first: it differs from `s` where the temp dir is reached by a Windows
+    // 8.3 short name, as on GitHub's runner (`RUNNER~1`), or through a symlink.
+    let canonical = root.canonicalize().unwrap().to_string_lossy().to_string();
     let out = out
+        .replace(&canonical, "<ROOT>")
+        .replace(canonical.trim_start_matches(r"\\?\"), "<ROOT>")
         .replace(&format!("\\\\?\\{s}"), "<ROOT>")
         .replace(&s.replace('\\', "\\\\"), "<ROOT>")
         .replace(&s, "<ROOT>")
