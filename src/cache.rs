@@ -473,8 +473,8 @@ fn evict_to_budget<V>(
 /// `usize::MAX` and permanently disable caching. Lifted from `BloomFilterCache::sub_bytes`,
 /// which exists for the same reason.
 fn sub_bytes(total: &AtomicUsize, amount: usize) {
-    let _ = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
-        Some(b.saturating_sub(amount))
+    total.update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+        b.saturating_sub(amount)
     });
 }
 

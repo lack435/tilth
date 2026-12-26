@@ -978,9 +978,8 @@ impl BloomFilterCache {
     /// `saturating_sub`, so an accounting slip can never wrap the counter to `usize::MAX` and
     /// permanently disable caching.
     fn sub_bytes(&self, amount: usize) {
-        let _ = self
-            .bytes
-            .fetch_update(Relaxed, Relaxed, |b| Some(b.saturating_sub(amount)));
+        self.bytes
+            .update(Relaxed, Relaxed, |b| b.saturating_sub(amount));
     }
 }
 
@@ -2556,13 +2555,13 @@ mod tests {
     #[test]
     fn test_identifier_extraction_empty() {
         let idents: Vec<&str> = extract_identifiers("", Some(Lang::Rust)).collect();
-        assert!(idents.is_empty());
+        assert_eq!(idents, [""; 0]);
     }
 
     #[test]
     fn test_identifier_extraction_no_identifiers() {
         let idents: Vec<&str> = extract_identifiers("123 + 456 = 789", Some(Lang::Rust)).collect();
-        assert!(idents.is_empty());
+        assert_eq!(idents, [""; 0]);
     }
 
     #[test]

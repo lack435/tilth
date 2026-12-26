@@ -999,8 +999,7 @@ fn parse_cargo_toml(root: &Path) -> Result<ManifestInfo, String> {
     let (deps, dep_total) = cap_deps(
         parsed
             .dependencies
-            .map(|d| d.into_iter().map(|(k, _)| k).collect())
-            .unwrap_or_default(),
+            .map_or_default(|d| d.into_iter().map(|(k, _)| k).collect()),
     );
     Ok(ManifestInfo {
         name,
@@ -1029,8 +1028,7 @@ fn parse_package_json(root: &Path) -> Result<ManifestInfo, String> {
     let (deps, dep_total) = cap_deps(
         parsed
             .dependencies
-            .map(|d| d.into_iter().map(|(k, _)| k).collect())
-            .unwrap_or_default(),
+            .map_or_default(|d| d.into_iter().map(|(k, _)| k).collect()),
     );
     Ok(ManifestInfo {
         name: parsed.name,
