@@ -45,6 +45,7 @@ pub(crate) const IMPORTS: ImportRules = ImportRules {
             held_at: |_, _| Vec::new(),
             is_value: true,
         }),
+        may_name: None,
     }),
     module_name,
     around: Some(Around {

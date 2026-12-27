@@ -12,10 +12,10 @@ use tilth_core::{
     Binding, BloomFilterCache, Call, Caller, CallerMatch, CallerWalk, Cancel, DataEntry,
     DataFormat, DataKey, DataOutline, Dependent, DepsResult, FileType, Flag, Import, ImportLine,
     Lang, LineRange, Link, LocalDep, ModDecl, Outline, OutlineEntry, OutlineKind, Parsed,
-    SymbolPath, TestEntry, TestKind, TilthError, Unit, UnreadSide, Walk, WalkConfig, analyze_deps,
-    detect_file_type, detect_file_type_with_content, extract_imports, find_callers_batch,
-    is_external, is_test_file, outline_entries, resolve_related_files, resolve_units,
-    rust_mod_declarations, test_entries,
+    SymbolPath, TestEntry, TestKind, TilthError, Unit, UnreadSide, Unresolved, Walk, WalkConfig,
+    analyze_deps, detect_file_type, detect_file_type_with_content, extract_imports,
+    find_callers_batch, is_external, is_test_file, outline_entries, resolve_related_files,
+    resolve_units, rust_mod_declarations, test_entries,
 };
 
 struct Sample {
@@ -556,6 +556,11 @@ fn dependency_analysis_runs_on_a_file_in_scope() {
     assert_eq!(used_by[0].import_lines, [import]);
     let uses: &Vec<LocalDep> = &result.uses_local;
     assert!(uses.is_empty(), "a.rs imports nothing: {uses:?}");
+    let unresolved: &Vec<Unresolved> = &result.unresolved;
+    assert!(
+        unresolved.is_empty(),
+        "a.rs includes nothing: {unresolved:?}"
+    );
 }
 
 #[test]

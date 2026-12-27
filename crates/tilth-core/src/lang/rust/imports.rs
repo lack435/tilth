@@ -35,6 +35,7 @@ pub(crate) const IMPORTS: ImportRules = ImportRules {
             held_at,
             is_value: false,
         }),
+        may_name: None,
     }),
     module_name,
     around: Some(Around {
