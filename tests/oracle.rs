@@ -271,7 +271,7 @@ fn oracle_walk(root: &Path) -> Vec<PathBuf> {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| SKIP_DIRS.contains(&n))
                     // This repo's .gitignore excludes agent worktrees, which are whole checkouts.
-                    || path.ends_with(".claude/worktrees");
+                    || path == Path::new(env!("CARGO_MANIFEST_DIR")).join(".claude/worktrees");
                 if !skip {
                     stack.push(path);
                 }
