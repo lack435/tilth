@@ -95,11 +95,10 @@ const _: () = assert!(
     "a file under the lower limit must be searched whole"
 );
 
-/// `MAX_DATA_SIZE` as people read it, for notes that name a limit: every file
-/// skipped for its size is over this one, whichever limit it has.
+/// `MAX_LINE_LEN` as people read it, for the note on a hit past it.
 #[must_use]
-pub fn max_file_size_label() -> String {
-    format!("{} KB", MAX_DATA_SIZE / 1000)
+pub fn line_limit_label() -> String {
+    format!("{} KB", MAX_LINE_LEN / 1000)
 }
 
 /// `text` without a leading byte-order mark.

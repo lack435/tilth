@@ -386,7 +386,7 @@ pub(super) mod tests {
                 for note in [
                     "> ambiguous",
                     "## doc",
-                    "not parsed",
+                    "too large to parse)",
                     "> By name:",
                     "> 7 calls of `f` left out:",
                     "huge.rs",

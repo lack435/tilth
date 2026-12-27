@@ -195,7 +195,7 @@ impl FileMatches {
 /// Why a walk did not search a file that holds what it looked for.
 #[derive(Debug, Clone, Copy)]
 pub enum Skip {
-    /// Over `tilth_core::program::source::MAX_FILE_SIZE`.
+    /// `tilth_core::program::lang::is_too_large`.
     TooLarge,
     /// Minified, by its name or its first lines.
     Minified,

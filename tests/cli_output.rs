@@ -1366,7 +1366,7 @@ fn a_large_source_file_is_searched_and_other_large_files_are_named() {
 
     let symbol = answer(&["WantedCall", "--kind", "symbol"]);
     assert!(symbol.contains("own.cpp:1-1 [definition]"), "{symbol}");
-    let note = "4 files over 500 KB contain `WantedCall` and were not searched: ";
+    let note = "4 files too large to parse contain `WantedCall` and were not searched: ";
     assert!(symbol.contains(note), "{symbol}");
     for name in ["huge.cpp", "unit.gen.cpp", "made.cpp", "data.json"] {
         assert!(symbol.contains(name), "{name}: {symbol}");
@@ -1374,7 +1374,7 @@ fn a_large_source_file_is_searched_and_other_large_files_are_named() {
 
     let callers = answer(&["WantedCall", "--kind", "callers"]);
     assert!(callers.contains("own.cpp:2"), "{callers}");
-    let note = "3 files over 500 KB contain `WantedCall` and were not searched: ";
+    let note = "3 files too large to parse contain `WantedCall` and were not searched: ";
     assert!(callers.contains(note), "{callers}");
 }
 

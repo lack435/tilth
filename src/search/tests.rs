@@ -727,7 +727,8 @@ fn a_file_over_the_size_limit_is_named_when_it_holds_the_query() {
         0,
         DEFAULT_BUDGET,
     );
-    let note = "\n> 1 file over 500 KB contains `needle_target_fn` and was not searched: big.rs";
+    let note =
+        "\n> 1 file too large to parse contains `needle_target_fn` and was not searched: big.rs";
     assert!(
         symbol.contains(note),
         "the skipped file must be named: {symbol}"
@@ -932,7 +933,8 @@ fn caller_walks_name_a_big_file_that_holds_the_target() {
         ("`big_callee`", grok),
         ("a name from `lib.rs`", deps),
     ] {
-        let note = format!("\n> 1 file over 500 KB contains {held} and was not searched: big.rs");
+        let note =
+            format!("\n> 1 file too large to parse contains {held} and was not searched: big.rs");
         assert!(out.contains(&note), "the skipped file must be named: {out}");
         assert!(!out.contains("other_big.rs"), "{out}");
     }
@@ -1554,7 +1556,7 @@ fn a_name_only_a_skipped_file_calls_gets_that_file_and_no_other_cause() {
             callers_in("f100", dir.path(), budget),
             format!(
                 "# Callers of \"f100\" in {} — no call site found in the files searched\n\n\
-                 > 1 file over 500 KB contains `f100` and was not searched: huge.rs\n\
+                 > 1 file too large to parse contains `f100` and was not searched: huge.rs\n\
                  > A text search reads a file of any size: `tilth_search` with query \"f100\" \
                  and kind \"content\", or `tilth '/\\bf100\\b/'` on the command line.",
                 tilth_core::program::shown::path(dir.path())
@@ -1590,8 +1592,9 @@ fn each_name_of_a_caller_search_speaks_only_of_the_files_that_hold_it() {
             (called, "called", "one.rs"),
             (only_two, "only_two", "two.rs"),
         ] {
-            let note =
-                format!("\n> 1 file over 500 KB contains `{name}` and was not searched: {file}\n");
+            let note = format!(
+                "\n> 1 file too large to parse contains `{name}` and was not searched: {file}\n"
+            );
             assert!(part.contains(&note), "{part}");
             assert!(!part.contains("reachable via"), "{part}");
         }
@@ -1704,7 +1707,7 @@ fn an_empty_answer_leads_with_what_was_not_searched() {
         assert!(after.starts_with(note), "{out}");
         assert!(after.contains(rest), "{out}");
     };
-    let symbol = "> 1 file over 500 KB contains";
+    let symbol = "> 1 file too large to parse contains";
     leads(&answers(symbols("gadget")), symbol, "## File overview");
     leads(
         &answers(symbols("B::run")),

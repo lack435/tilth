@@ -120,7 +120,7 @@ pub(crate) fn names_phrase<'a>(names: impl IntoIterator<Item = &'a str>) -> Stri
 pub(crate) const FILES_SHOWN: usize = 5;
 
 /// The sentence that names the files a walk skipped for the reason `why`
-/// although they contain `held`, relative to `scope`: "1 file over 500 KB
+/// although they contain `held`, relative to `scope`: "1 file too large to parse
 /// contains `run` and was not searched: big.rs". `None` when there are none.
 /// Each caller sets the sentence in its own output.
 pub(crate) fn skipped_files_note(
@@ -135,10 +135,8 @@ pub(crate) fn skipped_files_note(
     }
     let file = noun(count, "file", "files");
     let kind = match why {
-        Skip::TooLarge => format!(
-            "{file} over {}",
-            tilth_core::program::source::max_file_size_label()
-        ),
+        // The limit depends on the file (`is_too_large`), so none is named.
+        Skip::TooLarge => format!("{file} too large to parse"),
         Skip::Minified => format!("minified {file}"),
     };
     Some(format!(

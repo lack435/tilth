@@ -370,7 +370,7 @@ mod tests {
         .unwrap();
         assert!(
             out.contains(
-                "⚠ blast: 1 file over 500 KB contains `hello` and was not searched: src/big.rs"
+                "⚠ blast: 1 file too large to parse contains `hello` and was not searched: src/big.rs"
             ),
             "{out}"
         );
