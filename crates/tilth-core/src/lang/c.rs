@@ -588,12 +588,17 @@ fn has_cpp_syntax(src: &str) -> bool {
             "struct" | "enum" => {
                 let mut head = head_after(&toks[i + 1..]);
                 let mut after_name = head.by_ref().skip_while(|t| matches!(t, Ident(_)));
+                let mut last = None;
                 after_name.next() == Some(Punct(b':'))
                     && matches!(at(i + 1), Some(Ident(_)))
                     && matches!(after_name.next(), Some(Ident(_)))
-                    && match after_name.find(|t| matches!(t, Punct(b'{' | b';' | b'<'))) {
-                        // `box<struct lid>`; a bit-field's `ONE << 2` is C.
-                        Some(Punct(b'<')) => after_name.next() != Some(Punct(b'<')),
+                    && match after_name.find(|t| {
+                        last = Some(*t);
+                        matches!(t, Punct(b'{' | b';'))
+                    }) {
+                        // `box<struct lid>`: the head stops at the inner word,
+                        // which C has behind neither sign.
+                        None => matches!(last, Some(Punct(b'<' | b','))),
                         end => end == Some(Punct(b'{')),
                     }
             }
@@ -727,6 +732,7 @@ mod tests {
             "struct crate final\n  : public box\n{\n};\n",
             "struct CORE_API crate : ns::box<int> { };\n",
             "struct crate : box<struct lid> { };\n",
+            "struct crate : ns::box<int, struct lid> { };\n",
             "enum class side { L, R };\n",
             "enum side : uint8 { L, R };\n",
             "struct crate {\n  virtual void open();\n};\n",
@@ -766,7 +772,7 @@ mod tests {
             "[[gnu::unused, gnu::cold]] int g(void);\n",
             "[[deprecated, gnu::cold]] int h(void);\n",
             // Bit-fields, and what only looks like a member or a reference.
-            "struct a {\n  struct b c : BITS;\n  enum d e : ONE << 2;\n  int f;\n};\nstruct g { int h; };\n",
+            "struct a {\n  struct b c : BITS;\n  enum d e : ONE << 2;\n  enum d f : ONE < TWO;\n  int f;\n};\nstruct g { int h; };\n",
             "struct a {\n  int class : 1;\n  int operator : 2;\n  int virtual, explicit, friend, final;\n};\n",
             "int f(int operator, int override, int using);\n#define G(a, b) (operator == (a) & (b))\n",
             "int f(char *const);\nint operator[4];\nstatic int using = 1;\n",
