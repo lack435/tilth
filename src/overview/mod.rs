@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 
 use crate::format::{self, noun};
 use crate::git::{Git, GitError};
+use count::{WalkEnd, count_sources};
 use manifest::{find_manifest, manifest_line, parse_manifest};
-use sample::{Sample, WalkEnd, count_sources, sample_files};
+use sample::{Sample, sample_files};
 use tilth_core::program::lang::test_dir;
 use tilth_core::program::shown;
 use tilth_core::program::source::read_source;
 use tilth_core::program::table::spec;
 use tilth_core::{FileType, Lang, WalkConfig, detect_file_type};
 
+mod count;
 mod manifest;
 mod sample;
 
@@ -165,6 +167,23 @@ fn kept<T>(cut: &mut Vec<Part>, part: Part, given: Result<Option<T>, OutOfTime>)
 }
 
 fn fingerprint_inner(root: &Path, walk: WalkConfig, cap: usize, deadline: Deadline) -> Overview {
+    let at = deadline.at;
+    std::thread::scope(|scope| {
+        // Git reads the disk on its own, so the walks do not wait for it.
+        let git = scope.spawn(move || git_context(root, at));
+        let git = || git.join().unwrap_or(Ok(None));
+        overview_of(root, walk, cap, deadline, git)
+    })
+}
+
+/// The overview of `root`, whose `git:` line `git` waits for.
+fn overview_of(
+    root: &Path,
+    walk: WalkConfig,
+    cap: usize,
+    deadline: Deadline,
+    git: impl FnOnce() -> Result<Option<String>, OutOfTime>,
+) -> Overview {
     // Out of time before the walk began, so there is nothing to describe.
     let Ok(count) = count_sources(root, walk, cap, deadline) else {
         return Overview {
@@ -183,7 +202,7 @@ fn fingerprint_inner(root: &Path, walk: WalkConfig, cap: usize, deadline: Deadli
         Ok(Some((_, Ok(info)))) => &info.members[..],
         _ => &[],
     };
-    let sample = sample_files(root, members, walk, deadline);
+    let sample = sample_files(root, members, &count, walk, deadline);
     let primary = count.primary();
     let lang = primary.map(|(lang, _)| lang);
 
@@ -198,7 +217,7 @@ fn fingerprint_inner(root: &Path, walk: WalkConfig, cap: usize, deadline: Deadli
         sample.map(|sample| Some(sample.dirs(lang))),
     );
     let manifest = kept(&mut cut, Part::Manifest, manifest);
-    let git = kept(&mut cut, Part::Git, git_context(root, deadline));
+    let git = kept(&mut cut, Part::Git, git());
     let tests = kept(&mut cut, Part::Tests, test_style(sample, lang, deadline));
 
     let is_whole = count.end == WalkEnd::Finished;
@@ -266,9 +285,9 @@ fn deps_line(deps: &[String]) -> Option<String> {
 /// finish is left out with the rest of the line rather than shown as
 /// `clean` (#356). Every other failure gives no line: git context is a
 /// cosmetic fingerprint and must never break the primary read/search path.
-fn git_context(root: &Path, deadline: Deadline) -> Result<Option<String>, OutOfTime> {
+fn git_context(root: &Path, deadline: Instant) -> Result<Option<String>, OutOfTime> {
     // What git printed; `None` when it failed, and `Err` when it ran out of time.
-    let answer = |git: Git| match git.deadline(deadline.at).run() {
+    let answer = |git: Git| match git.deadline(deadline).run() {
         Ok(out) => Ok(Some(out)),
         Err(GitError::TimedOut { .. }) => Err(OutOfTime),
         Err(_) => Ok(None),

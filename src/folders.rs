@@ -67,3 +67,28 @@ impl Holds {
         row.map(|&(holds, _)| holds)
     }
 }
+
+/// More names of folders that hold no code of the project's own: what a build
+/// writes, and other people's code. The overview alone knows them.
+const FOREIGN: &[&str] = &[
+    "3rdparty",
+    "binaries",
+    "deriveddatacache",
+    "extern",
+    "external",
+    "externals",
+    "intermediate",
+    "obj",
+    "third-party",
+    "third_party",
+    "thirdparty",
+];
+
+/// Whether what is below a folder named `folder` is generated or other
+/// people's code.
+pub(crate) fn is_foreign(folder: &OsStr) -> bool {
+    matches!(
+        Holds::below(folder),
+        Some(Holds::Generated | Holds::Vendored)
+    ) || FOREIGN.iter().any(|name| folder.eq_ignore_ascii_case(name))
+}

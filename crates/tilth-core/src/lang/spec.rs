@@ -113,7 +113,7 @@ pub struct LangSpec {
     pub filenames: &'static [&'static str],
     /// The language of a file these name, by its path and text
     /// (`refine_lang`). `None` where no other language shares a name.
-    pub(crate) by_content: Option<fn(&Path, &str) -> Lang>,
+    pub by_content: Option<fn(&Path, &str) -> Lang>,
     /// Where a text holds macros that the grammar misreads, in order. The
     /// parser is given spaces for them (`Parsed`).
     pub(crate) macros: Option<MacrosFn>,

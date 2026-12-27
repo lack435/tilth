@@ -289,6 +289,98 @@ fn the_file_count_covers_the_whole_tree() {
     );
 }
 
+/// The overview's sample of the tree at `root`.
+fn sample_of(root: &Path) -> Sample {
+    let (walk, deadline) = (WalkConfig::default(), Deadline::new(far_off()));
+    let count = count_sources(root, walk, COUNT_CAP, deadline).unwrap();
+    sample_files(root, &[], &count, walk, deadline).unwrap()
+}
+
+/// The language the first `cap` entries of the tree at `root` name, and how
+/// many files of it they hold.
+fn primary_of(root: &Path, cap: usize) -> Option<(Lang, usize)> {
+    let deadline = Deadline::new(far_off());
+    let count = count_sources(root, WalkConfig::default(), cap, deadline);
+    count.unwrap().primary()
+}
+
+/// The count took a tree from its first folder on, so on one larger than its
+/// cap the scripts of `Build` hid the code of `Source`. However little of the
+/// tree it sees, each folder gets its share, and the same on every run.
+#[test]
+fn a_part_of_a_tree_stands_for_all_of_it() {
+    let mut files: Vec<String> = (0..300).map(|n| format!("Build/s{n}/run.py")).collect();
+    for module in 0..40 {
+        files.push(format!("Source/m{module}/m.Build.cs"));
+        for n in 0..10 {
+            files.push(format!("Source/m{module}/Private/f{n}.cpp"));
+        }
+    }
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let tmp = tree_of_files(&files);
+    for cap in [500, 700, 900] {
+        let primary = primary_of(tmp.path(), cap);
+        assert!(
+            matches!(primary, Some((Lang::Cpp, _))),
+            "{cap}: {primary:?}"
+        );
+        for _ in 0..5 {
+            assert_eq!(primary_of(tmp.path(), cap), primary, "{cap}");
+        }
+    }
+    assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Cpp, 400)));
+}
+
+/// Generated and other people's code names a project's language only where
+/// there is no other code, and counts among the files of that language.
+#[test]
+fn foreign_code_does_not_name_the_language() {
+    let tmp = tree_of_files(&[
+        "Engine/ThirdParty/py/a.py",
+        "Engine/ThirdParty/py/b.py",
+        "Engine/ThirdParty/py/c.cs",
+        "Intermediate/d.py",
+        "Game/e.cs",
+    ]);
+    assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::CSharp, 2)));
+    fs::remove_file(tmp.path().join("Game/e.cs")).unwrap();
+    assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Python, 3)));
+}
+
+/// Each `.h` counted as C, so a C++ project with a header for each source,
+/// and one more, was a C project.
+#[test]
+fn a_header_counts_in_the_language_most_headers_hold() {
+    let class = "class A {\npublic:\n    int a;\n};\n";
+    let cpp = [
+        ("src/a.cpp", "int a;\n"),
+        ("src/a.h", class),
+        ("src/b.h", class),
+        ("src/c.h", "#define C 1\n"),
+    ];
+    let tmp = tree_of(&cpp);
+    assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Cpp, 4)));
+    let c = [
+        ("a.c", "int a;\n"),
+        ("a.h", "int a;\n"),
+        ("b.cpp", "int b;\n"),
+    ];
+    assert_eq!(
+        primary_of(tree_of(&c).path(), COUNT_CAP),
+        Some((Lang::C, 2))
+    );
+}
+
+/// A link to a folder around it leads the walk round in circles.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_folder_around_it_is_not_followed() {
+    let tmp = tree_of_files(&["app/a.py", "lib/b.py"]);
+    std::os::unix::fs::symlink(tmp.path(), tmp.path().join("app/up")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("lib"), tmp.path().join("app/lib")).unwrap();
+    assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Python, 3)));
+}
+
 /// A `test_*.py` file below the root shows the Python test style with
 /// either separator. The check looked for `/test_` in the path's text,
 /// which a Windows path never holds (#428).
@@ -300,7 +392,7 @@ fn a_python_test_file_in_a_subdirectory_shows_its_style() {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(file), "x = 1\n").unwrap();
         let deadline = Deadline::new(far_off());
-        let sample = sample_files(tmp.path(), &[], WalkConfig::default(), deadline).unwrap();
+        let sample = sample_of(tmp.path());
         test_style(Ok(&sample), Some(Lang::Python), deadline)
     };
     assert_eq!(style_of("test_a.py"), Ok(Some("test_*.py".to_string())));
@@ -317,7 +409,7 @@ fn a_source_set_of_tests_shows_its_style() {
     let tmp = tempfile::tempdir().unwrap();
     fs::create_dir_all(tmp.path().join("src/commonTest/kotlin")).unwrap();
     let deadline = Deadline::new(far_off());
-    let sample = sample_files(tmp.path(), &[], WalkConfig::default(), deadline).unwrap();
+    let sample = sample_of(tmp.path());
     let style = |lang| test_style(Ok(&sample), Some(lang), deadline);
     assert_eq!(style(Lang::Kotlin), Ok(Some("*Test*/".to_string())));
     assert_eq!(style(Lang::Go), Ok(None));
@@ -331,7 +423,7 @@ fn rust_tests_in_an_application_file_show_their_style() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("lib.rs"), source).unwrap();
         let deadline = Deadline::new(far_off());
-        let sample = sample_files(tmp.path(), &[], WalkConfig::default(), deadline).unwrap();
+        let sample = sample_of(tmp.path());
         test_style(Ok(&sample), Some(Lang::Rust), deadline)
     };
     assert_eq!(
@@ -510,7 +602,7 @@ fn a_status_longer_than_a_pipe_is_counted() {
         )
         .unwrap();
     }
-    let line = git_context(repo.path(), Deadline::new(far_off()))
+    let line = git_context(repo.path(), far_off())
         .unwrap()
         .expect("a git line");
     assert!(line.ends_with(", 2500 uncommitted files"), "{line}");
@@ -530,14 +622,14 @@ fn the_git_line_names_the_branch_or_the_detached_commit() {
     git(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
     let branch = git(dir, &["branch", "--show-current"]);
     assert_eq!(
-        git_context(dir, Deadline::new(far_off())),
+        git_context(dir, far_off()),
         Ok(Some(format!("branch {branch}, clean")))
     );
 
     git(dir, &["checkout", "-q", "--detach"]);
     let commit = git(dir, &["rev-parse", "--short", "HEAD"]);
     assert_eq!(
-        git_context(dir, Deadline::new(far_off())),
+        git_context(dir, far_off()),
         Ok(Some(format!("detached at {commit}, clean")))
     );
 }
@@ -548,14 +640,11 @@ fn the_git_line_names_the_branch_or_the_detached_commit() {
 fn a_git_line_out_of_time_is_left_out() {
     let repo = crate::git::tests::repo();
     fs::write(repo.path().join("new.txt"), "").unwrap();
-    let line = git_context(repo.path(), Deadline::new(far_off()))
+    let line = git_context(repo.path(), far_off())
         .unwrap()
         .expect("a git line");
     assert!(line.ends_with(", 1 uncommitted file"), "{line}");
-    assert_eq!(
-        git_context(repo.path(), Deadline::new(Instant::now())),
-        Err(OutOfTime)
-    );
+    assert_eq!(git_context(repo.path(), Instant::now()), Err(OutOfTime));
 }
 
 /// The 250 ms budget was a log line: the overview measured its time,
@@ -570,11 +659,11 @@ fn a_deadline_already_past_gives_no_overview() {
     let past = Deadline::new(Instant::now());
     let ahead = Deadline::new(far_off());
 
-    assert!(count_sources(root, walk, COUNT_CAP, ahead).is_ok());
+    let count = count_sources(root, walk, COUNT_CAP, ahead).unwrap();
     assert!(count_sources(root, walk, COUNT_CAP, past).is_err());
 
-    let sample = sample_files(root, &[], walk, ahead).unwrap();
-    assert!(sample_files(root, &[], walk, past).is_err());
+    let sample = sample_files(root, &[], &count, walk, ahead).unwrap();
+    assert!(sample_files(root, &[], &count, walk, past).is_err());
 
     let rust = Some(Lang::Rust);
     let tests = test_style(Ok(&sample), rust, ahead);
