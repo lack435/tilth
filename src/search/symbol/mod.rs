@@ -360,7 +360,9 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
     // A file may define `name` without spelling the qualified text, so a
     // file skipped is named when it holds the bare name.
     let skipped = |why| {
-        asked.iter().for_each(|asked| asked.note_holding(path));
+        for asked in asked {
+            asked.note_holding(path);
+        }
         let holds = |names: &[&str]| tilth_core::program::source::file_mentions(path, names);
         let names: Vec<&str> = asked.iter().map(|asked| asked.wanted.name).collect();
         // Most hold none, which one read says of all.
@@ -384,7 +386,13 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
     let (bytes, meta) = match read_whole(path) {
         Ok(Some(Whole::Read(bytes, meta))) => (bytes, meta),
         Ok(Some(Whole::TooLarge)) => return skipped(Skip::TooLarge),
-        Ok(None) | Err(_) => return Vec::new(),
+        Ok(None) => return Vec::new(),
+        Err(_) => {
+            for asked in asked {
+                asked.note_holding(path);
+            }
+            return Vec::new();
+        }
     };
 
     // Fast byte check — a word-boundary usage or a definition both need the
@@ -396,7 +404,9 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
     if held.is_empty() {
         return Vec::new();
     }
-    held.iter().for_each(|(_, asked)| asked.note_holding(path));
+    for (_, asked) in &held {
+        asked.note_holding(path);
+    }
 
     // A binary file has no definitions and no usages, by the rule every
     // read uses.

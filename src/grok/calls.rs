@@ -11,7 +11,7 @@ use tilth_core::program::scope::Holder;
 use tilth_core::{BloomFilterCache, Caller, CallerMatch, Parsed, Walk};
 
 use super::answer::{ResolvedTarget, TestMatch};
-use super::target::{Lines, NameSearch};
+use super::target::Lines;
 use crate::error::Error;
 use crate::types::{Capped, FileMatches, Skipped};
 
@@ -37,22 +37,29 @@ impl Calls {
     }
 }
 
+/// The files that calls are looked for in.
+#[derive(Clone, Copy)]
+pub(super) struct Among<'a> {
+    pub(super) walk: Walk<'a>,
+    /// As [`Sought::held_in`] is.
+    pub(super) held_in: Option<&'a HashSet<PathBuf>>,
+}
+
 /// Find what calls the target, in one walk, and what that did not read
 /// (`Answer::skipped`). Its callers and tests are found by its bare name;
 /// its definition's `holder` tells which of them may call
 /// another definition of the name, however the target was spelled. Keeps `cap`
-/// call sites of the callers. `search` is what a search of `walk` for the name
-/// said, if there was one.
+/// call sites of the callers.
 pub(super) fn find_calls(
     target: &ResolvedTarget,
     canonical_target: &Path,
     parsed: Option<&Parsed>,
     holder: Option<&Holder>,
-    walk: Walk<'_>,
-    search: Option<&NameSearch<'_>>,
+    among: Among<'_>,
     bloom: &BloomFilterCache,
     cap: usize,
 ) -> Result<(Calls, Skipped), Error> {
+    let walk = among.walk;
     let sought = Sought {
         names: &HashSet::from([target.name.clone()]),
         known: &HashSet::new(),
@@ -63,7 +70,7 @@ pub(super) fn find_calls(
             HashSet::from([canonical_target.to_path_buf()]),
         )]),
         before: parsed.map(|parsed| (canonical_target, parsed)),
-        held_in: search.map(|search| &search.holding),
+        held_in: among.held_in,
     };
     let found: Mutex<HashMap<Lead, Calls>> = Mutex::new(HashMap::new());
     let (walked, leads) = find_callers(sought, walk, bloom, |sites, _| {
