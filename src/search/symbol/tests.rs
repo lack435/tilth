@@ -2171,16 +2171,33 @@ fn an_operator_is_found_however_it_is_spaced() {
     assert_definitions("Coin.cs", cs, &[("operator ==", &[2])]);
 }
 
-/// The walk goes as deep as the tree of a file may.
+/// A walk by recursion takes stack for each level, and one that outgrows its
+/// stack ends the server. The tree has about as many levels as a parse allows.
 #[test]
-fn a_definition_at_the_bottom_of_a_deep_tree_is_found() {
-    let deep = 300;
-    let indented = |level, code: String| " ".repeat(level) + &code;
-    let mut py: String = (0..deep)
-        .map(|level| indented(level, format!("def f{level}():\n")))
-        .collect();
-    py += &indented(deep, "def last(): pass\n".to_owned());
-    assert_definitions("deep.py", &py, &[("last", &[deep as u32 + 1])]);
+fn a_definition_at_the_bottom_of_a_deep_tree_takes_no_stack_for_its_depth() {
+    let deep = 490;
+    let rs = format!(
+        "{}\nfn last() {{}}\n{}",
+        "mod m {".repeat(deep),
+        "}".repeat(deep)
+    );
+    let parsed = Parsed::new(rs, Lang::Rust).expect("a tree within the bound");
+    let wanted = [Wanted {
+        query: "last",
+        name: "last",
+        owner: None,
+    }];
+    let search = || {
+        let path = Path::new("deep.rs");
+        find_defs_treesitter(path, &wanted, &parsed, 3, SystemTime::now())
+    };
+    let found = std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(128 * 1024);
+        let running = thread.spawn_scoped(scope, search).expect("a thread");
+        running.join().expect("an answer")
+    });
+    let lines: Vec<u32> = found[0].matches.iter().map(|hit| hit.line).collect();
+    assert_eq!(lines, [2]);
 }
 
 /// An `if`, `try` or `with` at the top of a file opens no scope: a class

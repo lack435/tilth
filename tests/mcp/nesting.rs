@@ -53,9 +53,9 @@ const fn nest(
 }
 
 /// One file for each shape of nesting a walk of a tree goes down: a test
-/// file's calls, an expression, blocks, declarations, what a wrapper
-/// wraps, and Markdown.
-const NESTS: [Nest; 7] = [
+/// file's calls, an expression, blocks, a block that spells the name searched
+/// for, declarations, what a wrapper wraps, and Markdown.
+const NESTS: [Nest; 8] = [
     nest(
         "calls.test.js",
         "describe(\"outer\", () => {});",
@@ -63,6 +63,11 @@ const NESTS: [Nest; 7] = [
     ),
     nest("expression.py", "outer = 1", ["(", "1", ")"]),
     nest("blocks.rs", "fn outer() {}", ["fn f() {", "", "}"]),
+    nest(
+        "named.rs",
+        "fn outer() {}",
+        ["fn f() {", "fn outer() {}", "}"],
+    ),
     nest("functions.js", "let outer;", ["function f() {", "", "}"]),
     nest("declarations.rs", "mod outer {}", ["mod m {", "", "}"]),
     nest(

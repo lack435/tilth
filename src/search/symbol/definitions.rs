@@ -102,7 +102,7 @@ pub(super) fn find_defs_treesitter(
                 mtime,
                 found: FileDefs::default(),
             };
-            walk.visit(parsed.root(), None);
+            walk.visit();
             walk.found
         };
         wanted.iter().map(of_one).collect()
@@ -140,31 +140,52 @@ struct DefinitionWalk<'a> {
 }
 
 impl DefinitionWalk<'_> {
-    /// Read `node` and what is in it, however deep: a function in a method is a
+    /// Read the whole tree, however deep: a function in a method is a
     /// definition, and so is a field of a class in a class. What a function binds
     /// for itself alone is none (see `Definition::is_local`). A node that does
-    /// not spell the name holds nothing that defines it. `wrapper_start` is the
-    /// start of the `export` or `declare` wrapper around `node`, which a
+    /// not spell the name holds nothing that defines it. Each node
+    /// goes with the start of the `export` or `declare` wrapper around it, which a
     /// definition's range covers.
-    fn visit(&mut self, node: tree_sitter::Node, wrapper_start: Option<tree_sitter::Point>) {
+    fn visit(&mut self) {
+        // No recursion, which would take stack for each level of the tree.
+        let mut pending = vec![(self.root, None)];
+        while let Some((node, wrapper_start)) = pending.pop() {
+            if !self.spells_name(node) {
+                continue;
+            }
+            let start = self.read(node, wrapper_start);
+            let mut cursor = node.walk();
+            let first = pending.len();
+            pending.extend(node.children(&mut cursor).map(|child| (child, start)));
+            pending[first..].reverse();
+        }
+    }
+
+    fn spells_name(&self, node: tree_sitter::Node) -> bool {
         let range = node.byte_range();
         let first = self.spelled.partition_point(|at| at.start < range.start);
-        if self.spelled.get(first).is_none_or(|at| at.end > range.end) {
-            return;
-        }
+        self.spelled
+            .get(first)
+            .is_some_and(|at| at.end <= range.end)
+    }
 
+    /// Record what `node` defines or implements, and give the wrapper start of
+    /// its children.
+    fn read(
+        &mut self,
+        node: tree_sitter::Node,
+        wrapper_start: Option<tree_sitter::Point>,
+    ) -> Option<tree_sitter::Point> {
         // A wrapper is not a definition of its own: the declaration it wraps is.
         // An `export` or `declare` keyword shares the declaration's line, and the
         // range starts at it. A Python decorator is beside the `def` inside its
         // wrapper, so `range` takes it in.
         if WRAPPER_KINDS.contains(&node.kind()) {
-            let start = if node.kind() == "decorated_definition" {
+            return if node.kind() == "decorated_definition" {
                 wrapper_start
             } else {
                 Some(wrapper_start.unwrap_or_else(|| node.start_position()))
             };
-            self.visit_children(node, start);
-            return;
         }
 
         self.add_definition(node, wrapper_start);
@@ -172,18 +193,7 @@ impl DefinitionWalk<'_> {
         if self.wanted.owner.is_none() {
             self.add_implementation(node, wrapper_start);
         }
-        self.visit_children(node, None);
-    }
-
-    fn visit_children(
-        &mut self,
-        node: tree_sitter::Node,
-        wrapper_start: Option<tree_sitter::Point>,
-    ) {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.visit(child, wrapper_start);
-        }
+        None
     }
 
     /// Record `node` when it defines the wanted name.
