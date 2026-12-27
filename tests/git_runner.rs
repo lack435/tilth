@@ -1,5 +1,5 @@
 //! Git starts only in the runner of `src/git.rs`, which `clippy.toml` holds
-//! by forbidding `Command::new` everywhere else. Left to check here, on the
+//! by forbidding `Command::new` everywhere but there and in `src/p4.rs`. Left to check here, on the
 //! built binary: a git that cannot be started.
 
 #![expect(
@@ -25,10 +25,11 @@ fn a_missing_git_is_named_in_the_diff_error() {
     let not_found = Command::new("tilth-test-no-such-program")
         .output()
         .expect_err("no such program");
-    for (args, command) in [
-        (&["diff"][..], "rev-parse"),
-        (&["diff", "--log", "HEAD~1..HEAD"][..], "rev-parse"),
-        (&["diff", "--a", "a.rs", "--b", "b.rs"][..], "diff"),
+    let no_p4 = ". Tried Perforce too: p4 is not on the PATH";
+    for (args, command, more) in [
+        (&["diff"][..], "rev-parse", no_p4),
+        (&["diff", "--log", "HEAD~1..HEAD"][..], "rev-parse", no_p4),
+        (&["diff", "--a", "a.rs", "--b", "b.rs"][..], "diff", ""),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_tilth"))
             .args(args)
@@ -39,7 +40,7 @@ fn a_missing_git_is_named_in_the_diff_error() {
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            format!("diff error: failed to run git {command}: {not_found}\n"),
+            format!("diff error: failed to run git {command}: {not_found}{more}\n"),
             "{args:?}"
         );
     }

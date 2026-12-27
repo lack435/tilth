@@ -22,10 +22,10 @@ const ROOT: &str = "the root";
 const PROGRAM: Order = &[
     // They use nothing of the program.
     &[
-        "exit", "types", "diag", "util", "config", "strip", "anchor", "folders",
+        "exit", "types", "diag", "util", "config", "strip", "anchor", "folders", "process",
     ],
     // Each has an error, which gives its exit code.
-    &["git", "scope"],
+    &["git", "p4", "scope"],
     &["timeout", "format"],
     // The cut of an answer to its budget.
     &["fit"],
@@ -58,7 +58,7 @@ const DIFF: Order = &[
     &["symbols"],
     &["matching"],
     &["overlay"],
-    &["untracked", "moves"],
+    &["untracked", "perforce", "moves"],
     // A whole diff for each commit.
     &["log"],
     &[ROOT],

@@ -8,7 +8,9 @@ use tilth_core::program::canonical;
 use super::answer::Function;
 use super::change::FileOverlay;
 use super::error::DiffError;
+use crate::exit::Exit;
 use crate::git::{self, GitError};
+use crate::p4::{self, P4Error, Workspace};
 use crate::scope::{ScopeError, Wide, is_denied, wide};
 
 /// Split `path:function` into its parts. A trailing `:` names no function.
@@ -174,6 +176,85 @@ impl ScopeSpec {
     }
 }
 
+/// What holds the files a diff is asked of.
+#[derive(Debug)]
+pub(super) enum Repository {
+    /// The git repository with this top.
+    Git(PathBuf),
+    Perforce(Workspace),
+}
+
+impl Repository {
+    /// The folder its paths start at.
+    pub fn top(&self) -> &Path {
+        match self {
+            Self::Git(top) => top,
+            Self::Perforce(workspace) => &workspace.root,
+        }
+    }
+}
+
+/// The directory blast counts callers under, and the repository a diff is of:
+/// the one git finds, or else the Perforce workspace there. A scope outside
+/// both names its own, as [`checkout`] says.
+pub(super) fn repository(
+    base: &Path,
+    scope: Option<&str>,
+) -> Result<(Result<PathBuf, Wide>, Repository), DiffError> {
+    let git = match checkout(base, scope) {
+        Ok((callers_root, top)) => return Ok((callers_root, Repository::Git(top))),
+        Err(git) => git,
+    };
+    let is_elsewhere = match &git {
+        DiffError::Git(why) | DiffError::ScopeOutsideGit { source: why, .. } => {
+            // Without git, the files may still be Perforce's.
+            matches!(why, GitError::NotARepository { .. } | GitError::Io { .. })
+        }
+        DiffError::Scope(why) => why.exit() != Exit::Denied,
+        _ => false,
+    };
+    if !is_elsewhere {
+        return Err(git);
+    }
+    let dir = scope.map_or_else(
+        || base.to_path_buf(),
+        |scope| nearest_dir(&placed(split_function(scope).0, base), base).to_path_buf(),
+    );
+    match p4::workspace(&dir) {
+        Ok(workspace) => {
+            let root = &workspace.root;
+            let callers_root = if relative_to(base, root).is_some() {
+                Ok(base.to_path_buf())
+            } else {
+                wide(root).map_or_else(|| Ok(root.clone()), Err)
+            };
+            Ok((callers_root, Repository::Perforce(workspace)))
+        }
+        // With no Perforce to ask, a scope that is not there is a typo. Where
+        // one answers, its failure may hide a file opened for delete.
+        Err(P4Error::Missing | P4Error::NoWorkspace { .. } | P4Error::Unreachable { .. })
+            if matches!(git, DiffError::Scope(_)) =>
+        {
+            Err(git)
+        }
+        Err(perforce) => Err(DiffError::NoRepository {
+            git: Box::new(git),
+            perforce,
+        }),
+    }
+}
+
+/// The path of a scope, from `base` when it is relative.
+fn placed(path: &str, base: &Path) -> PathBuf {
+    canonical::normalize_path(&base.join(path))
+}
+
+/// The nearest directory at or above `full` that exists. A scope may name a
+/// file or directory the diff removed.
+fn nearest_dir<'a>(full: &'a Path, base: &'a Path) -> &'a Path {
+    full.ancestors().find(|a| a.is_dir()).unwrap_or(base)
+}
+
 /// The directory blast counts callers under, and the repository top a git
 /// diff runs at.
 ///
@@ -181,7 +262,7 @@ impl ScopeSpec {
 /// that lies outside it names its own instead: a scope in another worktree
 /// diffs that worktree, and blast counts callers there (#321), unless that is
 /// too [`Wide`].
-pub(super) fn checkout(
+fn checkout(
     base: &Path,
     scope: Option<&str>,
 ) -> Result<(Result<PathBuf, Wide>, PathBuf), DiffError> {
@@ -189,16 +270,13 @@ pub(super) fn checkout(
     let Some((path, _)) = scope.map(split_function) else {
         return Ok((Ok(base.to_path_buf()), top?));
     };
-    let full = canonical::normalize_path(&base.join(path));
+    let full = placed(path, base);
     if let Ok(t) = top
         && relative_to(&full, &t).is_some()
     {
         return Ok((Ok(base.to_path_buf()), t));
     }
-    // A scope may name a file or directory the diff removed, so its
-    // repository is found from the nearest directory that still exists.
-    let dir = full.ancestors().find(|a| a.is_dir()).unwrap_or(base);
-    let top = git::toplevel(dir).map_err(|source| {
+    let top = git::toplevel(nearest_dir(&full, base)).map_err(|source| {
         let no_repository = matches!(source, GitError::NotARepository { .. });
         if is_denied(&full) || (no_repository && !full.exists()) {
             let raw = Path::new(path);
@@ -549,9 +627,12 @@ mod tests {
         let outside = tempfile::tempdir().expect("failed to create tempdir");
         let scope = outside.path().to_str().unwrap();
         let err = diff_at(launch.path(), Source::Uncommitted, Some(scope)).unwrap_err();
+        let DiffError::NoRepository { git, .. } = &err else {
+            panic!("{err}");
+        };
         assert!(
             matches!(
-                &err,
+                &**git,
                 DiffError::ScopeOutsideGit { scope: named, source: GitError::NotARepository { .. } }
                     if named == scope
             ),

@@ -27,9 +27,10 @@ allow-dbg-in-tests = true
 # name holding a control character so it cannot end the line it is printed
 # on and forge a result line (#387).
 
-# tilth starts two programs: git, only through the runner in `src/git.rs`,
+# tilth starts three programs: git, only through the runner in `src/git.rs`,
 # which pins the settings tilth's parsers depend on and passes every
-# revision and path after `--end-of-options` or `--` (#277), and the pager.
+# revision and path after `--end-of-options` or `--` (#277), p4, only through
+# the one in `src/p4.rs`, which only reads, and the pager.
 # A name is matched by its bytes (`as_encoded_bytes`), not as lossy text.
 
 # A path is resolved through `tilth_core::program::canonical::path`, which on
@@ -82,5 +83,5 @@ disallowed-methods = [
   { path = "ignore::Walk::new", reason = "walk through `tilth_core::program::walk`, which holds the one ignore policy" },
   { path = "tree_sitter::Parser::new", reason = "parse through `tilth_core::Parsed::new`, which keeps the tree with its text, or `tilth-core`'s `parser::tree`, which bounds its work and its levels" },
   { path = "std::process::exit", reason = "return a `Failure` to `main`, which reports it and returns its exit code" },
-  { path = "std::process::Command::new", reason = "start git through the runner in `src/git.rs`, which pins its settings and keeps a revision from acting as an option (#277)" },
+  { path = "std::process::Command::new", reason = "start git through the runner in `src/git.rs`, which pins its settings and keeps a revision from acting as an option (#277), and p4 through `src/p4.rs`" },
 ]

@@ -192,7 +192,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct DiffArgs {
-    /// Diff source: uncommitted (default), staged, or a git ref (e.g. HEAD~1, main..feat).
+    /// Diff source: uncommitted (default; in a Perforce workspace, the opened files), staged, or a git ref (e.g. HEAD~1, main..feat).
     #[arg(default_value = "uncommitted")]
     source: String,
 

@@ -129,6 +129,8 @@ JSON, YAML and TOML have a reader of their own (`crates/tilth-core/src/data/`). 
 
 All git commands go through `src/git.rs`. It pins the settings that change git's output, so your configuration never changes an answer, and it keeps text from a caller apart from options.
 
+Where git finds no repository, `src/p4.rs` looks for a Perforce workspace. It gives the opened files and their old texts, and `src/diff/perforce.rs` compares the lines itself, so each file is fetched once and no diff program from your `P4DIFF` is started. From there on both take the same path.
+
 ### Write
 
 An edit names lines by number and by a short hash of their text (`42:a3f`). If the hash no longer matches, nothing is written and the agent sees the lines as they are now. The file is compared again just before the new version takes its place.
@@ -154,4 +156,4 @@ A failure is a typed value from where it happens to the door that prints it. `te
 ## Known limits
 
 - **A file reached by two paths matches twice.** Walks follow symbolic links, and two paths to one file are two files to them. Name one of the paths in `.tilthignore`.
-- **Work that is not a walk cannot be stopped.** After a time limit, a git command or the parse of one file runs to its end on its abandoned thread.
+- **Work that is not a walk cannot be stopped.** After a time limit, a git command or the parse of one file runs to its end, and a p4 command to its own limit, on its abandoned thread.

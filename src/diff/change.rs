@@ -198,7 +198,7 @@ pub(crate) struct FileOverlay {
     /// Patch lines outside every changed symbol: all of them for a file
     /// with no outline. What lies between them stands there too.
     pub other_lines: Vec<ViewLine>,
-    /// `None` for a binary file, and for an untracked one that was not read.
+    /// `None` for a binary file, and for one that was not read.
     pub lines: Option<LineCounts>,
     /// The merge conflicts in the new file, where that is the working tree's.
     pub conflicts: Vec<Conflict>,
@@ -210,6 +210,28 @@ pub(crate) struct FileOverlay {
 }
 
 impl FileOverlay {
+    /// A file with no more to show than `why` it was not read.
+    pub(super) fn unread(
+        path: PathBuf,
+        old_path: Option<PathBuf>,
+        status: FileStatus,
+        why: Unread,
+    ) -> Self {
+        Self {
+            path,
+            old_path,
+            status,
+            mode: None,
+            symbol_changes: Vec::new(),
+            other_lines: Vec::new(),
+            lines: None,
+            conflicts: Vec::new(),
+            is_generated: false,
+            is_binary: false,
+            read_error: Some(why),
+        }
+    }
+
     /// The path the old side has the file at.
     pub(crate) fn path_before(&self) -> &Path {
         self.old_path.as_deref().unwrap_or(&self.path)

@@ -66,7 +66,7 @@ Some things are done in one place only. `clippy.toml` forbids the standard libra
 | resolve a path | `canonical::path` |
 | walk a folder | `walk` |
 | parse | `Parsed::new`, or `parser::tree` for a grammar that is no `Lang` |
-| run git | `Git` in `src/git.rs`; the pager in `main.rs` is the one other program |
+| run git, or p4 | `Git` in `src/git.rs`, `Workspace` in `src/p4.rs`; the pager in `main.rs` is the one other program |
 | read the environment, or the working directory | `config::env_var`, `config::launch_dir`; neither is ever changed |
 | write a result, or a diagnostic | `write_stdout` or the MCP transport's writer, `diag::emit` |
 | end the process | return a `Failure` to `main` |

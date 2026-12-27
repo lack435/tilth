@@ -18,7 +18,7 @@ use super::sides::{Side, Sides, Texts, file_under};
 use super::symbols::{DiffSymbol, build_diff_symbols};
 
 /// How many files of a patch are in memory at once.
-const READ_AT_ONCE: usize = 256;
+pub(super) const READ_AT_ONCE: usize = 256;
 
 /// One overlay per file of a patch, before moves are matched across files.
 pub(super) fn patch_overlays(raw: &str, sides: &Sides, repo: &Path) -> Vec<Unlinked> {

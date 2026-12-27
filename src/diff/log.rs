@@ -10,7 +10,7 @@ use super::change::FileOverlay;
 use super::error::DiffError;
 use super::moves::cross_file_matching;
 use super::overlay::patch_overlays;
-use super::scope::{Hit, ScopeSpec, checkout};
+use super::scope::{Hit, Repository, ScopeSpec, repository};
 use super::sides::{Source, resolve_sides, run_git_diff};
 use crate::git::{self, Git};
 
@@ -22,7 +22,11 @@ pub(super) fn log(
     scope: Option<&str>,
     now: SystemTime,
 ) -> Result<Answer, DiffError> {
-    let (_, top) = checkout(base, scope)?;
+    let (_, Repository::Git(top)) = repository(base, scope)? else {
+        return Err(DiffError::GitOnly {
+            asked: format!("the log {range}"),
+        });
+    };
     let repo = top.as_path();
     let scope = scope.map(|s| ScopeSpec::new(s, base, Some(repo)));
     let scope = scope.as_ref();

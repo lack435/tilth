@@ -9,6 +9,7 @@ use tilth_core::program::{shown, source};
 use crate::error::Error;
 use crate::exit::Exit;
 use crate::git::GitError;
+use crate::p4::{P4Error, Withheld};
 use crate::scope::ScopeError;
 
 /// Why a diff has no answer. A `scope` is its path as the caller wrote it.
@@ -38,6 +39,17 @@ pub enum DiffError {
     /// Git found no repository for the scope.
     #[error("scope '{scope}': {source}")]
     ScopeOutsideGit { scope: String, source: GitError },
+    /// Neither git nor Perforce has the place a diff was asked at.
+    #[error("{git}. Tried Perforce too: {perforce}")]
+    NoRepository { git: Box<Self>, perforce: P4Error },
+    /// `asked` is what git alone compares.
+    #[error(
+        "this is a Perforce workspace, where a diff shows the opened files alone \
+         (source uncommitted): {asked} needs git"
+    )]
+    GitOnly { asked: String },
+    #[error(transparent)]
+    Perforce(#[from] P4Error),
     /// The scope is not on disk, and nothing around it is in a repository.
     #[error(transparent)]
     Scope(ScopeError),
@@ -82,10 +94,13 @@ impl DiffError {
             | Self::TwoSources { .. }
             | Self::EveryParent { .. }
             | Self::NoFileInPatch { .. }
+            | Self::GitOnly { .. }
             | Self::AmbiguousScope { .. }
             | Self::UnplacedScope { .. }
             | Self::FunctionInDirectory { .. } => Exit::Refused,
             Self::ScopeOutsideGit { source, .. } | Self::Git(source) => source.exit(),
+            Self::NoRepository { git, .. } => git.exit(),
+            Self::Perforce(e) => e.exit(),
             Self::Scope(e) => e.exit(),
             Self::UnreadFile(e) => e.exit(),
         }
@@ -109,6 +124,10 @@ pub(crate) enum Unread {
         shown::path(root)
     )]
     Outside { path: PathBuf, root: PathBuf },
+    #[error("the workspace has no revision of {}", shown::path(path))]
+    NoRevision { path: PathBuf },
+    #[error("Perforce gave no text of {}: {why}", shown::path(path))]
+    Perforce { path: PathBuf, why: Withheld },
     /// A patch holds the lines around each change alone.
     #[error("a patch does not hold the whole file")]
     InPatchAlone,
@@ -286,11 +305,18 @@ mod tests {
         let said = git_stderr(outside.path(), &["rev-parse", "--show-toplevel"]);
 
         let error = failure(outside.path(), Given::default());
+        let DiffError::NoRepository { git, .. } = &error else {
+            panic!("{error:?}");
+        };
         assert!(
-            matches!(&error, DiffError::Git(GitError::NotARepository { stderr }) if *stderr == said),
+            matches!(&**git, DiffError::Git(GitError::NotARepository { stderr }) if *stderr == said),
             "{error:?}"
         );
-        assert_eq!(error.to_string(), format!("git rev-parse failed: {said}"));
+        let no_p4 = "Tried Perforce too: p4 is not on the PATH";
+        assert_eq!(
+            error.to_string(),
+            format!("git rev-parse failed: {said}. {no_p4}")
+        );
 
         let scope = outside.path().to_str().unwrap();
         let given = Given {
@@ -299,8 +325,14 @@ mod tests {
         };
         let error = failure(repo.path(), given);
         let words = format!("git rev-parse failed: {said}");
-        assert_eq!(error.to_string(), format!("scope '{scope}': {words}"));
-        assert_eq!(error.source().map(ToString::to_string), Some(words));
+        assert_eq!(
+            error.to_string(),
+            format!("scope '{scope}': {words}. {no_p4}")
+        );
+        let DiffError::NoRepository { git, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(git.source().map(ToString::to_string), Some(words));
 
         let gone = repo.path().join("gone.rs");
         let pair = Given {

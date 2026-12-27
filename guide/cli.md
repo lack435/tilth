@@ -36,12 +36,20 @@ A search leaves out what Git or Perforce ignores, by `.gitignore`, `.p4ignore`, 
 - `--no-gitignore`, or `TILTH_RESPECT_GITIGNORE=0` in the environment, searches ignored files too. The MCP tools take `gitignore: false` for one call.
 - A `.tilthignore` file, written like a `.gitignore`, leaves out files for tilth alone, and with `!` brings back ones that the other files ignore.
 
+## Diffs in a Perforce workspace
+
+Outside a git repository, `tilth diff` and `tilth_diff` look for a Perforce workspace: of your clients for this machine, the one whose root is nearest above the folder. `P4CLIENT` is not used. `p4` must be on the `PATH` and logged in.
+
+A diff there compares every file opened in the workspace, or those under `--scope`, with the revision you have, and names paths from the workspace's root. A file you changed without opening it is not shown. `staged`, revisions and `--log` need git.
+
+tilth runs `p4 info`, `clients`, `fstat` and `print`, which change nothing.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | the command did its work; a search without matches is an answer too |
-| 1 | it failed on the way: git, the system, the output or the MCP server |
+| 1 | it failed on the way: git, Perforce, the system, the output or the MCP server |
 | 2 | something it names is not there: a file, a folder, a symbol, a definition, a heading or lines of a file, a revision |
 | 3 | it cannot be taken as written: an unknown flag, a malformed value, flags that exclude each other, a file for a folder or a folder for a file |
 | 4 | something it names may not be read |

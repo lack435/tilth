@@ -75,40 +75,24 @@ fn added(path: &Path, sides: &Sides, repo: &Path) -> Unlinked {
         is_generated: parse::is_generated(path),
         is_binary: false,
     };
+    let unread = |why| FileOverlay::unread(path.to_path_buf(), None, FileStatus::Untracked, why);
     match content(&repo.join(path)) {
         Ok(Content::Text(text)) => file_diff.hunks = whole_file_added(&text),
         Ok(Content::Binary) => file_diff.is_binary = true,
         Ok(Content::TooLarge) => {
-            return unread(path, Unread::TooLarge).into();
+            return unread(Unread::TooLarge).into();
         }
         Err(source) => {
             let why = Unread::Io {
                 path: path.to_path_buf(),
                 source,
             };
-            return unread(path, why).into();
+            return unread(why).into();
         }
     }
     let mut file = compute_overlay(&file_diff, &Texts::new(sides, repo));
     file.overlay.status = FileStatus::Untracked;
     file
-}
-
-/// The overlay of an untracked file that was not read, saying `why`.
-fn unread(path: &Path, why: Unread) -> FileOverlay {
-    FileOverlay {
-        path: path.to_path_buf(),
-        old_path: None,
-        status: FileStatus::Untracked,
-        mode: None,
-        symbol_changes: Vec::new(),
-        other_lines: Vec::new(),
-        lines: None,
-        conflicts: Vec::new(),
-        is_generated: false,
-        is_binary: false,
-        read_error: Some(why),
-    }
 }
 
 /// The file at `path`, read only when it is within [`MAX_FILE_SIZE`]. A

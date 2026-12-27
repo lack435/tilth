@@ -104,7 +104,7 @@ tilth diff --blast                # warn on signature-changed exports
 tilth diff --expand 3             # changed lines of the first 3 changed symbols
 ```
 
-Function-level change detection — `[+]` added, `[-]` removed, `[~]` modified, `[~:sig]` signature changed. Replaces `git diff` for symbol-level review.
+Function-level change detection — `[+]` added, `[-]` removed, `[~]` modified, `[~:sig]` signature changed. Replaces `git diff` for symbol-level review. In a Perforce workspace `tilth diff` shows the opened files; the forms that name a revision need git.
 
 ## Over MCP
 
