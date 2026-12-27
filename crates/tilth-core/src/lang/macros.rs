@@ -286,7 +286,7 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
         };
         let mut last = Some(token);
         scopes.pass(before, token);
-        let member_class = path.pass(from, &scanner, token);
+        let member_class = path.pass(from, text, token);
         if token.start < head_end {
             before = last;
             continue;
@@ -466,15 +466,19 @@ enum Bracket {
 }
 
 impl Path {
-    /// Goes on by `token`, which `scanner` read from `from`. The bytes of the
+    /// Goes on by `token` of `text`, read from `from`. The bytes of the
     /// class if it is the `*` of a pointer to a member: `shop::Till<int>::`.
-    fn pass(&mut self, from: usize, scanner: &Scanner, token: Token) -> Option<Range<usize>> {
+    fn pass(&mut self, from: usize, text: &str, token: Token) -> Option<Range<usize>> {
         // What was skipped was a macro.
         if from != self.end {
             self.part = Part::None;
         }
         let class = self.start..std::mem::replace(&mut self.end, token.end);
         let was = std::mem::take(&mut self.part);
+        // The bytes beside it.
+        let bytes = text.as_bytes();
+        let front = bytes[..token.start].last().copied().unwrap_or_default();
+        let behind = bytes.get(token.end).copied().unwrap_or_default();
         match token.kind {
             // `Till::template Drawer<int>::*`
             Kind::Word("template") if was == Part::Scope => self.part = was,
@@ -488,11 +492,10 @@ impl Path {
                 }
             }
             Kind::Sign(b':') => {
-                let bytes = scanner.text.as_bytes();
-                if scanner.byte(0) == Some(b':') {
+                if behind == b':' {
                     // The second one tells.
                     self.part = was;
-                } else if bytes[..token.start].ends_with(b":") {
+                } else if front == b':' {
                     if was != Part::Name {
                         self.start = token.start - 1;
                         self.is_named = false;
@@ -500,23 +503,19 @@ impl Path {
                     self.part = Part::Scope;
                 }
             }
+            // `Till<A << 2>`, `Till<A >= 2>`: an operator is no bracket.
+            Kind::Sign(b'<') if front == b'<' || matches!(behind, b'<' | b'=') => {}
+            Kind::Sign(b'>') if matches!(front, b'-' | b'=') || behind == b'=' => {}
             Kind::Sign(b'<') => {
                 // `Till<A < B>`: spaces tell a comparison in the arguments.
-                let around = [
-                    scanner.text.as_bytes().get(token.start.wrapping_sub(1)),
-                    scanner.text.as_bytes().get(token.end),
-                ];
-                let is_spaced = around
-                    .iter()
-                    .all(|b| b.is_some_and(u8::is_ascii_whitespace));
+                let is_spaced = front.is_ascii_whitespace() && behind.is_ascii_whitespace();
                 if !(is_spaced && matches!(self.open.last(), Some(Bracket::Angle(_)))) {
                     let name = (was == Part::Name).then_some(self.start);
                     self.open.push(Bracket::Angle(name));
                 }
             }
             Kind::Sign(b'>') => {
-                let is_arrow = scanner.text.as_bytes()[..token.start].ends_with(b"-");
-                if let Some(Bracket::Angle(name)) = self.open.last().filter(|_| !is_arrow) {
+                if let Some(Bracket::Angle(name)) = self.open.last() {
                     if let Some(start) = *name {
                         (self.start, self.part, self.is_named) = (start, Part::Name, true);
                     }
@@ -1928,8 +1927,19 @@ mod tests {
                 ],
             ),
             (
-                "struct Row\n{\n\tint Till<A < B>::* a;\n\tint Till < int >::* b;\n\tint c;\n};\n",
-                &["struct Row:1", "field a:3", "field b:4", "field c:5"],
+                "struct Row\n{\n\tint Till<A < B>::* a;\n\tint Till < int >::* b;\n\tint Till<A << B>::* c;\n\tint Till<A<<B>::* d;\n\tint Till<A <= B>::* e;\n\tint Till<A >= B>::* f;\n\tint Till<(A <=> B) == 0>::* g;\n\tint Till<Lid<A>>::* h;\n\tint i;\n};\n",
+                &[
+                    "struct Row:1",
+                    "field a:3",
+                    "field b:4",
+                    "field c:5",
+                    "field d:6",
+                    "field e:7",
+                    "field f:8",
+                    "field g:9",
+                    "field h:10",
+                    "field i:11",
+                ],
             ),
             // Comments, quotes and lines in it.
             (
