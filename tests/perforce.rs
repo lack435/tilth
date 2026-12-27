@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     if let Some(answers) = std::env::var_os(ANSWERS) {
         return play_p4(Path::new(&answers));
     }
-    let checks: [(&str, fn()); 8] = [
+    let checks: [(&str, fn()); 9] = [
         (
             "opened files show what changed",
             opened_files_show_what_changed,
@@ -31,6 +31,10 @@ fn main() -> ExitCode {
         ),
         ("nothing opened is no change", nothing_opened_is_no_change),
         ("what needs git says so", what_needs_git_says_so),
+        (
+            "a checkout is git's though git cannot start",
+            a_checkout_is_gits_though_git_cannot_start,
+        ),
         ("a failure says what to do", a_failure_says_what_to_do),
         (
             "a file over the limit is named and the rest compared",
@@ -351,6 +355,18 @@ fn what_needs_git_says_so() {
         assert!(error.ends_with(&end), "{error}");
         assert!(!ws.calls().contains("fstat"));
     }
+}
+
+fn a_checkout_is_gits_though_git_cannot_start() {
+    let ws = workspace_with_opened_files();
+    std::fs::create_dir(ws.root().join("lib/.git")).unwrap();
+    assert!(ws.diff(&[]).is_ok());
+    let error = ws.diff(&["--scope", "lib"]).unwrap_err();
+    assert!(
+        error.contains("git") && !error.contains("Perforce"),
+        "{error}"
+    );
+    assert!(!ws.dir.path().join("answers/calls").exists());
 }
 
 fn a_failure_says_what_to_do() {

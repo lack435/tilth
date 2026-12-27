@@ -220,6 +220,19 @@ pub(super) fn repository(
         || base.to_path_buf(),
         |scope| nearest_dir(&placed(split_function(scope).0, base), base).to_path_buf(),
     );
+    // A checkout is git's though git cannot start: what a workspace around it
+    // has opened is not the diff that was asked for.
+    let said_no = matches!(
+        &git,
+        DiffError::Git(GitError::NotARepository { .. })
+            | DiffError::ScopeOutsideGit {
+                source: GitError::NotARepository { .. },
+                ..
+            }
+    );
+    if !said_no && dir.ancestors().any(|dir| dir.join(".git").exists()) {
+        return Err(git);
+    }
     match p4::workspace(&dir) {
         Ok(workspace) => {
             let root = &workspace.root;
