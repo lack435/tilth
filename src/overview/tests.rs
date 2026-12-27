@@ -347,6 +347,51 @@ fn foreign_code_does_not_name_the_language() {
     assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Python, 3)));
 }
 
+/// Two languages with as many of the project's own files each were told apart
+/// by the files of third parties.
+#[test]
+fn foreign_code_breaks_no_tie() {
+    let tmp = tree_of_files(&[
+        "Game/a.cpp",
+        "Game/a.py",
+        "ThirdParty/b.py",
+        "ThirdParty/c.py",
+    ]);
+    assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Cpp, 1)));
+}
+
+/// A header was read whole to tell its language, however large.
+#[test]
+fn a_header_is_told_by_its_start() {
+    let class = "class A {\npublic:\n    int a;\n};\n";
+    let late = "int a;\n".repeat(20_000) + class;
+    let early = class.to_owned() + &"int a;\n".repeat(20_000);
+    let lang = |text: &str| primary_of(tree_of(&[("a.h", text)]).path(), COUNT_CAP);
+    assert_eq!(lang(&late), Some((Lang::C, 1)));
+    assert_eq!(lang(&early), Some((Lang::Cpp, 1)));
+}
+
+/// An Unreal project says so, by its `.uproject` or by the file that an
+/// engine's root has in its place.
+#[test]
+fn an_unreal_project_says_so() {
+    let engine = |files: &[&str]| {
+        let tmp = tree_of_files(files);
+        let text = fingerprint(tmp.path(), WalkConfig::default(), far_off()).text;
+        let line = text.lines().find(|line| line.starts_with("  engine:"));
+        line.map(str::to_owned)
+    };
+    assert_eq!(
+        engine(&["Game.uproject", "Source/a.cpp"]).as_deref(),
+        Some("  engine: Unreal (Game.uproject)")
+    );
+    assert_eq!(
+        engine(&["Default.uprojectdirs", "Engine/a.cpp"]).as_deref(),
+        Some("  engine: Unreal (Default.uprojectdirs)")
+    );
+    assert_eq!(engine(&["Source/a.cpp"]), None);
+}
+
 /// Each `.h` counted as C, so a C++ project with a header for each source,
 /// and one more, was a C project.
 #[test]

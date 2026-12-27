@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::format::{self, noun};
 use crate::git::{Git, GitError};
+use crate::scope::unreal_sign;
 use count::{WalkEnd, count_sources};
 use manifest::{find_manifest, manifest_line, parse_manifest};
 use sample::{Sample, sample_files};
@@ -48,7 +49,7 @@ pub enum Part {
     SourceFiles,
     /// The `dirs:` line and the header's count of directories.
     Dirs,
-    /// The `deps:` and `manifest:` lines.
+    /// The `engine:`, `deps:` and `manifest:` lines.
     Manifest,
     /// The `git:` line.
     Git,
@@ -198,6 +199,7 @@ fn overview_of(
     } else {
         Ok(find_manifest(root).map(|manifest| (manifest, parse_manifest(root, manifest))))
     };
+    let unreal = manifest.as_ref().ok().and_then(|_| unreal_sign(root));
     let members = match &manifest {
         Ok(Some((_, Ok(info)))) => &info.members[..],
         _ => &[],
@@ -224,6 +226,7 @@ fn overview_of(
     let info = manifest.as_ref().and_then(|(_, info)| info.as_ref().ok());
     let lines = [
         Some(header(root, primary, is_whole, dirs.as_ref().map(Vec::len))),
+        unreal.map(|sign| format!("  engine: Unreal ({})", shown::path(&sign))),
         dirs.and_then(|dirs| dirs_line(&dirs)),
         info.and_then(|info| deps_line(&info.deps)),
         git.map(|git| format!("  git: {git}")),
