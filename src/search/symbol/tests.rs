@@ -2551,3 +2551,38 @@ fn a_list_of_names_finds_for_each_what_a_search_for_it_alone_does() {
     assert_eq!(loose.skipped.unread_sides.len(), 1);
     assert_eq!(run.skipped.too_large.len(), 1);
 }
+
+/// The few matches a search of a common name holds are the first of them all,
+/// whatever its threads find first, and the counts are of every one.
+#[test]
+fn a_common_name_lists_the_first_of_all_its_matches_on_any_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..60 {
+        let sub = dir.path().join(format!("d{}", i % 7));
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut text = "void f() { Common(); }\n".repeat(i % 5 + 1);
+        if i % 4 == 0 {
+            text.push_str("void Common() {}\n");
+        }
+        std::fs::write(sub.join(format!("f{i}.cpp")), text).unwrap();
+    }
+    let run = |threads, most| {
+        let config = WalkConfig {
+            threads: std::num::NonZeroUsize::new(threads),
+            ..WalkConfig::default()
+        };
+        search_capped("Common", Walk::new(dir.path(), config), None, most, most).unwrap()
+    };
+    let all = run(1, usize::MAX);
+    assert_eq!(all.matches.len(), all.total_found);
+    let shown = |r: &SearchResult| -> Vec<String> {
+        r.matches.iter().map(|hit| format!("{hit:?}")).collect()
+    };
+    // Fewer than the 15 definitions, and more.
+    for (threads, most) in [(1, 10), (2, 10), (8, 10), (8, 10), (8, 100)] {
+        let found = run(threads, most);
+        assert_eq!((found.definitions, found.usages), (15, 180));
+        assert_eq!(found.facet_totals, all.facet_totals);
+        assert_eq!(shown(&found), shown(&all)[..most], "{threads} threads");
+    }
+}

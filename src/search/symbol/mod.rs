@@ -20,7 +20,7 @@ use tilth_core::{FileType, LineRange, UnreadSide, Walk};
 use self::definitions::{FileDefs, Wanted, definitions_in};
 use super::{file_metadata, match_cap};
 use crate::error::{Error, QueryFault};
-use crate::search::rank;
+use crate::search::rank::{Best, Ranking};
 use crate::types::{FileMatches, Hit, HitKind, OtherOwner, SearchResult, Skip, Skipped, UsagesAre};
 
 /// Symbol search: find definitions via tree-sitter and usages via ripgrep in
@@ -103,15 +103,21 @@ fn search_each_capped(
     max_matches: usize,
     keep: usize,
 ) -> Result<Vec<SearchResult>, Error> {
-    let asked = queries.iter().map(|query| Asked::new(query));
-    let asked = asked.collect::<Result<Vec<_>, _>>()?;
-    // One clock for the per-file bound and the final sort, so both rank by
-    // the same scores.
     let now = SystemTime::now();
-    let walked = walk_scope(&asked, walk, context, now, keep)?;
-    let answers = asked.iter().zip(walked);
+    let asked = queries.iter().map(|query| {
+        let (owner, name) = split_qualified(query);
+        let ranking = Ranking::new(name, walk.scope, context, now);
+        Ok(Asked {
+            wanted: Wanted { query, name, owner },
+            usage: word_matcher(query, query)?,
+            best: Best::new(ranking, max_matches),
+        })
+    });
+    let asked = asked.collect::<Result<Vec<_>, Error>>()?;
+    let walked = walk_scope(&asked, walk, keep)?;
+    let answers = asked.into_iter().zip(walked);
     answers
-        .map(|(asked, walked)| answer(asked.wanted, walked, walk, context, now, max_matches))
+        .map(|(asked, walked)| answer(asked, walked, walk))
         .collect()
 }
 
@@ -120,28 +126,13 @@ struct Asked<'a> {
     wanted: Wanted<'a>,
     /// The query's text, whose occurrences are its usages.
     usage: RegexMatcher,
-}
-
-impl<'a> Asked<'a> {
-    fn new(query: &'a str) -> Result<Self, Error> {
-        let (owner, name) = split_qualified(query);
-        Ok(Self {
-            wanted: Wanted { query, name, owner },
-            usage: word_matcher(query, query)?,
-        })
-    }
+    /// The matches its answer lists.
+    best: Best<'a>,
 }
 
 /// The answer to one query from what the walk found for it.
-fn answer(
-    wanted: Wanted<'_>,
-    walked: Walked,
-    walk: Walk<'_>,
-    context: Option<&Path>,
-    now: SystemTime,
-    max_matches: usize,
-) -> Result<SearchResult, Error> {
-    let Wanted { query, name, owner } = wanted;
+fn answer(asked: Asked<'_>, walked: Walked, walk: Walk<'_>) -> Result<SearchResult, Error> {
+    let Wanted { query, name, owner } = asked.wanted;
     let definitions: usize = walked.per_file.iter().map(|f| f.definitions).sum();
     let code_definitions: usize = walked
         .per_file
@@ -156,13 +147,12 @@ fn answer(
         0 => constructors,
         others => others,
     };
-    let mut merged = walked.kept;
+    let matches = asked.best.into_hits();
     let mut other_owners = walked.other_owners;
     if definitions > 0 {
         other_owners.clear();
     }
     other_owners.sort();
-    rank::sort(&mut merged, name, walk.scope, context, now);
 
     let (file_facets, places): (Vec<_>, Vec<_>) = walked
         .per_file
@@ -171,15 +161,13 @@ fn answer(
         .unzip();
     let total = FileMatches::total(&places);
     let facet_totals =
-        super::facets::totals(&file_facets, merged.iter().find(|m| m.is_definition()));
-
-    merged.truncate(max_matches);
+        super::facets::totals(&file_facets, matches.iter().find(|m| m.is_definition()));
 
     Ok(SearchResult {
         query: query.to_string(),
         scope: walk.scope.to_path_buf(),
         searched: walk.searched().to_path_buf(),
-        matches: merged,
+        matches,
         places: places.into(),
         total_found: total,
         definitions,
@@ -214,10 +202,8 @@ struct FileCount {
     facets: super::facets::FileFacets,
 }
 
-/// What a symbol search found in one file.
+/// What a symbol search found in one file, beside its matches.
 struct FileFound {
-    /// Its first `keep` matches in display order, and any more definitions.
-    kept: Vec<Hit>,
     count: FileCount,
     /// See [`FileDefs`].
     others: Vec<OtherOwner>,
@@ -226,8 +212,9 @@ struct FileFound {
 
 impl FileFound {
     /// What `found` in the file at `path`, in display order, adds to a search
-    /// under `scope`: its counts, its definitions, and its first `keep` matches.
-    fn of(found: FileDefs, path: &Path, scope: &Path, keep: usize) -> Self {
+    /// under `scope`: its definitions and its first `keep` matches, and what
+    /// is counted of them all.
+    fn of(found: FileDefs, path: &Path, scope: &Path, keep: usize) -> (Vec<Hit>, Self) {
         let mut matches = found.matches;
         // Two grammar nodes can name one definition, as a C `typedef
         // struct` does: the first in display order is its one hit.
@@ -249,20 +236,18 @@ impl FileFound {
         };
         // Usages rank last.
         matches.truncate(keep.max(count.definitions));
-        Self {
-            kept: matches,
+        let found = Self {
             count,
             others: found.others,
             unread_sides: found.unread_sides,
-        }
+        };
+        (matches, found)
     }
 }
 
-/// What a symbol search found in every file, in path order.
+/// What a symbol search found in every file, beside its matches, in path order.
 #[derive(Default)]
 struct Walked {
-    /// The first `keep` matches of each file, and any more definitions.
-    kept: Vec<Hit>,
     per_file: Vec<FileCount>,
     skipped: Skipped,
     /// Definitions of a qualified query's name that other owners hold.
@@ -270,27 +255,22 @@ struct Walked {
 }
 
 /// Walk once and collect the definitions and usages of each query of `asked`.
-/// Every file is visited and counted, so the totals are exact. Only the
-/// definitions and the first `keep` matches of each file in display order are
-/// held. That loses
-/// none of the first `keep` of all: the order is total across files, since
-/// it ends on path and line.
-fn walk_scope(
-    asked: &[Asked<'_>],
-    walk: Walk<'_>,
-    context: Option<&Path>,
-    now: SystemTime,
-    keep: usize,
-) -> Result<Vec<Walked>, Error> {
+/// Every file is visited and counted, so the totals are exact. A file offers
+/// the query's [`Best`] its definitions and its first `keep` matches in display
+/// order. That loses none of the first `keep` of all: the order is total across
+/// files, since it ends on path and line.
+fn walk_scope(asked: &[Asked<'_>], walk: Walk<'_>, keep: usize) -> Result<Vec<Walked>, Error> {
     let files = tilth_core::program::walk::walker(walk)?.collect(|| {
         |path: &Path| {
             let scans = matches_in_file(path, asked)
                 .into_iter()
                 .map(|(place, scan)| {
                     let scan = scan.map(|mut found| {
-                        let name = asked[place].wanted.name;
-                        rank::sort(&mut found.matches, name, walk.scope, context, now);
-                        FileFound::of(found, path, walk.scope, keep)
+                        let best = &asked[place].best;
+                        best.ranking().sort(&mut found.matches);
+                        let (matches, found) = FileFound::of(found, path, walk.scope, keep);
+                        best.offer(matches);
+                        found
                     });
                     (place, scan)
                 });
@@ -313,7 +293,6 @@ impl Walked {
     fn add(&mut self, path: &Path, scan: Result<FileFound, Skip>, name: &str) {
         match scan {
             Ok(found) => {
-                self.kept.extend(found.kept);
                 self.per_file.push(found.count);
                 self.other_owners.extend(found.others);
                 let unread_sides = found.unread_sides.into_iter().map(|lines| UnreadSide {
