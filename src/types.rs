@@ -195,6 +195,9 @@ pub struct Skipped {
     pub too_large: Vec<PathBuf>,
     pub minified: Vec<PathBuf>,
     pub unread_sides: Vec<UnreadSide>,
+    /// Whether ignore files hid something from the walk. It says nothing of
+    /// what that holds, so `is_empty` does not count it.
+    pub ignored: bool,
 }
 
 impl Skipped {

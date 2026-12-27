@@ -98,7 +98,10 @@ fn search_capped(
         usages: total,
         usages_are: UsagesAre::Text,
         facet_totals: FacetTotals::default(),
-        skipped: Skipped::default(),
+        skipped: Skipped {
+            ignored: walk.config.has_skipped(),
+            ..Skipped::default()
+        },
         past_line_bound,
         held: vec![pattern.to_string()],
         other_owners: Vec::new(),

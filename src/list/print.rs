@@ -9,7 +9,7 @@ use std::ops::Range;
 use super::fit::{Count, LeftOut};
 use super::{File, Files, Folder, Level, MAX_FILES, Tree};
 use crate::fit::{counted, left_out};
-use crate::format::{self, fmt_tokens, noun, rel, span, unread_sides_note};
+use crate::format::{self, IGNORED, fmt_tokens, noun, rel, span, unread_sides_note};
 use crate::types::estimate_tokens;
 use tilth_core::program::shown;
 
@@ -165,17 +165,22 @@ fn inside(out: &mut String, folder: &Folder, levels: &[Level], kept: &[Count], i
     }
 }
 
-/// The line under the tree when nothing matched, naming the extensions
-/// that are there; empty when something matched.
+/// The lines under the tree when nothing matched, naming the extensions
+/// that are there and saying that ignore files hid something; empty when something matched.
 fn no_match(tree: &Tree) -> String {
-    match (tree.root.files == 0, tree.extensions.is_empty()) {
-        (false, _) => String::new(),
-        (true, true) => "\nno matches\n".to_owned(),
-        (true, false) => format!(
-            "\nno matches; found extensions: {}\n",
-            format::capped_list(tree.extensions.iter(), EXTENSIONS_SHOWN)
-        ),
+    if tree.root.files > 0 {
+        return String::new();
     }
+    let mut out = "\nno matches".to_owned();
+    if !tree.extensions.is_empty() {
+        let extensions = format::capped_list(tree.extensions.iter(), EXTENSIONS_SHOWN);
+        let _ = write!(out, "; found extensions: {extensions}");
+    }
+    out.push('\n');
+    if tree.ignored {
+        let _ = writeln!(out, "\n> {IGNORED}");
+    }
+    out
 }
 
 /// The flat list: a header, the first `kept` files listed, each with its
@@ -215,6 +220,9 @@ pub(super) fn files(files: &Files<'_>, kept: usize, budget: u64) -> String {
             "\n\nNo matches. Available extensions in scope: {}",
             format::capped_list(files.extensions.iter(), EXTENSIONS_SHOWN)
         );
+    }
+    if files.found == 0 && files.ignored {
+        let _ = write!(out, "\n\n> {IGNORED}");
     }
     if files.as_regex > 0 {
         let _ = write!(

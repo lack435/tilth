@@ -278,6 +278,7 @@ mod tests {
                 .collect(),
             found,
             extensions: Vec::new(),
+            ignored: false,
             as_regex: 0,
         }
     }

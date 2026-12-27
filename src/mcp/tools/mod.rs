@@ -29,9 +29,6 @@ use crate::scope::anchor_path;
 
 /// The walk settings for one call: the server's `walk`, with the call's
 /// `gitignore` argument, when it has one, deciding for this call alone.
-///
-/// Only a tool whose schema lists `gitignore` reads it, so no other tool
-/// honours or refuses the argument.
 const fn walk_for_call(gitignore: Option<bool>, walk: WalkConfig) -> WalkConfig {
     match gitignore {
         Some(respect_gitignore) => WalkConfig {

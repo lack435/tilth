@@ -10,9 +10,9 @@ use std::path::Path;
 
 use tilth_core::{
     Binding, BloomFilterCache, Call, Caller, CallerMatch, CallerWalk, Cancel, DataEntry,
-    DataFormat, DataKey, DataOutline, Dependent, DepsResult, FileType, Import, ImportLine, Lang,
-    LineRange, Link, LocalDep, ModDecl, Outline, OutlineEntry, OutlineKind, Parsed, SymbolPath,
-    TestEntry, TestKind, TilthError, Unit, UnreadSide, Walk, WalkConfig, analyze_deps,
+    DataFormat, DataKey, DataOutline, Dependent, DepsResult, FileType, Flag, Import, ImportLine,
+    Lang, LineRange, Link, LocalDep, ModDecl, Outline, OutlineEntry, OutlineKind, Parsed,
+    SymbolPath, TestEntry, TestKind, TilthError, Unit, UnreadSide, Walk, WalkConfig, analyze_deps,
     detect_file_type, detect_file_type_with_content, extract_imports, find_callers_batch,
     is_external, is_test_file, outline_entries, resolve_related_files, resolve_units,
     rust_mod_declarations, test_entries,
@@ -487,6 +487,27 @@ fn a_walk_whose_flag_is_set_visits_no_file() {
     cancel.set();
     assert!(cancel.is_set());
     assert_eq!(files_with_calls(), 0);
+}
+
+#[test]
+fn a_walk_says_that_ignore_files_hid_something() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".gitignore"), "a.rs\n").unwrap();
+    fs::write(dir.path().join("a.rs"), "fn main() {\n    greet();\n}\n").unwrap();
+    for respect_gitignore in [true, false] {
+        let skipped = Flag::default();
+        let config = WalkConfig {
+            respect_gitignore,
+            skipped: Some(&skipped),
+            ..WalkConfig::default()
+        };
+        let targets = HashSet::from(["greet".to_string()]);
+        let walk = Walk::new(dir.path(), config);
+        let bloom = BloomFilterCache::new();
+        let found = find_callers_batch(&targets, walk, &bloom, None, |sites| sites.len());
+        assert_eq!(found.unwrap().per_file.is_empty(), respect_gitignore);
+        assert_eq!(config.has_skipped(), respect_gitignore);
+    }
 }
 
 #[test]

@@ -30,10 +30,10 @@ tilth reads how code is written, and does not work out types. For `pool.get()` i
 
 A file over about 6,000 tokens comes back as an outline on a terminal, and whole when you pipe it. Markdown, JSON, YAML and TOML files have outlines too, of their headings or keys. Binary, generated and minified files are named and not printed.
 
-A search looks at every file, also those that Git ignores, and skips common build and dependency folders such as `node_modules` and `target`.
+A search leaves out what Git or Perforce ignores, by `.gitignore`, `.p4ignore`, `.p4ignore.txt`, `.ignore` and Git's exclude files, and skips common build and dependency folders such as `node_modules` and `target`. A file or folder that you name is searched even if a rule above it ignores it. An answer that found nothing says so if it left something out.
 
-- `--respect-gitignore`, or `TILTH_RESPECT_GITIGNORE=1` in the environment, leaves out what Git ignores.
-- A `.tilthignore` file, written like a `.gitignore`, leaves out files for tilth alone.
+- `--no-gitignore`, or `TILTH_RESPECT_GITIGNORE=0` in the environment, searches ignored files too. The MCP tools take `gitignore: false` for one call.
+- A `.tilthignore` file, written like a `.gitignore`, leaves out files for tilth alone, and with `!` brings back ones that the other files ignore.
 
 ## Exit codes
 

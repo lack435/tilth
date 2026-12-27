@@ -188,7 +188,7 @@ impl BlastQuery {
             files,
             elsewhere,
             retired: walked.retired,
-            skipped,
+            skipped: Box::new(skipped),
             scope: scope.clone(),
         }))
     }
@@ -271,7 +271,7 @@ pub(crate) struct Callers {
     /// others.
     retired: HashSet<String>,
     /// What may hold callers the counts miss.
-    skipped: Skipped,
+    skipped: Box<Skipped>,
     /// The directory paths are shown relative to.
     scope: PathBuf,
 }
@@ -302,6 +302,7 @@ pub(crate) fn blast_within(
             let walk = WalkConfig {
                 threads,
                 respect_gitignore,
+                skipped: None,
                 cancel,
             };
             queries

@@ -236,6 +236,7 @@ pub(super) fn answer<'a>(
         searched: walk.searched(),
         root: walk.scope,
         glob: walk.glob.is_some(),
+        ignored: walk.config.has_skipped(),
         parts,
     })
 }

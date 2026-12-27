@@ -9,6 +9,7 @@ use serde_json::Value;
 use tilth_core::{BloomFilterCache, WalkConfig};
 
 use super::args::Args;
+use super::walk_for_call;
 use crate::deps;
 use crate::scope::{self, ServerRoot};
 
@@ -19,6 +20,7 @@ pub(super) struct Request<'a> {
     root: Option<&'a Path>,
     budget: Option<u64>,
     full: bool,
+    gitignore: Option<bool>,
 }
 
 impl<'a> Request<'a> {
@@ -32,6 +34,7 @@ impl<'a> Request<'a> {
             root: args.root()?,
             budget: args.whole_number("budget", 1)?,
             full: args.boolean("full")?.unwrap_or(false),
+            gitignore: args.boolean("gitignore")?,
         })
     }
 }
@@ -43,6 +46,7 @@ pub(in crate::mcp) fn tool_deps(
     server_root: Option<&ServerRoot>,
 ) -> Result<String, String> {
     let request = Request::parse(&Args::new(args)?)?;
+    let walk = walk_for_call(request.gitignore, walk);
     let path = super::resolve_read_path(request.path, request.root)?;
     let (scope, fallback) =
         scope::mcp(request.scope, request.root, server_root, walk).map_err(|e| e.to_string())?;

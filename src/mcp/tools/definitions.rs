@@ -224,7 +224,8 @@ fn deps_definition() -> Value {
                 "root": {
                     "type": "string",
                     "description": "Absolute project root; anchors relative paths and scopes. Required with any relative path/scope."
-                }
+                },
+                "gitignore": gitignore_property()
             }
         }
     })
@@ -259,7 +260,8 @@ fn grok_definition() -> Value {
                 "root": {
                     "type": "string",
                     "description": "Absolute project root; anchors relative paths and scopes. Required with any relative path/scope."
-                }
+                },
+                "gitignore": gitignore_property()
             }
         }
     })
@@ -358,12 +360,12 @@ fn write_definition() -> Value {
     })
 }
 
-/// The setting that `tilth_search` and `tilth_list`, which walk on the agent's
-/// behalf, take for one call.
+/// The setting that the tools whose answer is what a walk finds take for one
+/// call.
 fn gitignore_property() -> Value {
     serde_json::json!({
         "type": "boolean",
-        "description": "For this call, honor .gitignore, .ignore, and Git exclude rules when true; bypass them when false. Omit to use the startup setting: off unless the server runs with TILTH_RESPECT_GITIGNORE=1. .tilthignore is always honored."
+        "description": "For this call, true honors .gitignore, .p4ignore, .ignore, and Git exclude rules; false bypasses them. Omit for the startup setting: on unless the server runs with TILTH_RESPECT_GITIGNORE=0. .tilthignore is always honored."
     })
 }
 
@@ -707,16 +709,16 @@ mod tests {
         }
     }
 
-    /// Only the two tools that walk on the agent's behalf carry the per-call
+    /// Only the tools whose answer is what a walk finds carry the per-call
     /// `gitignore` flag, so other schemas pay nothing for it. Its description
     /// names the startup setting, which is the only thing that sets the default.
     #[test]
-    fn gitignore_param_only_on_search_and_list() {
+    fn gitignore_param_only_on_the_tools_that_walk() {
         for edit_mode in [false, true] {
             for tool in tool_definitions(edit_mode) {
                 let name = tool["name"].as_str().unwrap_or("");
                 let param = &tool["inputSchema"]["properties"]["gitignore"];
-                if name == "tilth_search" || name == "tilth_list" {
+                if ["tilth_search", "tilth_list", "tilth_deps", "tilth_grok"].contains(&name) {
                     assert_eq!(param["type"], "boolean", "{name} lacks gitignore");
                     let desc = param["description"].as_str().unwrap_or("");
                     assert!(

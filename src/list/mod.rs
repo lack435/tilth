@@ -72,6 +72,8 @@ struct Tree {
     levels: Vec<Level>,
     /// Every file extension the walk saw, sorted.
     extensions: Vec<String>,
+    /// Whether ignore files hid something from the walk.
+    ignored: bool,
 }
 
 /// The folders and the files at one depth, each in tree order.
@@ -109,6 +111,8 @@ struct Files<'a> {
     found: usize,
     /// Every file extension the walk saw, sorted.
     extensions: Vec<String>,
+    /// Whether ignore files hid something from the walk.
+    ignored: bool,
     /// How many matches `pattern` has as a regex, where it matched no file.
     as_regex: usize,
 }
@@ -170,7 +174,10 @@ fn tree(
         })
         .collect();
     let name = walk.scope.file_name().unwrap_or_else(|| OsStr::new("."));
-    Ok(Tree::new(name, &files, extensions))
+    Ok(Tree {
+        ignored: walk.config.has_skipped(),
+        ..Tree::new(name, &files, extensions)
+    })
 }
 
 /// A matched file, before it has its place in the tree.
@@ -201,6 +208,7 @@ impl Tree {
             root,
             levels,
             extensions,
+            ignored: false,
         }
     }
 }
@@ -263,6 +271,7 @@ fn files<'a>(walk: Walk<'a>, pattern: &'a GlobMatcher) -> Result<Files<'a>, Erro
         listed,
         found,
         extensions,
+        ignored: walk.config.has_skipped(),
         as_regex: 0,
     })
 }

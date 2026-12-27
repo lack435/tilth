@@ -10,6 +10,7 @@ use crate::config::Config;
 use tilth_core::{BloomFilterCache, WalkConfig};
 
 use super::args::Args;
+use super::walk_for_call;
 use crate::grok;
 use crate::scope::{self, ServerRoot};
 
@@ -20,6 +21,7 @@ pub(super) struct Request<'a> {
     root: Option<&'a Path>,
     full: bool,
     budget: Option<u64>,
+    gitignore: Option<bool>,
 }
 
 impl<'a> Request<'a> {
@@ -32,6 +34,7 @@ impl<'a> Request<'a> {
             root: args.root()?,
             full: args.boolean("full")?.unwrap_or(false),
             budget: args.whole_number("budget", 1)?,
+            gitignore: args.boolean("gitignore")?,
         })
     }
 }
@@ -44,6 +47,7 @@ pub(in crate::mcp) fn tool_grok(
     server_root: Option<&ServerRoot>,
 ) -> Result<String, String> {
     let request = Request::parse(&Args::new(args)?)?;
+    let walk = walk_for_call(request.gitignore, walk);
     let (scope, fallback) =
         scope::mcp(request.scope, request.root, server_root, walk).map_err(|e| e.to_string())?;
     grok::grok(

@@ -226,12 +226,17 @@ pub(crate) fn argument(one: &str, many: &str, values: &[String]) -> String {
     }
 }
 
+/// What an answer that found nothing says when ignore files hid something.
+pub(crate) const IGNORED: &str =
+    "Ignored paths were skipped. `gitignore: false` (CLI: --no-gitignore) searches them.";
+
 /// A sentence for each reason `skipped` has something for.
 pub(crate) fn skipped_notes(skipped: &Skipped, held: &str, scope: &Path) -> Vec<String> {
     [
         skipped_files_note(Skip::TooLarge, &skipped.too_large, held, scope),
         skipped_files_note(Skip::Minified, &skipped.minified, held, scope),
         unread_definitions_note(&skipped.unread_sides, scope),
+        skipped.ignored.then(|| IGNORED.to_owned()),
     ]
     .into_iter()
     .flatten()
