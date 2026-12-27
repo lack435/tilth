@@ -144,10 +144,10 @@ def parse_search(text):
     entries = ENTRY.findall(text)
     definitions = [(int(a), int(b or a)) for a, b, kind in entries if kind.startswith("definition")]
     # The header counts `[impl]` entries, which name an implementing type, as definitions too.
-    shown = any(kind.startswith(("definition", "impl")) for _, _, kind in entries)
+    shown = sum(kind.startswith(("definition", "impl")) for _, _, kind in entries)
     others = len(entries) - len(definitions) + len(TEST_ROW.findall(text))
-    if (int(header[1]) and not entries and not others) or (int(header[2] or 0) and not shown):
-        raise ToolFailure(f"the header counts matches that could not be parsed: {text[:200]!r}")
+    if (int(header[1]) and not entries and not others) or shown < int(header[2] or 0):
+        raise ToolFailure(f"the header counts matches that are not shown or could not be parsed: {text[:200]!r}")
     return definitions, others
 
 
@@ -161,17 +161,28 @@ def parse_grok(text, is_error):
     return re.split(r"[\\/]", header[1])[-1], int(header[2])
 
 
+def skip_attributes(line, depth):
+    """Return (what follows the leading `[...]` groups of `line`, how many brackets stay open)."""
+    for index, char in enumerate(line):
+        if char in "[]":
+            depth += 1 if char == "[" else -1
+        elif depth <= 0 and not char.isspace():
+            return line[index:], 0
+    return "", depth
+
+
 def named_line(lines, name, start, end):
     """The line a definition reported as start-end is about: the first one that names it.
 
     The range can start at any number of attributes above that line. Taking only the first keeps
-    `class Foo` from also being credited with the constructor `Foo` inside it. Comments, strings and
-    decorators do not count: `[Option("Foo")]` and `@foo.setter` come before the declaration.
+    `class Foo` from also being credited with the constructor `Foo` inside it. Comments, strings,
+    attributes and decorators do not count: `[Option("Foo")]` and `@foo.setter` precede the declaration.
     """
     word = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+    depth = 0
     for number in range(start, min(end, len(lines)) + 1):
-        line = re.sub(r'"[^"]*"', "", lines[number - 1])
-        if word.search(line) and not line.lstrip().startswith(("//", "/*", "*", "# ", "@")):
+        line, depth = skip_attributes(re.sub(r'"[^"]*"', "", lines[number - 1]), depth)
+        if word.search(line) and not line.startswith(("//", "/*", "*", "# ", "@")):
             return number
     return None
 
@@ -222,6 +233,8 @@ def load_fixture():
             nth = f" #{seen[key]}" if seen[key] > 1 else ""
             label["id"] = f"{path.name} {label['kind']} {label['name']}{nth}"
         files[path.name] = source, labels
+    if not any(label["defines"] for _, labels in files.values() for label in labels):
+        raise Fatal("the fixture has no labelled definitions")
     return files
 
 

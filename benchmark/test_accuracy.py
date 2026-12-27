@@ -55,11 +55,25 @@ class Output(unittest.TestCase):
         text = '# Search: "Shape" in t.py \u2014 1 match\n\n## Tests (1)\n  test_a.py:171 \u2014 class Shape(Base):\n'
         self.assertEqual(accuracy.parse_search(text), ([], 1))
 
+    def test_a_clipped_definition_list_is_an_error(self):
+        entry = "### a.cs:{0} [definition]\n"
+        text = '# Search: "Run" in a.cs \u2014 2 matches (2 definitions, 0 usages)\n\n'
+        self.assertEqual(accuracy.parse_search(text + entry.format(3) + entry.format(9)), ([(3, 3), (9, 9)], 0))
+        with self.assertRaises(accuracy.ToolFailure):
+            accuracy.parse_search(text + entry.format(3))
+
+    def test_an_empty_fixture_is_an_error(self):
+        with tempfile.TemporaryDirectory() as empty, mock.patch.object(accuracy, "FIXTURE", Path(empty)):
+            with self.assertRaises(accuracy.Fatal):
+                accuracy.load_fixture()
+
     def test_a_definition_stands_for_the_first_line_that_names_it(self):
-        lines = ["// Foo", "[A]", "[B]", "[C(\"Foo\")]", "@Foo.setter", "[E]", "class Foo", "{", "  Foo() {}", "}"]
+        lines = ["// Foo", "[A]", "[B]", "[C(\"Foo\")]", "@Foo.setter", "[E(nameof(Foo))]", "[F] class Foo", "{", "  Foo() {}", "}"]
         self.assertEqual(accuracy.named_line(lines, "Foo", 1, 10), 7)
         self.assertEqual(accuracy.named_line(lines, "Foo", 9, 9), 9)
         self.assertIsNone(accuracy.named_line(lines, "Foo", 2, 6))
+        lines = ["[A(new[] { 1 },", "   nameof(Foo))]", "[[nodiscard]] int Foo();"]
+        self.assertEqual(accuracy.named_line(lines, "Foo", 1, 3), 3)
 
 
 class Sampling(unittest.TestCase):
