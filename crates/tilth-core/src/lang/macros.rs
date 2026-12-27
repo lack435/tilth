@@ -36,16 +36,30 @@ const INSIDE: &[&str] = &[
 ];
 
 /// What the parser is given for the name of a macro that declares a type, one
-/// that says what it returns, and a variable. What a type is called with stays:
-/// `typedef void FShut(int32);`.
+/// that says what it returns, a class whose members stand elsewhere, and a
+/// variable. What a type is called with stays: `typedef void FShut(int32);`.
 const TYPE: &str = "typedef void";
 const RETURNING: &str = "typedef";
+const CLASS: &str = "typedef int";
 const VARIABLE: &str = "int";
 
 /// The macros of Unreal that declare a name: what for, and which argument it
-/// is. Each macro is longer than what stands for it. Code that defines one of
+/// is. No macro is shorter than what stands for it. Code that defines one of
 /// these names itself is taken to mean the same by it.
 const NAMING: &[(&str, &str, usize)] = &[
+    ("BEGIN_DEFINE_SPEC", CLASS, 0),
+    ("DECLARE_STATS_GROUP", VARIABLE, 1),
+    ("DECLARE_STATS_GROUP_MAYBE_COMPILED_OUT", VARIABLE, 1),
+    ("DECLARE_STATS_GROUP_SORTBYNAME", VARIABLE, 1),
+    ("DECLARE_STATS_GROUP_VERBOSE", VARIABLE, 1),
+    ("DEFINE_SPEC", CLASS, 0),
+    ("DEFINE_STAT", VARIABLE, 0),
+    ("IMPLEMENT_BDD_AUTOMATION_TEST", CLASS, 0),
+    ("IMPLEMENT_COMPLEX_AUTOMATION_TEST", CLASS, 0),
+    ("IMPLEMENT_CUSTOM_COMPLEX_AUTOMATION_TEST", CLASS, 0),
+    ("IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST", CLASS, 0),
+    ("IMPLEMENT_NETWORKED_AUTOMATION_TEST", CLASS, 0),
+    ("IMPLEMENT_SIMPLE_AUTOMATION_TEST", CLASS, 0),
     ("DECLARE_LOG_CATEGORY_EXTERN", VARIABLE, 0),
     ("DECLARE_LOG_CATEGORY_CLASS", VARIABLE, 0),
     ("DEFINE_LOG_CATEGORY", VARIABLE, 0),
@@ -69,6 +83,22 @@ const DELEGATES: &[(&str, usize)] = &[
     ("DECLARE_EVENT", 1),
     ("DECLARE_MULTICAST_DELEGATE", 0),
     ("DECLARE_TS_MULTICAST_DELEGATE", 0),
+];
+
+/// Those that declare a stat, as their second argument. Each has a form for a
+/// header too, which ends in `_EXTERN`.
+const STATS: &[&str] = &[
+    "DECLARE_CYCLE_STAT",
+    "DECLARE_CYCLE_STAT_WITH_FLAGS",
+    "DECLARE_DWORD_ACCUMULATOR_STAT",
+    "DECLARE_DWORD_COUNTER_STAT",
+    "DECLARE_FLOAT_ACCUMULATOR_STAT",
+    "DECLARE_FLOAT_COUNTER_STAT",
+    "DECLARE_FNAME_STAT",
+    "DECLARE_LLM_MEMORY_STAT",
+    "DECLARE_MEMORY_STAT",
+    "DECLARE_MEMORY_STAT_POOL",
+    "DECLARE_PTR_STAT",
 ];
 
 /// No look ahead passes one of these, so none reads what the next one from
@@ -163,11 +193,14 @@ pub(crate) fn is_annotated(text: &str) -> bool {
 /// What the parser is given for macro `word` if it declares a name, and which
 /// argument that is.
 fn naming(word: &str) -> Option<(&'static str, usize)> {
-    if !word.starts_with(['D', 'U']) {
+    if !word.starts_with(['B', 'D', 'I', 'U']) {
         return None;
     }
     if let Some((_, kind, nth)) = NAMING.iter().find(|(name, ..)| *name == word) {
         return Some((kind, *nth));
+    }
+    if STATS.contains(&word.strip_suffix("_EXTERN").unwrap_or(word)) {
+        return Some((VARIABLE, 1));
     }
     DELEGATES.iter().find_map(|(name, nth)| {
         let calls = word.strip_prefix(name)?;
@@ -719,7 +752,7 @@ impl<'t> Scanner<'t> {
         }
         let is_ended = self.peek() == Some(Kind::Sign(b';'));
         match comma_after {
-            Some(comma) if is_ended && reads != VARIABLE => {
+            Some(comma) if is_ended && matches!(reads, TYPE | RETURNING) => {
                 if name.end < comma.start {
                     parts.push(Misread::blank(name.end..comma.start));
                 }
@@ -1289,14 +1322,16 @@ mod tests {
 
     /// What stands for a macro fits in its name, on one line.
     #[test]
-    fn a_macro_is_longer_than_what_stands_for_it() {
+    fn no_macro_is_shorter_than_what_stands_for_it() {
         let delegates = DELEGATES.iter().map(|(name, _)| (*name, TYPE));
+        let stats = STATS.iter().map(|name| (*name, VARIABLE));
         for (name, reads) in NAMING
             .iter()
             .map(|(n, reads, _)| (*n, *reads))
             .chain(delegates)
+            .chain(stats)
         {
-            assert!(reads.len() < name.len(), "{name}");
+            assert!(reads.len() <= name.len(), "{name}");
         }
     }
 
@@ -1343,6 +1378,8 @@ mod tests {
             "DECLARE_EVENT",
             "DECLARE_DELEGATE(",
             "DEFINE_LOG_CATEGORY",
+            "DEFINE_SPEC(",
+            "DECLARE_PTR_STAT",
         ];
         let mut state = 0x2545_F491_4F6C_DD1D_u64;
         let mut next = |below: usize| {
@@ -1586,6 +1623,29 @@ mod tests {
             (
                 "DECLARE_DELEGATE_OneParam(\n\tFShut\n\t,\n\tint32\n);\nDECLARE_DELEGATE_RetVal(\n\tbool\n,\nFCount\n);\nint a;\n",
                 &["type FShut:2", "type FCount:9", "variable a:11"],
+            ),
+            // A test, whose macro often ends in no semicolon, and a stat.
+            (
+                "IMPLEMENT_SIMPLE_AUTOMATION_TEST(FShutTest, \"Till.Shut\", A | B)\nbool FShutTest::RunTest(const FString& Parameters)\n{\n}\nIMPLEMENT_CUSTOM_COMPLEX_AUTOMATION_TEST(FOpenTest, FBase, \"Till.Open\", A);\nBEGIN_DEFINE_SPEC(FTillSpec, \"Till\", A)\n\tint a;\nEND_DEFINE_SPEC(FTillSpec)\nDEFINE_SPEC(FBoxSpec, \"Box\", A)\nvoid FBoxSpec::Define()\n{\n}\n",
+                &[
+                    "type FShutTest:1",
+                    "function RunTest:2",
+                    "type FOpenTest:5",
+                    "type FTillSpec:6",
+                    "variable a:7",
+                    "type FBoxSpec:9",
+                    "function Define:10",
+                ],
+            ),
+            (
+                "DECLARE_STATS_GROUP(TEXT(\"Till\"), STATGROUP_Till, STATCAT_Advanced);\nDECLARE_CYCLE_STAT(TEXT(\"Shut, all\"), STAT_Shut, STATGROUP_Till);\nDECLARE_MEMORY_STAT_POOL_EXTERN(TEXT(\"Box\"), STAT_Box, STATGROUP_Till, A::B, TILL_API);\nDEFINE_STAT(STAT_Box);\nDECLARE_OTHER_STAT(TEXT(\"Lid\"), STAT_Lid, STATGROUP_Till);\nvoid run()\n{\n\tDECLARE_CYCLE_STAT(TEXT(\"Run\"), STAT_Run, STATGROUP_Till);\n}\n",
+                &[
+                    "variable STATGROUP_Till:1",
+                    "variable STAT_Shut:2",
+                    "variable STAT_Box:3",
+                    "variable STAT_Box:4",
+                    "function run:6",
+                ],
             ),
             // No such macro, and one that is only used or defined.
             (
