@@ -125,7 +125,7 @@ impl Parsed {
     }
 
     /// The root of a tree of the class names that the other leaves out: `Till`
-    /// in the `int Till::* coin;` of a class. Its nodes stand where the text
+    /// in `int Till::* coin;`. Its nodes stand where the text
     /// has the names.
     pub(crate) fn member_classes(&self) -> Option<tree_sitter::Node<'_>> {
         let read = || {

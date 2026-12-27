@@ -63,17 +63,13 @@ pub(super) fn defines_variables(declaration: Node) -> bool {
 }
 
 /// The names of the variables that `declaration` defines. `DEFINE_LOCK(till);`
-/// reads as a type and a name in parentheses, and calls a macro. C++'s grammar
-/// takes the name of a pointer to a member for that of a type.
+/// reads as a type and a name in parentheses, and calls a macro.
 pub(super) fn variables(declaration: Node) -> Vec<Node> {
     if has_child(declaration, "parenthesized_declarator") {
         return Vec::new();
     }
     let mut names = declarators(declaration);
-    names.retain(|name| {
-        let holder = name.parent().map(|holder| holder.kind());
-        name.kind() == "identifier" || holder == Some("pointer_type_declarator")
-    });
+    names.retain(|name| name.kind() == "identifier");
     names
 }
 
