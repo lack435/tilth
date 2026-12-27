@@ -177,11 +177,12 @@ def named_line(lines, name, start, end):
     The range can start at any number of attributes above that line. Taking only the first keeps
     `class Foo` from also being credited with the constructor `Foo` inside it. Comments, strings,
     attributes and decorators do not count: `[Option("Foo")]` and `@foo.setter` precede the declaration.
+    This is a line scan, not a parser: verbatim and multi-line strings are not recognised.
     """
     word = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
     depth = 0
     for number in range(start, min(end, len(lines)) + 1):
-        line, depth = skip_attributes(re.sub(r'"[^"]*"', "", lines[number - 1]), depth)
+        line, depth = skip_attributes(re.sub(r'"(?:\\.|[^"\\])*"', "", lines[number - 1]), depth)
         if word.search(line) and not line.startswith(("//", "/*", "*", "# ", "@")):
             return number
     return None

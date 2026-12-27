@@ -72,8 +72,8 @@ class Output(unittest.TestCase):
         self.assertEqual(accuracy.named_line(lines, "Foo", 1, 10), 7)
         self.assertEqual(accuracy.named_line(lines, "Foo", 9, 9), 9)
         self.assertIsNone(accuracy.named_line(lines, "Foo", 2, 6))
-        lines = ["[A(new[] { 1 },", "   nameof(Foo))]", "[[nodiscard]] int Foo();"]
-        self.assertEqual(accuracy.named_line(lines, "Foo", 1, 3), 3)
+        lines = ["[A(new[] { 1 },", "   nameof(Foo))]", r'[Tag("a \" ] Foo")]', "[[nodiscard]] int Foo();"]
+        self.assertEqual(accuracy.named_line(lines, "Foo", 1, 4), 4)
 
 
 class Sampling(unittest.TestCase):
