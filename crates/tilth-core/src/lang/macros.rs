@@ -184,28 +184,19 @@ fn naming(word: &str) -> Option<(&'static str, usize)> {
 fn defined_anew(text: &str) -> Vec<(&str, usize)> {
     let mut found = Vec::new();
     let mut scanner = Scanner { text, at: 0 };
-    while let Some(b) = scanner.byte(0) {
-        let start = scanner.at;
-        match b {
-            b'/' if scanner.skip_comment() => {}
-            b'"' | b'\'' => scanner.skip_quoted(b),
-            b'#' => {
-                scanner.skip_directive();
-                let line = text[start + 1..scanner.at].trim_start();
-                let Some(line) = line.strip_prefix("define") else {
-                    continue;
-                };
-                let line = line.trim_start();
-                let end = line.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-                let word = &line[..end.unwrap_or(line.len())];
-                if naming(word).is_some() {
-                    found.push((word, start));
-                }
+    loop {
+        let gap = scanner;
+        let Some(token) = scanner.next() else {
+            return found;
+        };
+        for Directive { word, rest, at } in gap.directives(token.start) {
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            let name = &rest[..end.unwrap_or(rest.len())];
+            if word == "define" && naming(name).is_some() {
+                found.push((name, at.start));
             }
-            _ => scanner.at += 1,
         }
     }
-    found
 }
 
 /// A part of a text that the grammar misreads.
@@ -345,6 +336,13 @@ struct Token<'t> {
     kind: Kind<'t>,
     start: usize,
     end: usize,
+}
+
+/// A line for the preprocessor: `#define TILL 1`.
+struct Directive<'t> {
+    word: &'t str,
+    rest: &'t str,
+    at: Range<usize>,
 }
 
 /// The braces around a token.
@@ -567,6 +565,32 @@ impl<'t> Scanner<'t> {
                 _ => self.at += 1,
             }
         }
+    }
+
+    /// The directives before `end`, where the next token starts.
+    fn directives(mut self, end: usize) -> impl Iterator<Item = Directive<'t>> {
+        work::add(end - self.at);
+        std::iter::from_fn(move || {
+            while self.at < end {
+                let start = self.at;
+                match self.byte(0)? {
+                    b'/' if self.skip_comment() => {}
+                    b'#' => {
+                        self.skip_directive();
+                        let line = self.text[start + 1..self.at].trim_start();
+                        let word = line.find(|c: char| !c.is_ascii_alphabetic());
+                        let (word, rest) = line.split_at(word.unwrap_or(line.len()));
+                        return Some(Directive {
+                            word,
+                            rest: rest.trim_start(),
+                            at: start..self.at,
+                        });
+                    }
+                    _ => self.at += 1,
+                }
+            }
+            None
+        })
     }
 
     fn peek(&self) -> Option<Kind<'t>> {
@@ -935,37 +959,26 @@ impl<'t> Scanner<'t> {
         loop {
             let from = self.at;
             let token = self.next()?;
-            work::add(token.start - from);
-            let mut gap = Self { at: from, ..self };
-            while gap.at < token.start {
-                let start = gap.at;
-                match gap.byte(0)? {
-                    b'/' if gap.skip_comment() => {}
-                    b'#' => {
-                        gap.skip_directive();
-                        let line = self.text[start + 1..gap.at].trim_start();
-                        let end = line.find(|c: char| !c.is_ascii_alphabetic());
-                        let is_shown = open.iter().all(Option::is_none);
-                        match &line[..end.unwrap_or(line.len())] {
-                            "if" | "ifdef" | "ifndef" => {
-                                open.push(None);
-                                if is_shown {
-                                    found.push(start..gap.at);
-                                }
-                            }
-                            "elif" | "elifdef" | "elifndef" | "else" => {
-                                open.last_mut()?.get_or_insert(start);
-                            }
-                            "endif" => {
-                                let side = open.pop()?;
-                                if open.iter().all(Option::is_none) {
-                                    found.push(side.unwrap_or(start)..gap.at);
-                                }
-                            }
-                            _ => {}
+            let gap = Self { at: from, ..self };
+            for Directive { word, at, .. } in gap.directives(token.start) {
+                let is_shown = open.iter().all(Option::is_none);
+                match word {
+                    "if" | "ifdef" | "ifndef" => {
+                        open.push(None);
+                        if is_shown {
+                            found.push(at);
                         }
                     }
-                    _ => gap.at += 1,
+                    "elif" | "elifdef" | "elifndef" | "else" => {
+                        open.last_mut()?.get_or_insert(at.start);
+                    }
+                    "endif" => {
+                        let side = open.pop()?;
+                        if open.iter().all(Option::is_none) {
+                            found.push(side.unwrap_or(at.start)..at.end);
+                        }
+                    }
+                    _ => {}
                 }
             }
             match token.kind {
@@ -1607,6 +1620,10 @@ mod tests {
             (
                 "/*\n#define DECLARE_DELEGATE(Name) int Name\n*/\nDECLARE_DELEGATE(FShut);\n",
                 &["type FShut:4"],
+            ),
+            (
+                "auto text = R\"(\n#define DECLARE_DELEGATE(Name) int Name\n)\";\nDECLARE_DELEGATE(FShut);\n",
+                &["variable text:1", "type FShut:4"],
             ),
             (
                 "#define DECLARE_DELEGATE(Name) int Name\nDECLARE_DELEGATE(shut);\nDECLARE_EVENT(Till, FOpened);\n",
