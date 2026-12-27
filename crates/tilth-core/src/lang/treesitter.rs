@@ -209,15 +209,29 @@ pub(crate) fn declared_name(mut node: tree_sitter::Node) -> tree_sitter::Node {
 }
 
 /// The text of a declared-name node, on one line where a C++ template's
-/// arguments wrap. A C++ conversion operator (`operator bool() const`) carries
-/// its parameter list as a declarator of its own; its name is the text before
-/// that declarator.
+/// arguments wrap. A C++ conversion operator (`operator bool() const`) is
+/// named by the text before its parameters, `operator bool`.
 pub(crate) fn name_text(node: tree_sitter::Node, lines: &[&str]) -> String {
     let parameters = (node.kind() == "operator_cast")
-        .then(|| node.child_by_field_name("declarator"))
+        .then(|| conversion_parameters(node))
         .flatten();
     let end = parameters.map_or_else(|| node.end_position(), |p| p.start_position());
     elide_middle(one_line(node, node.start_position(), end, lines))
+}
+
+/// The parameter list of conversion operator `node`. The grammar nests it in
+/// a declarator per `*` and `&` of the type converted to, which are part of
+/// the name: `operator const char*`.
+fn conversion_parameters(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut declarator = node.child_by_field_name("declarator")?;
+    while declarator.kind() != "abstract_function_declarator" {
+        let mut cursor = declarator.walk();
+        // A reference's inner declarator has no field name.
+        declarator = declarator
+            .named_children(&mut cursor)
+            .find(|child| child.kind().ends_with("_declarator"))?;
+    }
+    declarator.child_by_field_name("parameters")
 }
 
 /// The names `node` declares, one in each of its declarators: `a` and `b` in
@@ -732,6 +746,21 @@ mod tests {
                 Lang::Cpp,
                 "Shape::operator bool() const { return true; }\n",
                 "operator bool",
+            ),
+            (
+                Lang::Cpp,
+                "Name::operator const char*() const { return text; }\n",
+                "operator const char*",
+            ),
+            (
+                Lang::Cpp,
+                "Name::operator Other&() { return *other; }\n",
+                "operator Other&",
+            ),
+            (
+                Lang::Cpp,
+                "Name::operator ns::Other *const *() { return 0; }\n",
+                "operator ns::Other *const *",
             ),
             (
                 Lang::Cpp,
