@@ -425,7 +425,7 @@ pub(super) fn owners_in_file(parsed: &Parsed, names: &HashSet<String>) -> Vec<(S
 /// `new`. The check streams the file, so any size costs a few chunks.
 #[must_use]
 pub fn oversized_code_holding(path: &Path, words: &[&str]) -> bool {
-    let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > crate::source::MAX_FILE_SIZE);
+    let too_big = std::fs::metadata(path).is_ok_and(|m| crate::lang::is_too_large(path, m.len()));
     if !too_big {
         return false;
     }

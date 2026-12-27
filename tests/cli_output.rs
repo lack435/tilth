@@ -1331,3 +1331,50 @@ fn a_file_name_that_no_file_has_is_said_to_be_missing_and_searched() {
     assert!(out.contains("No file has the path `Store.json`"), "{out}");
     assert!(out.contains("No `json` is defined in `Store`"), "{out}");
 }
+
+/// An engine's main source files pass 500 KB, and every search left them out.
+/// Generated code, data, and code over 1 MB stay out, and an answer names
+/// them.
+#[test]
+fn a_large_source_file_is_searched_and_other_large_files_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, first: &str, len: usize| {
+        let line = "// A line that fills the file.\n";
+        let text = format!("{first}\n{}", line.repeat(len / line.len()));
+        std::fs::write(dir.path().join(name), text).unwrap();
+    };
+    write(
+        "own.cpp",
+        "void WantedCall() {}\nvoid Use() { WantedCall(); }",
+        900_000,
+    );
+    write("huge.cpp", "void Use() { WantedCall(); }", 1_100_000);
+    write("unit.gen.cpp", "void Use() { WantedCall(); }", 900_000);
+    write(
+        "made.cpp",
+        "// DO NOT EDIT\nvoid Use() { WantedCall(); }",
+        900_000,
+    );
+    write("data.json", "{\"WantedCall\": 1}", 900_000);
+    let answer = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tilth"))
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let symbol = answer(&["WantedCall", "--kind", "symbol"]);
+    assert!(symbol.contains("own.cpp:1-1 [definition]"), "{symbol}");
+    let note = "4 files over 500 KB contain `WantedCall` and were not searched: ";
+    assert!(symbol.contains(note), "{symbol}");
+    for name in ["huge.cpp", "unit.gen.cpp", "made.cpp", "data.json"] {
+        assert!(symbol.contains(name), "{name}: {symbol}");
+    }
+
+    let callers = answer(&["WantedCall", "--kind", "callers"]);
+    assert!(callers.contains("own.cpp:2"), "{callers}");
+    let note = "3 files over 500 KB contain `WantedCall` and were not searched: ";
+    assert!(callers.contains(note), "{callers}");
+}

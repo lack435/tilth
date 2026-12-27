@@ -294,7 +294,7 @@ fn matches_in_file(
     // bundles.
     let file_size = match std::fs::metadata(path) {
         Ok(meta) => {
-            if meta.len() > tilth_core::program::source::MAX_FILE_SIZE {
+            if tilth_core::program::lang::is_too_large(path, meta.len()) {
                 return skipped(Skip::TooLarge);
             }
             meta.len()

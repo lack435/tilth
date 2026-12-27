@@ -63,6 +63,17 @@ pub fn is_generated_by_name(name: &str) -> bool {
     )
 }
 
+/// The last part of the names generators give code files, before the ending.
+const GENERATED_STEMS: &[&str] = &[".gen", ".generated", ".g", ".designer", ".pb", "_pb2"];
+
+/// Whether a code file's `name` is one a generator gives, in any letter case:
+/// `Actor.generated.h`, `Form.Designer.cs`, `api_pb2.py`.
+pub(crate) fn is_generated_code_by_name(name: &str) -> bool {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = stem.to_ascii_lowercase();
+    GENERATED_STEMS.iter().any(|end| stem.ends_with(end))
+}
+
 const GENERATED_MARKERS: &[&[u8]] = &[
     b"@generated",
     b"DO NOT EDIT",
@@ -148,6 +159,21 @@ mod tests {
         assert!(is_minified_by_name("app.min.js"));
         assert!(is_minified_by_name("vendor.MIN.css"));
         assert!(is_minified_by_name("foo.bar.min.js"));
+    }
+
+    #[test]
+    fn a_generated_code_file_is_known_by_its_name() {
+        for name in [
+            "Actor.generated.h",
+            "Actor.gen.cpp",
+            "Form.Designer.cs",
+            "api_pb2.py",
+        ] {
+            assert!(is_generated_code_by_name(name), "{name}");
+        }
+        for name in ["Actor.h", "generated.cpp", "oxygen.cpp", "Designer.cs"] {
+            assert!(!is_generated_code_by_name(name), "{name}");
+        }
     }
 
     #[test]

@@ -224,9 +224,9 @@ impl Asked<'_> {
 
     /// Whether a file's outline lists at most `outline::OUTLINE_CAP` entries:
     /// one a full read shows for a file over its cap, and that of a file over
-    /// the size limit search and the parse cache skip.
+    /// `MAX_DATA_SIZE`.
     fn is_capped(&self, byte_len: u64) -> bool {
-        self.full_cap.is_some() || byte_len > tilth_core::program::source::MAX_FILE_SIZE
+        self.full_cap.is_some() || byte_len > tilth_core::program::source::MAX_DATA_SIZE
     }
 }
 
@@ -540,7 +540,7 @@ mod tests {
                 matches!(outline::View::of(&path, file_type), outline::View::Ends(_)),
                 "{name}"
             );
-            let capped = full || content.len() as u64 > tilth_core::program::source::MAX_FILE_SIZE;
+            let capped = full || content.len() as u64 > tilth_core::program::source::MAX_DATA_SIZE;
             let text = strip_bom(&content);
             let outline = outline::generate(&path, file_type, text, outline::max_lines(capped));
             let lines = count_lines(content.as_bytes());
