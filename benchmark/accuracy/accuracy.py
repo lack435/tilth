@@ -415,7 +415,10 @@ def rank(seed, *parts):
 
 
 def scan(root, seed, limit):
-    """Source files, relative to `root`, from directories visited in `rank` order until `limit` files are seen."""
+    """Source files, relative to `root`, from directories visited in `rank` order until `limit` files are seen.
+
+    The directory that reaches the limit is finished: a stop inside it would keep whichever files the OS lists first.
+    """
     pending, found, seen = [(b"", "")], defaultdict(list), 0
     while pending and seen < limit:
         directory = heapq.heappop(pending)[1]
@@ -572,7 +575,7 @@ def main():
     sample.add_argument("--details", metavar="FILE", help="write the result of every probe")
     sample.add_argument("--per-kind", type=int, default=60, metavar="N")
     sample.add_argument("--seed", type=int, default=7)
-    sample.add_argument("--scan-files", type=int, default=200_000, metavar="N", help="files to visit per root")
+    sample.add_argument("--scan-files", type=int, default=200_000, metavar="N", help="files to visit per root, rounded up to whole directories")
     for mode in (fixture, sample):
         mode.add_argument("--timeout", type=float, default=60, metavar="SECONDS", help="limit for one call")
     args = parser.parse_args()
