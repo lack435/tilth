@@ -785,6 +785,7 @@ mod tests {
             name: "exit_code".to_string(),
             range: LineRange::new(4, 6).unwrap(),
             weight: 100,
+            linked: None,
         };
         let line = "    pub fn exit_code(&self) -> i32 {";
         let hit = Hit::new(&p, 4, line, 7, SystemTime::now(), kind);
@@ -823,6 +824,7 @@ mod tests {
                 name: "f".to_owned(),
                 range: LineRange::new(line, last).unwrap(),
                 weight: 100,
+                linked: None,
             };
             Hit::new(&path, line, "", 9, SystemTime::now(), kind)
         };
@@ -1049,6 +1051,7 @@ mod tests {
             name: "handle_request".to_string(),
             range: LineRange::new(1, 200).unwrap(),
             weight: 0,
+            linked: None,
         });
         assert_eq!(boost_query(&plain), Some("handle_request"));
 

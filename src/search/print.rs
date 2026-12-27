@@ -992,6 +992,7 @@ pub(crate) mod tests {
                 name: name.to_string(),
                 range: LineRange::one(line),
                 weight,
+                linked: None,
             };
             Hit::new(
                 &p,

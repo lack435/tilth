@@ -1,11 +1,12 @@
 //! The definition a grok is about: its target's text read as a name or as a
 //! line of a file, and that resolved to a definition and its file.
 
+use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use tilth_core::program::lang::outline_language;
-use tilth_core::program::scope::decorated_definition_line;
+use tilth_core::program::scope::{Linked, decorated_definition_line};
 use tilth_core::program::shown;
 use tilth_core::{
     FileType, Lang, LineRange, OutlineEntry, Parsed, UnreadSide, Walk, detect_file_type,
@@ -69,7 +70,8 @@ pub(super) fn resolve(spec: &str, walk: Walk<'_>, config: &Config) -> Result<Res
     }
 }
 
-/// Resolve a symbol target to its top-ranked definition. A qualified target
+/// Resolve a symbol target to its top-ranked definition, or to the body of the
+/// function that only declares, wherever the body ranks. A qualified target
 /// (`Type::method`, `Type.method`) resolves among the definitions its owner
 /// holds. When the owner holds none, the error lists the definitions of the
 /// name there are, so the next call can name one, and the files that hold
@@ -79,12 +81,26 @@ pub(super) fn resolve_by_name(
     walk: Walk<'_>,
     config: &Config,
 ) -> Result<Resolved, Error> {
-    // Only the top-ranked definition is used, so the short match list is
-    // enough; the count of the others comes from the exact total. Grok's own
-    // caps come from `GrokCaps`.
-    let result = crate::search::symbol::search(name, walk, None, false)?;
-    let mut definitions = result.matches.iter();
-    let Some((top, range)) = definitions.find_map(|m| Some((m, m.range()?))) else {
+    let result = crate::search::symbol::definitions(name, walk)?;
+    let top = result.matches.first().map(|top| {
+        let declared = top.linked().filter(|top| !top.has_body());
+        let body = declared.and_then(|declared| {
+            let linked = || result.matches.iter().filter_map(|m| Some((m.linked()?, m)));
+            let bodies =
+                linked().filter_map(|(body, m)| Some((body.as_body_of(declared)?, body, m)));
+            let mut bodies: Vec<_> = bodies.collect();
+            // Those that name the most come first. Bodies of `declared` that
+            // name as many name the same, so the first stands for them all.
+            bodies.sort_by_key(|(named, ..)| Reverse(*named));
+            bodies.dedup_by_key(|(named, ..)| *named);
+            let is_sure =
+                |body: &Linked| !linked().any(|(other, _)| body.may_be_of_another(declared, other));
+            let body = bodies.into_iter().find(|(_, body, _)| is_sure(body));
+            body.map(|(.., m)| m)
+        });
+        body.unwrap_or(top)
+    });
+    let Some((top, range)) = top.and_then(|top| Some((top, top.range()?))) else {
         let suggestion = (!result.other_owners.is_empty())
             .then(|| crate::search::owner_candidates(name, &result.other_owners, walk.scope));
         return Err(if result.skipped.is_empty() && !result.skipped.ignored {

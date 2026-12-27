@@ -72,6 +72,7 @@ fn change_of(
     let change = SymbolChange {
         name: named.identity.name.clone(),
         binds: named.binds.clone(),
+        is_prototype: named.is_prototype,
         parent: named.parent.clone(),
         kind: named.identity.kind,
         change,

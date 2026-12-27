@@ -38,6 +38,11 @@ pub fn search(
     search_capped(query, walk, context, max_matches, max_matches)
 }
 
+/// All the definitions of `query`, best first, and no usages.
+pub(crate) fn definitions(query: &str, walk: Walk<'_>) -> Result<SearchResult, Error> {
+    search_capped(query, walk, None, usize::MAX, 0)
+}
+
 /// The regex for `text` as a whole word. A boundary is asserted only next to
 /// a word character: `\b` cannot follow the `!` of Ruby's `save!`.
 pub(crate) fn word_pattern(text: &str) -> String {
@@ -157,7 +162,7 @@ struct FileCount {
 
 /// What a symbol search found in one file.
 struct FileFound {
-    /// Its first `keep` matches in display order.
+    /// Its first `keep` matches in display order, and any more definitions.
     kept: Vec<Hit>,
     count: FileCount,
     /// See [`FileDefs`].
@@ -167,7 +172,7 @@ struct FileFound {
 
 impl FileFound {
     /// What `found` in the file at `path`, in display order, adds to a search
-    /// under `scope`: its counts, and its first `keep` matches.
+    /// under `scope`: its counts, its definitions, and its first `keep` matches.
     fn of(found: FileDefs, path: &Path, scope: &Path, keep: usize) -> Self {
         let mut matches = found.matches;
         // Two grammar nodes can name one definition, as a C `typedef
@@ -188,7 +193,8 @@ impl FileFound {
             constructors: found.constructors,
             facets: super::facets::count_file(path, scope, &matches),
         };
-        matches.truncate(keep);
+        // Usages rank last.
+        matches.truncate(keep.max(count.definitions));
         Self {
             kept: matches,
             count,
@@ -201,7 +207,7 @@ impl FileFound {
 /// What a symbol search found in every file, in path order.
 #[derive(Default)]
 struct Walked {
-    /// The first `keep` matches of each file.
+    /// The first `keep` matches of each file, and any more definitions.
     kept: Vec<Hit>,
     per_file: Vec<FileCount>,
     skipped: Skipped,
@@ -211,7 +217,8 @@ struct Walked {
 
 /// Walk once and collect the definitions and usages of `query`.
 /// Every file is visited and counted, so the totals are exact. Only the
-/// first `keep` matches of each file in display order are held. That loses
+/// definitions and the first `keep` matches of each file in display order are
+/// held. That loses
 /// none of the first `keep` of all: the order is total across files, since
 /// it ends on path and line.
 fn walk_scope(

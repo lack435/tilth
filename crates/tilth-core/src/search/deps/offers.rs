@@ -113,8 +113,8 @@ fn prototypes(parsed: &Parsed) -> Vec<&str> {
 }
 
 /// The names other files can use the target by, from its outline `entries`
-/// in `lang` and those it only `declared`, as a use spells them: sorted, each
-/// once.
+/// in `lang`, but for prototypes, and those it only `declared`, as a use spells
+/// them: sorted, each once.
 pub(super) fn exported_names<'a>(
     entries: &'a [OutlineEntry],
     declared: &[&'a str],
@@ -148,7 +148,8 @@ pub(super) fn exported_names<'a>(
 fn declared_only(entries: &[OutlineEntry]) -> HashSet<&str> {
     let with_members = entries
         .iter()
-        .chain(entries.iter().flat_map(|e| &e.children));
+        .chain(entries.iter().flat_map(|e| &e.children))
+        .filter(|entry| !entry.is_prototype);
     let (declared, bodied): (Vec<_>, Vec<_>) = with_members.partition(|entry| entry.bodiless);
     let bodied: HashSet<&str> = bodied.iter().flat_map(|entry| entry.names()).collect();
     let declared = declared.iter().flat_map(|entry| entry.names());
@@ -166,13 +167,14 @@ fn held_by_members(entries: &[OutlineEntry]) -> HashSet<&str> {
     names.filter(|name| !nearer.contains(name)).collect()
 }
 
-/// `entries` and all they hold, each before what it holds. The outline lists the
+/// `entries` and all they hold but prototypes, each before what it holds. The outline lists the
 /// members of a type in a module, as of one in a file, and none of a type in
 /// another.
 fn with_members<'a>(entries: &'a [OutlineEntry]) -> Vec<&'a OutlineEntry> {
     let members =
         |entry: &'a OutlineEntry| std::iter::once(entry).chain(with_members(&entry.children));
-    entries.iter().flat_map(members).collect()
+    let defined = entries.iter().filter(|entry| !entry.is_prototype);
+    defined.flat_map(members).collect()
 }
 
 /// What a use in another file spells of `name`, which an entry has in `lang`:

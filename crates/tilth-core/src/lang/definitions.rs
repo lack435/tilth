@@ -220,6 +220,9 @@ impl Thing {
 pub enum Reader {
     /// Symbol search, which finds a definition by its name.
     Search,
+    /// What a name in code can lead to: as a search has it, but for a
+    /// prototype, whose name is another definition's.
+    Code,
     /// The scope of a line, which names the definition around it.
     Scope,
     /// The outline, which lists the definitions of a file and their members.
@@ -231,8 +234,13 @@ impl Reader {
         match self {
             // The definition an `export` wraps is found by itself.
             Self::Search => row.thing != Thing::Export && !row.has(Difference::NotInSearch),
+            Self::Code => Self::Search.takes(row) && !row.has(Difference::Prototype),
             // Code in a field's initializer is in the type.
-            Self::Scope => row.thing != Thing::Field && !row.has(Difference::NotInScope),
+            Self::Scope => {
+                row.thing != Thing::Field
+                    && !row.has(Difference::NotInScope)
+                    && !row.has(Difference::Prototype)
+            }
             Self::Outline => row.outlined().is_some() && !row.has(Difference::NotInOutline),
         }
     }
@@ -243,7 +251,7 @@ impl Reader {
         row.thing.is_binding()
             // A search finds a global wherever it is set. The code that sets
             // it runs in the function, so that is the code's scope.
-            && !(self == Self::Search && row.thing == Thing::Global)
+            && !(matches!(self, Self::Search | Self::Code) && row.thing == Thing::Global)
     }
 }
 
@@ -257,6 +265,10 @@ pub(crate) enum Difference {
     NotInScope,
     /// The outline does not list it: the name is in another row's entry.
     NotInOutline,
+    /// It repeats the head of a function that is defined apart: a search
+    /// finds it, the outline lists it where the body is not beside it, and
+    /// code never leads to it.
+    Prototype,
     /// The outline lists it as an entry of this kind.
     OutlinedAs(OutlineKind),
     /// It ranks at this weight.
@@ -542,6 +554,11 @@ impl<'t> Definition<'t> {
     /// it runs another definition.
     pub(crate) fn is_bodiless(&self) -> bool {
         self.row.thing == Thing::Signature
+    }
+
+    /// See [`Difference::Prototype`].
+    pub(crate) fn is_prototype(&self) -> bool {
+        self.row.has(Difference::Prototype)
     }
 }
 
