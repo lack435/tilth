@@ -50,9 +50,9 @@ const OWN_FOLDERS: [&str; 4] = ["Public", "Private", "Classes", "Internal"];
 const SHOWN_FOLDERS: [&str; 3] = ["Public", "Classes", "Internal"];
 
 /// How deep below `Source` a module is looked for, and below `Plugins` a
-/// plugin. Unreal groups them in up to three folders, one in another. A folder
+/// plugin. Unreal projects group them in up to five folders, one in another. A folder
 /// of another project's code holds no module, and can be far deeper.
-const MAX_DEPTH: usize = 4;
+const MAX_DEPTH: usize = 6;
 
 /// What a search for an include's file came to.
 enum Search {

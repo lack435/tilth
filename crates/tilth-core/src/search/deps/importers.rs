@@ -349,8 +349,11 @@ fn names_files_in_any_case(file: &Path) -> bool {
     resolver.is_some_and(|resolver| resolver.may_name.is_some())
 }
 
-/// Whether `text` holds `word`, whatever the case of its ASCII letters.
+/// Whether `text` may hold `word` in any case. Of a word with other letters
+/// than ASCII's, its longest part without them is looked for.
 fn holds_in_any_case(text: &[u8], word: &[u8]) -> bool {
+    let parts = word.split(|byte| !byte.is_ascii());
+    let word = parts.max_by_key(|part| part.len()).unwrap_or(word);
     let Some(first) = word.first() else {
         return true;
     };
@@ -635,5 +638,27 @@ fn import_rules_of(path: &Path) -> Option<&'static ImportRules> {
     match detect_file_type(path) {
         FileType::Code(lang) => Some(&spec(lang).imports),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds_in_any_case;
+
+    #[test]
+    fn a_word_is_looked_for_by_its_letters_that_have_one_other_case() {
+        for (text, word, holds) in [
+            ("#include \"PANEL.h\"", "Panel", true),
+            ("#include \"Pane.h\"", "Panel", false),
+            ("#include \"\u{fc}ber.h\"", "\u{dc}ber", true),
+            ("#include \"Panel.h\"", "\u{dc}ber", false),
+            ("anything", "\u{dc}", true),
+        ] {
+            assert_eq!(
+                holds_in_any_case(text.as_bytes(), word.as_bytes()),
+                holds,
+                "{word}"
+            );
+        }
     }
 }

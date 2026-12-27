@@ -104,8 +104,11 @@ impl Reference {
         };
         let path = import.source.trim_matches('"');
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        file.file_name()
-            .is_some_and(|file| file.eq_ignore_ascii_case(name))
+        // What is one name to Windows in other letters is left to the disk.
+        !name.is_ascii()
+            || file
+                .file_name()
+                .is_some_and(|file| !file.is_ascii() || file.eq_ignore_ascii_case(name))
     }
 
     /// What this reference takes from each unit it names. A unit can come

@@ -298,20 +298,20 @@ fn a_header_another_module_shows_comes_before_one_above_the_module() {
 }
 
 #[test]
-fn a_module_is_looked_for_in_up_to_three_folders_of_modules() {
+fn a_module_is_looked_for_in_up_to_five_folders_of_modules() {
     assert_resolves(
         &[
             "Game/Source/Shop/Shop.Build.cs",
-            "Game/Source/1/2/3/Far/Far.Build.cs",
-            "Game/Source/1/2/3/Far/Public/Far.h",
-            "Game/Source/1/2/3/4/Gone/Gone.Build.cs",
-            "Game/Source/1/2/3/4/Gone/Public/Gone.h",
+            "Game/Source/1/2/3/4/5/Far/Far.Build.cs",
+            "Game/Source/1/2/3/4/5/Far/Public/Far.h",
+            "Game/Source/1/2/3/4/5/6/Gone/Gone.Build.cs",
+            "Game/Source/1/2/3/4/5/6/Gone/Public/Gone.h",
         ],
         &[
             (
                 "Game/Source/Shop/A.cpp",
                 "Far.h",
-                "Game/Source/1/2/3/Far/Public/Far.h",
+                "Game/Source/1/2/3/4/5/Far/Public/Far.h",
             ),
             ("Game/Source/Shop/A.cpp", "Gone.h", ""),
         ],
