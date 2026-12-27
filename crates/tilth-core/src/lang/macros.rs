@@ -832,12 +832,17 @@ impl<'t> Scanner<'t> {
             }
             if name == name_end {
                 // `::Till::*`, and never a `::*` without a class.
-                return start.map(|_| at);
+                start = start.map(|_| at);
+                break;
             }
             start = Some(name);
             at = back(name);
         }
-        start.filter(|start| *start > earliest || earliest == 0)
+        // Behind a comment the class can go on: `shop /* a */ ::Till::*`.
+        let is_whole = |start: &usize| !bytes[..back(*start)].ends_with(b"*/");
+        start
+            .filter(|start| *start > earliest || earliest == 0)
+            .filter(is_whole)
     }
 
     /// The parts around the name that macro `token` declares as its argument
@@ -1870,6 +1875,8 @@ mod tests {
             "::*",
             "a>::*b",
             "struct Box { int Till:: /* a */ * b; };",
+            "struct Box { int shop /* a */ ::Till::* b; };",
+            "struct Box { int shop:: /* a */ Till::* b; };",
             "struct Box { int Till</* < */ int>::* a; };",
             "struct Box { int Till<'<'>::* a; };",
             "struct Box { void run(int Till::* a, int (Till::*b)(int)); };",
