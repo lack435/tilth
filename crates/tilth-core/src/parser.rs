@@ -90,7 +90,7 @@ pub(crate) fn plain_text(literal: tree_sitter::Node) -> Option<tree_sitter::Node
 /// node keeps its place in `text`, so one that spans a conflict spans its
 /// markers too.
 #[must_use]
-pub fn tree(grammar: &tree_sitter::Language, text: &str) -> Option<tree_sitter::Tree> {
+pub(crate) fn tree(grammar: &tree_sitter::Language, text: &str) -> Option<tree_sitter::Tree> {
     let read = |ranges: &[tree_sitter::Range]| {
         let tree = tree_of(grammar, text, ranges)?;
         Some((unread(&tree), tree))
@@ -158,7 +158,10 @@ pub(crate) fn tree_without_markers(
 /// `text` parsed with `grammar` with its conflict markers in it, for a check
 /// of what the grammar cannot read. `None` as for [`tree`].
 #[must_use]
-pub fn tree_as_written(grammar: &tree_sitter::Language, text: &str) -> Option<tree_sitter::Tree> {
+pub(crate) fn tree_as_written(
+    grammar: &tree_sitter::Language,
+    text: &str,
+) -> Option<tree_sitter::Tree> {
     tree_of(grammar, text, &[])
 }
 

@@ -444,6 +444,7 @@ pub(crate) const SPEC: LangSpec = LangSpec {
     extensions: &["scala", "sc", "sbt", "mill"],
     filenames: &[],
     by_content: None,
+    macros: None,
     compile_target: false,
     grammar: Some(tree_sitter_scala::LANGUAGE),
     callee_query: Some(CALLEE_QUERY),

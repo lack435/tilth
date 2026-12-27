@@ -116,6 +116,7 @@ pub(crate) const SPEC: LangSpec = LangSpec {
     extensions: &["cs"],
     filenames: &[],
     by_content: None,
+    macros: None,
     compile_target: false,
     grammar: Some(tree_sitter_c_sharp::LANGUAGE),
     callee_query: Some(CALLEE_QUERY),

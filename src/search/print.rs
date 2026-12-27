@@ -725,8 +725,7 @@ pub(crate) mod tests {
     use std::time::SystemTime;
 
     use tilth_core::program::cache::OutlineCache;
-    use tilth_core::program::lang::outline_language;
-    use tilth_core::{BloomFilterCache, Lang, Walk, WalkConfig};
+    use tilth_core::{BloomFilterCache, Lang, Parsed, Walk, WalkConfig};
 
     use super::*;
     use crate::search::{content, enrich::Reader};
@@ -760,10 +759,9 @@ pub(crate) mod tests {
     /// Every identifier in the Rust `code`, comments and strings left out,
     /// so a grouped import or a method call names its parts.
     pub(crate) fn identifiers(code: &str) -> HashSet<&str> {
-        let rust = outline_language(Lang::Rust).unwrap();
-        let tree = tilth_core::program::parser::tree(&rust, code).unwrap();
+        let parsed = Parsed::new(code.to_owned(), Lang::Rust).unwrap();
         let mut names = HashSet::new();
-        let mut nodes = vec![tree.root_node()];
+        let mut nodes = vec![parsed.root()];
         while let Some(node) = nodes.pop() {
             if node.child_count() == 0 && node.kind().ends_with("identifier") {
                 names.insert(&code[node.byte_range()]);

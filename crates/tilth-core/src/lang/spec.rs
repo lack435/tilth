@@ -6,6 +6,7 @@
 //! constant or function (`TestRules::BY_DIRECTORY`, `OutlineWords::COMMON`);
 //! each language's file holds what is its own.
 
+use std::ops::Range;
 use std::path::Path;
 
 use tree_sitter::{Node, Point};
@@ -20,6 +21,9 @@ use crate::types::{Lang, OutlineKind, TestEntry};
 /// Signature of [`LangSpec::callee_filter`]: the captured node and the file's
 /// bytes.
 pub(crate) type CalleeFilterFn = fn(&tree_sitter::Node, &[u8]) -> bool;
+
+/// Signature of [`LangSpec::macros`]: the file's text.
+pub(crate) type MacrosFn = fn(&str) -> Vec<Range<usize>>;
 
 /// Signature of [`CallForms::around`]: what the call is written through, the
 /// called name, and the file's text.
@@ -110,6 +114,9 @@ pub struct LangSpec {
     /// The language of a file these name, by its path and text
     /// (`refine_lang`). `None` where no other language shares a name.
     pub(crate) by_content: Option<fn(&Path, &str) -> Lang>,
+    /// Where a text holds macros that the grammar misreads, in order. The
+    /// parser is given spaces for them (`Parsed`).
+    pub(crate) macros: Option<MacrosFn>,
     /// Whether another language here compiles to it, so that a file of it may
     /// be the output of a source of the same name.
     pub compile_target: bool,

@@ -11,6 +11,7 @@ pub(crate) const SPEC: LangSpec = LangSpec {
     extensions: &["mk"],
     filenames: &["Makefile", "makefile", "GNUmakefile"],
     by_content: None,
+    macros: None,
     compile_target: false,
     grammar: None,
     callee_query: None,

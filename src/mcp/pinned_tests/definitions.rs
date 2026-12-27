@@ -11,7 +11,6 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use tilth_core::program::lang::outline_language;
 use tilth_core::program::scope::enclosing_definition_at;
 use tilth_core::program::table::spec;
 use tilth_core::{Lang, OutlineEntry, Parsed, Walk, WalkConfig, outline_entries};
@@ -67,10 +66,10 @@ fn heading(line: &str) -> Option<&str> {
 /// The kind and first row of every named node of `text`; a call is of the
 /// kind of the word it starts with, too, and so is an attribute (`@type`).
 fn kinds(lang: Lang, text: &str) -> Vec<(String, usize)> {
-    let tree = tilth_core::program::parser::tree(&outline_language(lang).unwrap(), text).unwrap();
-    assert!(!tree.root_node().has_error(), "{lang:?} does not parse");
+    let parsed = Parsed::new(text.to_owned(), lang).unwrap();
+    assert!(!parsed.root().has_error(), "{lang:?} does not parse");
     let mut kinds = Vec::new();
-    let mut nodes = vec![tree.root_node()];
+    let mut nodes = vec![parsed.root()];
     while let Some(node) = nodes.pop() {
         let row = node.start_position().row;
         if node.is_named() {

@@ -6,10 +6,11 @@ use std::path::Path;
 use tree_sitter::{Node, Point};
 
 use crate::lang::definitions::{Definitions, Difference, Row, Thing};
-use crate::lang::entries::{DocMarks, header, header_end};
+use crate::lang::entries::{DocMarks, header, header_end, header_start};
 use crate::lang::import_rules::{
     Binding, Import, ImportRules, Reference, Resolver, Statements, Target, module_by_stem, text,
 };
+use crate::lang::macros::{TYPE_WORDS, is_annotated, is_export, misread, work};
 use crate::lang::spec::{
     CallForms, EntryRules, LangSpec, NameRule, OutlineWords, StdlibRule, StripFamily, TestRules,
 };
@@ -111,12 +112,22 @@ fn macro_or_header_end(
 }
 
 /// `#define` stands before the name of a macro however the source spaces it.
+/// The macro that exports a function stands before its node.
 fn signature(node: Node, end: Point, lines: &[&str]) -> String {
     let named = macro_parameters(node).zip(extract_definition_name(node, lines));
-    named.map_or_else(
-        || header(node, end, lines),
-        |(parameters, name)| format!("#define {name}{}", header(parameters, end, lines)),
-    )
+    if let Some((parameters, name)) = named {
+        return format!("#define {name}{}", header(parameters, end, lines));
+    }
+    let start = header_start(node, lines);
+    let before = lines.get(start.row).and_then(|l| l.get(..start.column));
+    let export = before
+        .and_then(|before| before.split_whitespace().next_back())
+        .filter(|word| is_export(word));
+    let header = header(node, end, lines);
+    match export {
+        Some(export) => format!("{export} {header}"),
+        None => header,
+    }
 }
 
 pub(crate) const SPEC: LangSpec = LangSpec {
@@ -124,6 +135,7 @@ pub(crate) const SPEC: LangSpec = LangSpec {
     extensions: &["c", "h"],
     filenames: &[],
     by_content: Some(header_lang),
+    macros: Some(misread),
     compile_target: false,
     grammar: Some(tree_sitter_c::LANGUAGE),
     callee_query: Some(CALLEE_QUERY),
@@ -470,8 +482,9 @@ fn tokens(src: &str) -> Vec<(Token<'_>, bool)> {
     out
 }
 
-/// Whether C/C++ source holds syntax only C++ has: a class with a body or a
-/// base list, a namespace, a template, an access specifier, or a `::` scope
+/// Whether C/C++ source holds syntax only C++ has: a class, a struct with a
+/// base, a namespace, a template, an access specifier, a reference, a member
+/// that is `virtual` or `const`, an annotation of Unreal, or a `::` scope
 /// outside a C23 attribute list (`[[gnu::cold, gnu::unused]]`). C++ keywords
 /// used as C identifiers (`struct list *new`) and words in comments or
 /// strings do not count. Neither does `extern "C" { ... }`: a portable C
@@ -480,6 +493,7 @@ fn has_cpp_syntax(src: &str) -> bool {
     use Token::{Ident, Punct};
     let toks = tokens(src);
     let at = |i: usize| toks.get(i).map(|t| t.0);
+    let before = |i: usize| i.checked_sub(1).and_then(at);
     // How deep the walk is inside `[[ ... ]]`, by bracket.
     let mut attribute_depth = 0usize;
     for (i, &(tok, line_start)) in toks.iter().enumerate() {
@@ -493,9 +507,7 @@ fn has_cpp_syntax(src: &str) -> bool {
         let cpp = match word {
             "class" => {
                 matches!(at(i + 1), Some(Ident(_)))
-                    && toks[i + 2..]
-                        .iter()
-                        .map(|t| t.0)
+                    && head_after(&toks[i + 1..])
                         .find(|t| {
                             matches!(t, Punct(b'{' | b':' | b';' | b'(' | b')' | b'=' | b'}'))
                         })
@@ -509,6 +521,41 @@ fn has_cpp_syntax(src: &str) -> bool {
             "public" | "private" | "protected" => {
                 line_start && at(i + 1) == Some(Punct(b':')) && at(i + 2) != Some(Punct(b':'))
             }
+            // `struct till : box {`. A bit-field, `struct till t : BITS;`,
+            // ends before a brace. C23 has `enum side : int {` too, but C's
+            // grammar reads few of the types it can name.
+            "struct" | "enum" => {
+                let mut head = head_after(&toks[i + 1..]);
+                let mut after_name = head.by_ref().skip_while(|t| matches!(t, Ident(_)));
+                after_name.next() == Some(Punct(b':'))
+                    && matches!(at(i + 1), Some(Ident(_)))
+                    && matches!(after_name.next(), Some(Ident(_)))
+                    && after_name.find(|t| matches!(t, Punct(b'{' | b';'))) == Some(Punct(b'{'))
+            }
+            "virtual" | "explicit" | "friend" => line_start && matches!(at(i + 1), Some(Ident(_))),
+            "using" => {
+                line_start
+                    && matches!(at(i + 1), Some(Ident(_)))
+                    && (at(i + 1) == Some(Ident("namespace")) || at(i + 2) == Some(Punct(b'=')))
+            }
+            // `const box &b`, and `int count() const;`
+            "const" => {
+                (matches!(at(i + 1), Some(Ident(_))) && at(i + 2) == Some(Punct(b'&')))
+                    || (before(i) == Some(Punct(b')'))
+                        && matches!(at(i + 1), Some(Punct(b';' | b'{'))))
+            }
+            "override" => {
+                matches!(before(i), Some(Punct(b')') | Ident("const")))
+                    && matches!(at(i + 1), Some(Punct(b';' | b'{')))
+            }
+            "bool" | "char" | "double" | "float" | "int" => at(i + 1) == Some(Punct(b'&')),
+            // `bool operator==(`, but not C's `int operator = 1;`.
+            "operator" => {
+                let is_sign = |sign| !b"([,:;)".contains(&sign);
+                matches!(before(i), Some(Ident(word)) if word != "return")
+                    && matches!(at(i + 1), Some(Punct(sign)) if is_sign(sign))
+                    && (at(i + 1) != Some(Punct(b'=')) || at(i + 2) == Some(Punct(b'=')))
+            }
             // `a::b`, but not a C23 attribute `[[gnu::unused]]`.
             _ => {
                 attribute_depth == 0
@@ -521,7 +568,16 @@ fn has_cpp_syntax(src: &str) -> bool {
             return true;
         }
     }
-    false
+    is_annotated(src)
+}
+
+/// The tokens of `toks`, which follow the `struct` or the like of a type, up
+/// to the next such word. So `struct a : box<struct b> {` alone does not show
+/// C++; following it would read a malformed text again and again.
+fn head_after<'s>(toks: &[(Token<'s>, bool)]) -> impl Iterator<Item = Token<'s>> {
+    let toks = toks.iter().map(|t| t.0);
+    let read = toks.inspect(|_| work::add(1));
+    read.take_while(|t| !matches!(t, Token::Ident(word) if TYPE_WORDS.contains(word)))
 }
 
 fn is_external(source: &str) -> bool {
@@ -601,8 +657,28 @@ mod tests {
             "template <typename T> T id(T x);\n",
             "struct S {\n public:\n  int x;\n};\n",
             "int geo::area() { return 1; }\n",
+            "struct crate : public box {\n  int count;\n};\n",
+            "struct crate : box { };\n",
+            "struct crate final\n  : public box\n{\n};\n",
+            "struct CORE_API crate : ns::box<int> { };\n",
+            "enum class side { L, R };\n",
+            "enum side : uint8 { L, R };\n",
+            "struct crate {\n  virtual void open();\n};\n",
+            "struct crate {\n  int count() const;\n};\n",
+            "struct crate {\n  void open() override;\n};\n",
+            "struct crate {\n  explicit crate(int count);\n};\n",
+            "struct crate {\n  friend struct box;\n};\n",
+            "void open(const crate &a);\n",
+            "void open(int& a);\n",
+            "bool operator==(crate a, crate b);\n",
+            "crate operator+(crate a, crate b);\n",
+            "using coin = int;\n",
+            "using namespace std;\n",
+            "USTRUCT()\nstruct crate { };\n",
         ] {
-            assert_eq!(header(src), FileType::Code(Lang::Cpp), "{src:?}");
+            for src in [src.to_owned(), src.replace('\n', "\r\n")] {
+                assert_eq!(header(&src), FileType::Code(Lang::Cpp), "{src:?}");
+            }
         }
     }
 
@@ -623,8 +699,36 @@ mod tests {
             // Each attribute in a C23 attribute list.
             "[[gnu::unused, gnu::cold]] int g(void);\n",
             "[[deprecated, gnu::cold]] int h(void);\n",
+            // Bit-fields, and what only looks like a member or a reference.
+            "struct a {\n  struct b c : BITS;\n  enum d e : ONE << 2;\n  enum d f : ONE < TWO;\n  int f;\n};\nstruct g { int h; };\n",
+            "struct a {\n  int class : 1;\n  int operator : 2;\n  int virtual, explicit, friend, final;\n};\n",
+            "int f(int operator, int override, int using);\n#define G(a, b) (operator == (a) & (b))\n",
+            "int f(char *const);\nint operator[4];\nstatic int using = 1;\n",
+            "#define MASK(x) (sizeof(int) & (x))\nint a = x & y;\n",
+            "int UFUNCTION(int x);\nint UMETA(int x);\nint y = UPROPERTY(1);\n",
+            "/* struct a : b { */\nconst char *s = \"struct a : b {\";\n",
         ] {
-            assert_eq!(header(src), FileType::Code(Lang::C), "{src:?}");
+            for src in [src.to_owned(), src.replace('\n', "\r\n")] {
+                assert_eq!(header(&src), FileType::Code(Lang::C), "{src:?}");
+            }
+        }
+    }
+
+    /// However a header is broken off or repeats itself, no part of it is
+    /// read again for each type before it.
+    #[test]
+    fn a_malformed_header_is_read_a_few_times() {
+        for part in [
+            "struct a : b ",
+            "enum a : b, ",
+            "struct ",
+            "enum a ",
+            "class a ",
+            "class a b ",
+        ] {
+            let text = part.repeat(100_000 / part.len());
+            let read = work::of(|| has_cpp_syntax(&text));
+            assert!(read <= 8 * text.len(), "{part:?}: {read} of {}", text.len());
         }
     }
 

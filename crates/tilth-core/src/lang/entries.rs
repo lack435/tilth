@@ -26,7 +26,7 @@ pub(crate) fn header(node: Node, end: Point, lines: &[&str]) -> String {
 /// and decorators that open on its line, and of the statements the grammar
 /// ended there for want of a `;`. A macro in front of a C function,
 /// `API_EXPORT int f(void)`, reads as one.
-fn header_start(node: Node, lines: &[&str]) -> Point {
+pub(crate) fn header_start(node: Node, lines: &[&str]) -> Point {
     let start = node.start_position();
     let before = lines.get(start.row).and_then(|l| l.get(..start.column));
     if before.is_none_or(|before| before.trim().is_empty()) {

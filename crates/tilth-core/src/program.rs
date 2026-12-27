@@ -46,9 +46,6 @@ pub mod markdown {
 pub mod outline {
     pub use crate::outline::{Declared, walk_top_level};
 }
-pub mod parser {
-    pub use crate::parser::{tree, tree_as_written};
-}
 pub mod scope {
     pub use crate::search::scope::{
         Holder, base_type_name, builds_on, decorated_definition_line, definition_holder_at,

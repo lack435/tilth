@@ -6,6 +6,7 @@ pub(crate) mod definitions;
 pub(crate) mod detection;
 pub(crate) mod entries;
 pub(crate) mod import_rules;
+pub(crate) mod macros;
 pub(crate) mod test_calls;
 pub(crate) mod treesitter;
 

@@ -1,13 +1,12 @@
 //! The symbols of one side of a file: each with its name, its whole
 //! declaration header and the hashes that say when two are the same.
 
+use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
-use tilth_core::program::lang::outline_language;
 use tilth_core::program::outline::{Declared, walk_top_level};
-use tilth_core::program::parser;
-use tilth_core::{Lang, LineRange, OutlineEntry, OutlineKind};
+use tilth_core::{Lang, LineRange, OutlineEntry, OutlineKind, Parsed};
 
 use tree_sitter::{Node, Point};
 
@@ -48,14 +47,13 @@ pub(crate) struct SymbolIdentity {
 /// re-wrapped or had a comment added, and miss a change in the middle of a
 /// long one.
 pub(crate) fn build_diff_symbols(content: &str, lang: Lang) -> Vec<DiffSymbol> {
-    let tree = outline_language(lang).and_then(|language| parser::tree(&language, content));
-    let Some(tree) = tree else {
+    let Some(parsed) = Parsed::new(content.to_owned(), lang) else {
         return Vec::new();
     };
     let lines: Vec<&str> = content.lines().collect();
-    let declared = walk_top_level(tree.root_node(), &lines, lang);
+    let declared = walk_top_level(parsed.root(), &lines, lang);
     let mut out = Vec::new();
-    push_symbols(declared, &lines, content, &Parent::default(), &mut out);
+    push_symbols(declared, &lines, &parsed, &Parent::default(), &mut out);
     out
 }
 
@@ -117,7 +115,7 @@ fn display_segment(entry: &OutlineEntry) -> String {
 fn push_symbols(
     declared: Vec<Declared>,
     lines: &[&str],
-    content: &str,
+    parsed: &Parsed,
     parent: &Parent,
     out: &mut Vec<DiffSymbol>,
 ) {
@@ -129,7 +127,7 @@ fn push_symbols(
         let source = span.of(lines).join("\n");
         let header = symbol
             .header_end
-            .and_then(|end| Header::of(symbol.node, end, content, &names));
+            .and_then(|end| Header::of(symbol.node, end, parsed, &names));
         let (signature, signature_key) = if let Some(header) = header {
             (Some(header.display), header.key)
         } else {
@@ -147,19 +145,23 @@ fn push_symbols(
             signature,
             parent: parent.display.clone(),
             content_hash: hash_string(&source),
-            structural_hash: structural_hash(symbol.statement, content, &names),
+            structural_hash: structural_hash(symbol.statement, parsed.text(), &names),
             signature_key,
             source_text: source,
         });
-        push_symbols(symbol.members, lines, content, &inside, out);
+        push_symbols(symbol.members, lines, parsed, &inside, out);
     }
 }
 
 /// The key of a signature known only as outline text, with runs of
 /// whitespace counted as one space.
 fn text_signature_key(signature: Option<&str>) -> u64 {
-    let text = signature.unwrap_or("");
-    hash_string(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+    hash_string(&one_spaced(signature.unwrap_or("")))
+}
+
+/// `text` with each run of whitespace as one space.
+fn one_spaced(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A declaration header: its tokens, minus comments and the punctuation a
@@ -173,9 +175,11 @@ struct Header {
 
 impl Header {
     /// The header of `node` up to `end`, whose name stands at `names`.
-    fn of(node: Node, end: Point, content: &str, names: &[Range<usize>]) -> Option<Self> {
+    fn of(node: Node, end: Point, parsed: &Parsed, names: &[Range<usize>]) -> Option<Self> {
         let mut tokens: Vec<Range<usize>> = Vec::new();
         header_tokens(node, end, &mut tokens);
+        let content = parsed.text();
+        add_macros(&mut tokens, parsed);
         let text = |r: &Range<usize>| content.get(r.clone()).unwrap_or("");
 
         // A comma before a closing bracket is a trailing comma, which
@@ -198,14 +202,21 @@ impl Header {
         let mut hasher = DefaultHasher::new();
         let mut previous: Option<&Range<usize>> = None;
         for token in &kept {
-            let t = text(token);
+            // A macro is one token, which may span lines.
+            let is_macro = parsed
+                .macros()
+                .binary_search_by_key(&token.start, |at| at.start);
+            let t = match is_macro {
+                Ok(_) => Cow::Owned(one_spaced(text(token))),
+                Err(_) => Cow::Borrowed(text(token)),
+            };
             if let Some(p) = previous {
                 let gap = p.end < token.start;
-                if gap && !matches!(text(p), "(" | "[") && !matches!(t, ")" | "]" | ",") {
+                if gap && !matches!(text(p), "(" | "[") && !matches!(&*t, ")" | "]" | ",") {
                     display.push(' ');
                 }
             }
-            display.push_str(t);
+            display.push_str(&t);
             if !overlaps(names, token) {
                 t.hash(&mut hasher);
             }
@@ -215,6 +226,24 @@ impl Header {
             display,
             key: hasher.finish(),
         })
+    }
+}
+
+/// Adds the macros that no node holds: those among `tokens`, and those that
+/// stand before them on their line.
+fn add_macros(tokens: &mut Vec<Range<usize>>, parsed: &Parsed) {
+    let Some(end) = tokens.last().map(|last| last.end) else {
+        return;
+    };
+    let macros = parsed.macros();
+    let macros = &macros[..macros.partition_point(|at| at.end <= end)];
+    for at in macros.iter().rev() {
+        let next = tokens.partition_point(|token| token.start < at.start);
+        let gap = &parsed.text()[at.end..tokens[next].start];
+        if next == 0 && !gap.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            break;
+        }
+        tokens.insert(next, at.clone());
     }
 }
 
@@ -737,12 +766,33 @@ pub(super) mod tests {
         assert_eq!(save.new_sig.as_deref(), Some("def save"), "{save:#?}");
     }
 
+    /// A macro that the grammar is not given is still part of the header.
+    #[test]
+    fn a_macro_is_part_of_a_signature() {
+        let old = "class CORE_API Till\n{\n\tCORE_API void run(UPARAM(ref) int& a);\n};\n";
+        for (was, new, signature) in [
+            ("\tCORE_API ", "\t", "void run(UPARAM(ref) int& a)"),
+            (
+                "UPARAM(ref)",
+                "UPARAM(\n\t\tName = \"A\")",
+                "CORE_API void run(UPARAM( Name = \"A\") int& a)",
+            ),
+        ] {
+            let changes = changes_for(Lang::Cpp, old, &old.replace(was, new));
+            let run = changes.iter().find(|c| c.name == "run").unwrap();
+            assert_eq!(
+                run.old_sig.as_deref(),
+                Some("CORE_API void run(UPARAM(ref) int& a)")
+            );
+            assert_eq!(run.new_sig.as_deref(), Some(signature));
+        }
+    }
+
     /// The structural hash of a Rust definition called `name`.
     fn hash_of(source: &str, name: &str) -> u64 {
-        let language = outline_language(Lang::Rust).unwrap();
-        let tree = parser::tree(&language, source).unwrap();
+        let parsed = Parsed::new(source.to_owned(), Lang::Rust).unwrap();
         let named = source.find(name).map(|at| at..at + name.len());
-        structural_hash(tree.root_node(), source, named.as_slice())
+        structural_hash(parsed.root(), source, named.as_slice())
     }
 
     pub(in crate::diff) fn make_sym(

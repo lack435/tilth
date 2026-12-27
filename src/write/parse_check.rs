@@ -13,9 +13,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use tilth_core::program::lang::outline_language;
 use tilth_core::program::lines::line_of;
-use tilth_core::{FileType, detect_file_type_with_content};
+use tilth_core::{FileType, Lang, Parsed, detect_file_type_with_content};
 
 /// Maximum number of new errors listed before truncating to a count summary.
 const MAX_LISTED: usize = 10;
@@ -57,14 +56,13 @@ pub(crate) fn check(path: &Path, before: &str, after: &str) -> Option<ParseRepor
     let FileType::Code(lang) = detect_file_type_with_content(path, after) else {
         return None;
     };
-    let grammar = outline_language(lang)?;
 
     // A `None` from parse_errors (tree-sitter `parser.parse()` failing
     // internally) reads as a clean parse via `?`. Intentional advisory
     // limitation — effectively unreachable here: tree-sitter is error-tolerant,
     // the language is always set, and no parse timeout is configured.
-    let pre = parse_errors(&grammar, before)?;
-    let post = parse_errors(&grammar, after)?;
+    let pre = parse_errors(lang, before)?;
+    let post = parse_errors(lang, after)?;
 
     let total_post = post.len();
     let new_errors = multiset_subtract(&pre, post);
@@ -105,10 +103,10 @@ pub(crate) fn format_report(report: &ParseReport) -> String {
     out
 }
 
-fn parse_errors(grammar: &tree_sitter::Language, source: &str) -> Option<Vec<ParseError>> {
-    let tree = tilth_core::program::parser::tree_as_written(grammar, source)?;
+fn parse_errors(lang: Lang, source: &str) -> Option<Vec<ParseError>> {
+    let parsed = Parsed::as_written(source.to_owned(), lang)?;
     let mut errors = Vec::new();
-    collect_errors(tree.root_node(), source.as_bytes(), &mut errors);
+    collect_errors(parsed.root(), source.as_bytes(), &mut errors);
     errors.sort_by_key(|e| (e.line, e.col));
     Some(errors)
 }
@@ -302,6 +300,22 @@ mod tests {
             formatted.contains("... and 5 more (15 new, 15 total)"),
             "summary missing: {formatted}",
         );
+    }
+
+    /// The macros of an Unreal header are no errors, and hide none.
+    #[test]
+    fn an_edit_among_macros_reports_its_own_errors() {
+        let path = Path::new("Till.h");
+        let before = "UCLASS()\nclass CORE_API ATill : public ABox\n{\n\tGENERATED_BODY()\n\n\tUPROPERTY(EditAnywhere)\n\tint32 Coins;\n};\n";
+        for before in [before.to_owned(), before.replace('\n', "\r\n")] {
+            let new = "int32 Coins;\n\n\tUFUNCTION(BlueprintCallable)\n\tCORE_API void Ring();";
+            let after = before.replace("int32 Coins;", new);
+            assert!(check(path, &before, &after).is_none(), "{after}");
+            for (was, broken) in [("int32 Coins;", "int32 Coins = (;"), ("where)", "where")] {
+                let report = check(path, &before, &before.replace(was, broken)).expect(broken);
+                assert_eq!(report.new_errors.len(), report.total_post, "{report:?}");
+            }
+        }
     }
 
     #[test]

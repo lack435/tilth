@@ -65,7 +65,7 @@ What a syntax node defines is a table, `Definitions`. A row pairs a kind of node
 
 ### Parsing
 
-All parsing goes through `parser::tree`. It guards against three things a grammar can do:
+All parsing goes through `parser::tree`, and that of code through `Parsed`, which gives the parser spaces for the macros of C and C++ that their grammars misread (`lang/macros.rs`). It guards against three things a grammar can do:
 
 - **Run away on broken input.** 57 bytes once took the Kotlin grammar 37 seconds. The parser's work is counted and stopped at a limit. It counts work and not time, so that a file gives the same answer on any machine.
 - **Nest too deeply.** tilth walks trees by recursion, and an overflowing stack ends the process. A tree of more than 1,000 levels is refused. The deepest of 36,000 real files had 742.

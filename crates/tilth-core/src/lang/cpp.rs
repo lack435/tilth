@@ -4,6 +4,7 @@ use tree_sitter::Node;
 
 use crate::lang::c::{STANDARD_HEADERS, defines_variables, variables};
 use crate::lang::definitions::{Definitions, Difference, Row, Thing};
+use crate::lang::macros::misread;
 use crate::lang::spec::{
     Bases, CallForms, EntryRules, LangSpec, NameRule, OutlineWords, OwnObject, SiblingRules,
     StdlibRule, StripFamily, TestRules,
@@ -134,6 +135,7 @@ pub(crate) const SPEC: LangSpec = LangSpec {
     ],
     filenames: &[],
     by_content: None,
+    macros: Some(misread),
     compile_target: false,
     grammar: Some(tree_sitter_cpp::LANGUAGE),
     callee_query: Some(CALLEE_QUERY),
