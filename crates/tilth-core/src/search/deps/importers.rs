@@ -6,6 +6,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use aho_corasick::AhoCorasick;
 use dashmap::DashMap;
 use ignore::DirEntry;
 
@@ -17,14 +18,14 @@ use crate::error::TilthError;
 use crate::imports::{Taken, resolves_imports};
 use crate::lang::import_rules::{Binding, CommonJsExport, ImportRules, Members, Passes, Reference};
 use crate::lang::table::spec;
-use crate::lang::{detect_file_type, detect_file_type_with_content};
+use crate::lang::{Whole, detect_file_type, detect_file_type_with_content, read_whole};
 use crate::lines::LineRange;
 use crate::manifests::Manifests;
 use crate::parsed::Parsed;
 use crate::search::callers::{Scan, split_scans};
 use crate::search::scope::is_word_char;
 use crate::search::walk::Walk;
-use crate::source::{mentions, mentions_of};
+use crate::source::{into_source, mentions, mentions_of};
 use crate::types::{FileType, Lang};
 
 /// A file found to import one of the files it was searched for.
@@ -302,12 +303,16 @@ pub(super) fn direct_importers(
     skipped_large: &mut Vec<PathBuf>,
 ) -> Result<(Vec<Importer>, Vec<DirEntry>), TilthError> {
     let wanted = [Wanted::new(&target.0, &target.1, search)];
+    // One pass over a text finds any of the words, far sooner than the filter
+    // can list the names of a file that holds none.
+    let any_word = AhoCorasick::new(words).ok();
     let files = crate::search::walk::walker(search.walk)?.collect(|| {
         |file: &Path| {
             // One that is not read here may hold any word.
             let mut may_name = matches!(detect_file_type(file), FileType::Code(_));
             let scan = imports_one_of(file, &wanted, search, |content| {
-                may_name = bloom.contains_any(file, content, words);
+                may_name = any_word.as_ref().is_none_or(|any| any.is_match(content))
+                    && bloom.contains_any(file, content, words);
             });
             ControlFlow::Continue((may_name || scan.is_some()).then_some((may_name, scan)))
         }
@@ -419,13 +424,12 @@ fn imports_one_of(
     if !resolvable {
         return None;
     }
-    let meta = std::fs::metadata(file).ok()?;
-    if crate::lang::is_too_large(file, meta.len()) {
+    let Whole::Read(bytes, _) = read_whole(file).ok()?? else {
         let modules = wanted.iter().filter_map(|w| w.module_name.as_deref());
         let modules: Vec<&str> = modules.collect();
         return crate::source::file_mentions(file, &modules).then_some(Scan::TooLarge);
-    }
-    let content = crate::source::read_source(file).ok().flatten()?;
+    };
+    let content = into_source(bytes)?;
     read(&content);
     importer_from(file, &content, wanted, search).map(Scan::Read)
 }

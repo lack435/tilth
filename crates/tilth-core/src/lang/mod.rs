@@ -34,6 +34,8 @@ pub(crate) mod tsx;
 pub(crate) mod typescript;
 
 use std::collections::HashMap;
+use std::fs::Metadata;
+use std::io;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -120,6 +122,32 @@ fn file_type_from_name(path: &Path) -> FileType {
 #[must_use]
 pub fn is_too_large(path: &Path, len: u64) -> bool {
     len > MAX_FILE_SIZE || len > MAX_DATA_SIZE && !is_written_code(path, len)
+}
+
+/// A file as a search across many reads it.
+pub enum Whole {
+    /// Its bytes, and what its handle says of it.
+    Read(Vec<u8>, Metadata),
+    /// It [`is_too_large`], so it was not read.
+    TooLarge,
+}
+
+/// The file at `path`, read whole unless it [`is_too_large`], or `None` when
+/// it is a pipe, socket or device. It is opened once for its length and its
+/// bytes: on Windows an open costs more than the read of most source files.
+///
+/// # Errors
+///
+/// Returns the open's or the read's I/O error.
+pub fn read_whole(path: &Path) -> io::Result<Option<Whole>> {
+    let Some(mut file) = OpenFile::open(path)? else {
+        return Ok(None);
+    };
+    if is_too_large(path, file.len()) {
+        return Ok(Some(Whole::TooLarge));
+    }
+    let bytes = file.read_all()?;
+    Ok(Some(Whole::Read(bytes, file.metadata().clone())))
 }
 
 /// Whether the name of the file at `path`, of `len` bytes, says that a tool

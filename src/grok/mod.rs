@@ -31,7 +31,7 @@ use crate::error::Error;
 use crate::scope::Scope;
 use crate::types::Capped;
 use answer::{Answer, Body, ResolvedTarget, SiblingEntry};
-use calls::{Calls, find_calls, lines_naming};
+use calls::{Among, Calls, find_calls, lines_naming};
 use target::{Resolved, resolve};
 
 /// One question to [`grok`], as both doors ask it.
@@ -163,7 +163,7 @@ impl GrokCaps {
 ///
 /// `walk` bounds where its callers and tests are found.
 fn gather(
-    resolved: Resolved,
+    resolved: Resolved<'_>,
     walk: Walk<'_>,
     bloom: &BloomFilterCache,
     caps: GrokCaps,
@@ -172,7 +172,13 @@ fn gather(
         target,
         content,
         parsed,
+        search,
     } = resolved;
+    let search = search.filter(|search| search.is_for(&target.name, walk));
+    let among = Among {
+        walk,
+        held_in: search.as_ref().map(|search| &search.holding),
+    };
     // The target's path may differ from canonical form (symlinks, `../`
     // segments), and the walks give canonical paths, by which a recursive call
     // is told and left out. Without one, it shows like any other.
@@ -189,12 +195,13 @@ fn gather(
         &canonical_target,
         parsed.as_ref(),
         holder.as_ref(),
-        walk,
+        among,
         bloom,
         caps.callers,
     )?;
     let named_on = if calls.is_empty() {
-        lines_naming(&target, &canonical_target, walk)?
+        let search = search.and_then(|search| search.lines);
+        lines_naming(&target, &canonical_target, walk, search)?
     } else {
         0
     };

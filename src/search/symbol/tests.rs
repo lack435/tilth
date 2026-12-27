@@ -2747,7 +2747,7 @@ fn a_qualified_operator_is_found_where_its_owner_defines_it() {
         ("A::operator==", &[3, 9]),
         ("A::operator ns::B", &[4, 10]),
     ] {
-        let found = definitions(query, walk).unwrap();
+        let (found, _) = definitions(query, walk).unwrap();
         let mut at: Vec<u32> = found.matches.iter().map(|hit| hit.line).collect();
         at.sort_unstable();
         assert_eq!(at, lines, "{query}");

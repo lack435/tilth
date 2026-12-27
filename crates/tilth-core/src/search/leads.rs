@@ -55,6 +55,9 @@ pub struct Sought<'a> {
     /// One of those files with the text it had when it defined them, which
     /// the one on disk may do no more.
     pub before: Option<(&'a Path, &'a Parsed)>,
+    /// The files that may hold one of `names`, where a search of the same walk
+    /// has read them all: no other is read again. `None` when none has.
+    pub held_in: Option<&'a HashSet<PathBuf>>,
 }
 
 impl Sought<'_> {
@@ -396,6 +399,7 @@ where
         note(&file, sought.names, &HashSet::new());
     }
     let held = Mutex::new(HashSet::new());
+    let may_hold = |path: &Path| sought.held_in.is_none_or(|files| files.contains(path));
     let visit = |path: &Path| {
         let rules = Lang::ALL.iter().map(|lang| &spec(*lang).imports);
         let outside = rules.filter_map(|rules| rules.resolver.as_ref()?.outside.as_ref());
@@ -406,6 +410,7 @@ where
                 held.extend(modules);
             }
         }
+        may_hold(path)
     };
     let named = walk_until_spent(&tally, walk, visit, bloom, |path, parsed, live| {
         let sites = call_sites_at(path, live, parsed);

@@ -90,6 +90,7 @@ fn collect_sites(
         limits: None,
         defined_in: &HashMap::new(),
         before: None,
+        held_in: None,
     };
     let (walked, leads) = find_callers(sought, walk, bloom, |sites, _| {
         let mut by_lead: HashMap<(String, Lead), TargetSites> = HashMap::new();
@@ -404,6 +405,7 @@ fn impact(
         limits: None,
         defined_in: &HashMap::new(),
         before: None,
+        held_in: None,
     };
     let (walked, leads) = find_callers(sought, walk, bloom, |sites, owners| {
         Hop2File::new(sites, owners, &hop1_locations)

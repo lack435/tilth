@@ -169,8 +169,8 @@ fn hits_in_file(
     keep_best: impl Fn(&mut Vec<Hit>),
 ) -> Option<(Vec<Hit>, FileHits)> {
     let mut file = OpenFile::open(path).ok()??;
+    let (file_lines, mtime) = file_metadata(file.metadata());
     let reader = file.reader().ok()?;
-    let (file_lines, mtime) = file_metadata(path);
 
     let mut best = Vec::new();
     let mut lines = Vec::new();

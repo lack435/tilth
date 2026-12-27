@@ -11,6 +11,7 @@ use tilth_core::program::scope::Holder;
 use tilth_core::{BloomFilterCache, Caller, CallerMatch, Parsed, Walk};
 
 use super::answer::{ResolvedTarget, TestMatch};
+use super::target::Lines;
 use crate::error::Error;
 use crate::types::{Capped, FileMatches, Skipped};
 
@@ -36,6 +37,14 @@ impl Calls {
     }
 }
 
+/// The files that calls are looked for in.
+#[derive(Clone, Copy)]
+pub(super) struct Among<'a> {
+    pub(super) walk: Walk<'a>,
+    /// As [`Sought::held_in`] is.
+    pub(super) held_in: Option<&'a HashSet<PathBuf>>,
+}
+
 /// Find what calls the target, in one walk, and what that did not read
 /// (`Answer::skipped`). Its callers and tests are found by its bare name;
 /// its definition's `holder` tells which of them may call
@@ -46,10 +55,11 @@ pub(super) fn find_calls(
     canonical_target: &Path,
     parsed: Option<&Parsed>,
     holder: Option<&Holder>,
-    walk: Walk<'_>,
+    among: Among<'_>,
     bloom: &BloomFilterCache,
     cap: usize,
 ) -> Result<(Calls, Skipped), Error> {
+    let walk = among.walk;
     let sought = Sought {
         names: &HashSet::from([target.name.clone()]),
         known: &HashSet::new(),
@@ -60,6 +70,7 @@ pub(super) fn find_calls(
             HashSet::from([canonical_target.to_path_buf()]),
         )]),
         before: parsed.map(|parsed| (canonical_target, parsed)),
+        held_in: among.held_in,
     };
     let found: Mutex<HashMap<Lead, Calls>> = Mutex::new(HashMap::new());
     let (walked, leads) = find_callers(sought, walk, bloom, |sites, _| {
@@ -202,21 +213,31 @@ fn is_in(target: &ResolvedTarget, canonical_target: &Path, path: &Path, line: u3
 }
 
 /// How many lines hold the target's name, but for definitions of it and what
-/// the target says of itself.
+/// the target says of itself. `known` are the lines that hold it in `walk`, if a
+/// search has found them.
 pub(super) fn lines_naming(
     target: &ResolvedTarget,
     canonical_target: &Path,
     walk: Walk<'_>,
+    known: Option<Lines>,
 ) -> Result<usize, Error> {
-    let found = crate::search::symbol::search(&target.name, walk, None, false)?;
+    let Lines { usages, places } = if let Some(known) = known {
+        known
+    } else {
+        let found = crate::search::symbol::search(&target.name, walk, None, false)?;
+        Lines {
+            usages: found.usages,
+            places: found.places,
+        }
+    };
     let lines_in = |file: &FileMatches| {
         let lines = file.lines.iter();
         let own = lines.filter(|&&line| is_in(target, canonical_target, &file.path, line));
         own.count()
     };
     // One of them is its definition's.
-    let own = found.places.iter().map(lines_in).sum::<usize>();
-    Ok(found.usages.saturating_sub(own.saturating_sub(1)))
+    let own = places.iter().map(lines_in).sum::<usize>();
+    Ok(usages.saturating_sub(own.saturating_sub(1)))
 }
 
 /// Is this caller match a recursive call from inside the target's own body?

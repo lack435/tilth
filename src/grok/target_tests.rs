@@ -723,6 +723,7 @@ fn resolve_by_path_line_finds_enclosing_function() {
         target,
         content,
         parsed,
+        ..
     } = resolve_by_path_line(&path, 2, Config::default().full_size_cap).unwrap();
     assert_eq!(target.name, "alpha");
     assert_eq!(target.lines.first(), 1);

@@ -39,6 +39,7 @@ fn lead_away(files: &[(&str, &str)], name: &str, defined_in: Option<&str>) -> Ve
         before: target
             .as_ref()
             .map(|(file, parsed)| (file.as_path(), parsed)),
+        held_in: None,
     };
     let bloom = BloomFilterCache::new();
     let walk = Walk::new(&root, WalkConfig::default());
@@ -492,6 +493,7 @@ fn a_walk_of_some_files_rules_out_the_language_alone() {
         limits: None,
         defined_in: &HashMap::new(),
         before: None,
+        held_in: None,
     };
     let walk = Walk {
         glob: Some("*.go"),
@@ -525,6 +527,7 @@ fn what_the_walk_did_not_read_keeps_the_calls() {
         limits: Some(&HashMap::from([("New".to_owned(), 1)])),
         defined_in: &HashMap::new(),
         before: None,
+        held_in: None,
     };
     let walk = Walk::new(dir.path(), WalkConfig::default());
     let (walked, leads) =
@@ -747,6 +750,7 @@ fn a_call_of_another_form_is_not_of_the_definition() {
             limits: None,
             defined_in: &HashMap::from([(name.to_owned(), HashSet::from([target.clone()]))]),
             before: Some((&target, &parsed)),
+            held_in: None,
         };
         let walk = Walk::new(&root, WalkConfig::default());
         let bloom = BloomFilterCache::new();
@@ -799,6 +803,7 @@ fn the_caller_walk_lists_the_types_that_define_a_name() {
         limits: None,
         defined_in: &HashMap::new(),
         before: None,
+        held_in: None,
     };
     let walk = Walk::new(dir.path(), WalkConfig::default());
     let (walked, _) =
@@ -853,6 +858,7 @@ fn a_call_that_cannot_mean_what_is_known_is_left_out() {
             limits: None,
             defined_in: &HashMap::new(),
             before: None,
+            held_in: None,
         };
         let walk = Walk::new(dir.path(), WalkConfig::default());
         let bloom = BloomFilterCache::new();

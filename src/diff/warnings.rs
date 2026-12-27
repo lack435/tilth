@@ -132,6 +132,7 @@ pub(super) fn compute_blast(
         limits: Some(&limits),
         defined_in: &defined_in,
         before: None,
+        held_in: None,
     };
     let bloom = BloomFilterCache::new();
     let found = find_callers(sought, Walk::new(&scope, walk), &bloom, |sites, _| {

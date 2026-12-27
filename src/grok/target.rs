@@ -2,11 +2,13 @@
 //! line of a file, and that resolved to a definition and its file.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tilth_core::program::lang::outline_language;
-use tilth_core::program::scope::{Linked, decorated_definition_line};
+use tilth_core::program::scope::{Linked, decorated_definition_line, split_qualified};
 use tilth_core::program::shown;
 use tilth_core::{
     FileType, Lang, LineRange, OutlineEntry, Parsed, UnreadSide, Walk, detect_file_type,
@@ -16,15 +18,48 @@ use tilth_core::{
 use super::answer::ResolvedTarget;
 use crate::config::Config;
 use crate::error::{Error, QueryFault, path_error};
+use crate::types::FileMatches;
 
 /// A target and the file it stands in, read and parsed once for the whole
 /// grok.
 #[derive(Debug)]
-pub(super) struct Resolved {
+pub(super) struct Resolved<'w> {
     pub(super) target: ResolvedTarget,
     pub(super) content: String,
     /// `None` when the file gives no tree.
     pub(super) parsed: Option<Parsed>,
+    /// The search that found it. `None` when its line was given.
+    pub(super) search: Option<NameSearch<'w>>,
+}
+
+/// What a search of every file of a walk said of a name, so that no later
+/// question about the same name and walk reads them all again.
+#[derive(Debug)]
+pub(super) struct NameSearch<'w> {
+    /// Without its owner, if the search named one.
+    name: String,
+    walk: Walk<'w>,
+    /// The files that may hold the name.
+    pub(super) holding: HashSet<PathBuf>,
+    /// `None` when the search named an owner, as it then counted only what
+    /// spells that too.
+    pub(super) lines: Option<Lines>,
+}
+
+/// The lines that hold a name.
+#[derive(Debug, Clone)]
+pub(super) struct Lines {
+    /// How many are no definition of it.
+    pub(super) usages: usize,
+    /// Where they all are.
+    pub(super) places: Arc<[FileMatches]>,
+}
+
+impl NameSearch<'_> {
+    /// Whether it was a search for `name` in `walk`.
+    pub(super) fn is_for(&self, name: &str, walk: Walk<'_>) -> bool {
+        self.name == name && self.walk == walk
+    }
 }
 
 /// Parsed form of the target spec passed to grok.
@@ -58,12 +93,12 @@ pub(super) fn parse_target_spec(s: &str) -> TargetSpec {
 /// Resolve a target spec: a name among the files `walk` visits, and a relative
 /// path from the folder it starts in, or else from `project`, as the answer
 /// shows paths.
-pub(super) fn resolve(
+pub(super) fn resolve<'w>(
     spec: &str,
-    walk: Walk<'_>,
+    walk: Walk<'w>,
     project: &Path,
     config: &Config,
-) -> Result<Resolved, Error> {
+) -> Result<Resolved<'w>, Error> {
     match parse_target_spec(spec) {
         TargetSpec::Symbol(name) => resolve_by_name(&name, walk, config),
         TargetSpec::PathLine { path, line } => {
@@ -85,12 +120,12 @@ pub(super) fn resolve(
 /// holds. When the owner holds none, the error lists the definitions of the
 /// name there are, so the next call can name one, and the files that hold
 /// the name and were not searched.
-pub(super) fn resolve_by_name(
+pub(super) fn resolve_by_name<'w>(
     name: &str,
-    walk: Walk<'_>,
+    walk: Walk<'w>,
     config: &Config,
-) -> Result<Resolved, Error> {
-    let result = crate::search::symbol::definitions(name, walk)?;
+) -> Result<Resolved<'w>, Error> {
+    let (result, holding) = crate::search::symbol::definitions(name, walk)?;
     let top = result.matches.first().map(|top| {
         let declared = top.linked().filter(|top| !top.has_body());
         let body = declared.and_then(|declared| {
@@ -137,6 +172,16 @@ pub(super) fn resolve_by_name(
         config.full_size_cap,
     )?;
     resolved.target.unread_sides = result.skipped.unread_sides;
+    let (owner, bare) = split_qualified(name);
+    resolved.search = Some(NameSearch {
+        name: bare.to_owned(),
+        walk,
+        holding,
+        lines: owner.is_none().then_some(Lines {
+            usages: result.usages,
+            places: result.places,
+        }),
+    });
     Ok(resolved)
 }
 
@@ -144,7 +189,7 @@ pub(super) fn resolve_by_path_line(
     path: &Path,
     line: u32,
     size_cap: u64,
-) -> Result<Resolved, Error> {
+) -> Result<Resolved<'static>, Error> {
     let (content, lang) = read_code_file(path, size_cap)?;
     if outline_language(lang).is_none() {
         return Err(Error::NoGrammar {
@@ -175,6 +220,7 @@ pub(super) fn resolve_by_path_line(
         target,
         content,
         parsed,
+        search: None,
     })
 }
 
@@ -243,7 +289,7 @@ fn enrich_from_outline(
     query: &str,
     other_def_count: usize,
     size_cap: u64,
-) -> Result<Resolved, Error> {
+) -> Result<Resolved<'static>, Error> {
     // On the symbol route the user asked for `query`, not the path the search
     // resolved it to — a refusal must name their query, not our detour.
     let (content, lang) = read_code_file(&path, size_cap).map_err(|e| match e {
@@ -281,6 +327,7 @@ fn enrich_from_outline(
         target,
         content,
         parsed,
+        search: None,
     })
 }
 

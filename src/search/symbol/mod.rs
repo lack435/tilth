@@ -8,12 +8,14 @@ mod tests;
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
+use tilth_core::program::lang::{Whole, read_whole};
 use tilth_core::program::scope::split_qualified;
 use tilth_core::{FileType, LineRange, UnreadSide, Walk};
 
@@ -51,9 +53,20 @@ pub(crate) fn search_each(
     search_each_capped(queries, walk, context, max_matches, max_matches)
 }
 
-/// All the definitions of `query`, best first, and no usages.
-pub(crate) fn definitions(query: &str, walk: Walk<'_>) -> Result<SearchResult, Error> {
-    search_capped(query, walk, None, usize::MAX, 0)
+/// All the definitions of `query`, best first, and no usages, and the files
+/// of `walk` that may hold its name: any other was read and does not.
+pub(crate) fn definitions(
+    query: &str,
+    walk: Walk<'_>,
+) -> Result<(SearchResult, HashSet<PathBuf>), Error> {
+    let near = Near::to(None);
+    let mut asked = Asked::new(query, walk, &near, SystemTime::now(), usize::MAX)?;
+    let holding = Mutex::new(HashSet::new());
+    asked.holding = Some(&holding);
+    let walked = walk_scope(std::slice::from_ref(&asked), walk, 0)?.swap_remove(0);
+    let result = answer(asked, walked, walk)?;
+    let holding = holding.into_inner().unwrap_or_else(PoisonError::into_inner);
+    Ok((result, holding))
 }
 
 /// The regex for `text` as a whole word. A boundary is asserted only next to
@@ -105,15 +118,9 @@ fn search_each_capped(
 ) -> Result<Vec<SearchResult>, Error> {
     let now = SystemTime::now();
     let near = Near::to(context);
-    let asked = queries.iter().map(|query| {
-        let (owner, name) = split_qualified(query);
-        let ranking = Ranking::new(name, walk.scope, &near, now);
-        Ok(Asked {
-            wanted: Wanted { query, name, owner },
-            usage: word_matcher(query, query)?,
-            best: Best::new(ranking, max_matches),
-        })
-    });
+    let asked = queries
+        .iter()
+        .map(|query| Asked::new(query, walk, &near, now, max_matches));
     let asked = asked.collect::<Result<Vec<_>, Error>>()?;
     let walked = walk_scope(&asked, walk, keep)?;
     let answers = asked.into_iter().zip(walked);
@@ -129,6 +136,35 @@ struct Asked<'a> {
     usage: RegexMatcher,
     /// The matches its answer lists.
     best: Best<'a>,
+    /// Takes in every file that may hold the name, where one asks for them.
+    holding: Option<&'a Mutex<HashSet<PathBuf>>>,
+}
+
+impl<'a> Asked<'a> {
+    fn new(
+        query: &'a str,
+        walk: Walk<'a>,
+        near: &'a Near,
+        now: SystemTime,
+        max_matches: usize,
+    ) -> Result<Self, Error> {
+        let (owner, name) = split_qualified(query);
+        let ranking = Ranking::new(name, walk.scope, near, now);
+        Ok(Self {
+            wanted: Wanted { query, name, owner },
+            usage: word_matcher(query, query)?,
+            best: Best::new(ranking, max_matches),
+            holding: None,
+        })
+    }
+
+    /// The file at `path` holds the name, or was not read for it.
+    fn note_holding(&self, path: &Path) {
+        if let Some(holding) = self.holding {
+            let mut holding = holding.lock().unwrap_or_else(PoisonError::into_inner);
+            holding.insert(path.to_path_buf());
+        }
+    }
 }
 
 /// The answer to one query from what the walk found for it.
@@ -324,6 +360,9 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
     // A file may define `name` without spelling the qualified text, so a
     // file skipped is named when it holds the bare name.
     let skipped = |why| {
+        for asked in asked {
+            asked.note_holding(path);
+        }
         let holds = |names: &[&str]| tilth_core::program::source::file_mentions(path, names);
         let names: Vec<&str> = asked.iter().map(|asked| asked.wanted.name).collect();
         // Most hold none, which one read says of all.
@@ -344,18 +383,16 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
 
     // Skip oversized files — avoid tree-sitter parsing multi-MB minified
     // bundles.
-    let file_size = match std::fs::metadata(path) {
-        Ok(meta) => {
-            if tilth_core::program::lang::is_too_large(path, meta.len()) {
-                return skipped(Skip::TooLarge);
+    let (bytes, meta) = match read_whole(path) {
+        Ok(Some(Whole::Read(bytes, meta))) => (bytes, meta),
+        Ok(Some(Whole::TooLarge)) => return skipped(Skip::TooLarge),
+        Ok(None) => return Vec::new(),
+        Err(_) => {
+            for asked in asked {
+                asked.note_holding(path);
             }
-            meta.len()
+            return Vec::new();
         }
-        Err(_) => 0,
-    };
-
-    let Ok(bytes) = tilth_core::program::source::read(path) else {
-        return Vec::new();
     };
 
     // Fast byte check — a word-boundary usage or a definition both need the
@@ -367,6 +404,9 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
     if held.is_empty() {
         return Vec::new();
     }
+    for (_, asked) in &held {
+        asked.note_holding(path);
+    }
 
     // A binary file has no definitions and no usages, by the rule every
     // read uses.
@@ -376,13 +416,13 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
     let content = tilth_core::program::source::strip_bom(&text);
 
     // Catch unmarked minified bundles that slipped past the filename check.
-    if file_size >= tilth_core::program::detection::MINIFIED_CHECK_THRESHOLD
+    if meta.len() >= tilth_core::program::detection::MINIFIED_CHECK_THRESHOLD
         && tilth_core::program::detection::is_minified_by_content(content.as_bytes())
     {
         return skipped(Skip::Minified);
     }
 
-    let (file_lines, mtime) = file_metadata(path);
+    let (file_lines, mtime) = file_metadata(&meta);
 
     let wanted: Vec<Wanted> = held.iter().map(|(_, asked)| asked.wanted).collect();
     let found = definitions_in(path, &wanted, content, file_lines, mtime);
