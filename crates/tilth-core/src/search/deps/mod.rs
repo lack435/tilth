@@ -31,7 +31,7 @@ use crate::search::scope::Caller;
 use crate::search::walk::{Walk, WalkConfig};
 use crate::types::{FileType, Lang};
 use dependents::{Target, Wide, add_importers, callers_of, in_order};
-use importers::{PassesOn, Search, importers_of, with_reexport_importers};
+use importers::{PassesOn, Search, direct_importers, with_reexport_importers};
 use names::Exports;
 pub use offers::MAX_EXPORTED_SYMBOLS;
 use offers::Offers;
@@ -265,13 +265,21 @@ pub fn analyze_deps(
     let offers = Offers::of(parsed.as_ref(), &entries, importable);
     let exported_count = offers.count();
 
+    // Every word a search for its names may look for, whichever it chooses.
+    let mut exports = parsed.as_ref().and_then(|parsed| Exports::of(path, parsed));
+    let mut words: HashSet<&str> = offers.names().iter().map(String::as_str).collect();
+    if let Some(exports) = &exports {
+        words.extend(offers.names().iter().map(|name| exports.word(name)));
+        words.extend(exports.program_wide().filter(|_| !words.is_empty()));
+    }
+
     // The files that import this one. What their import statements name
     // is what other files use, so past the cap those names are searched
     // first.
     let mut skipped_large = Vec::new();
     let known = &DashMap::new();
-    let direct = importers_of(
-        &[(path.clone(), PassesOn::Module)],
+    let (direct, naming) = direct_importers(
+        &(path.clone(), PassesOn::Module),
         Search {
             walk,
             manifests,
@@ -279,9 +287,10 @@ pub fn analyze_deps(
             known,
             through: false,
         },
+        &words,
+        bloom,
         &mut skipped_large,
     )?;
-    let mut exports = parsed.as_ref().and_then(|parsed| Exports::of(path, parsed));
     let types: HashSet<&str> = exports.iter().flat_map(Exports::types).collect();
     let (searched, unsearched) = offers.chosen(&direct, &types);
 
@@ -328,11 +337,12 @@ pub fn analyze_deps(
     let mut found = callers_of(
         &target,
         &importers,
+        &naming,
         walk,
         manifests,
         bloom,
         &mut skipped_large,
-    )?;
+    );
     add_importers(&mut found, importers, scope);
 
     // The target is no dependent of its own, whatever it holds.
