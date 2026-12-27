@@ -48,7 +48,7 @@ pub mod outline {
 }
 pub mod scope {
     pub use crate::search::scope::{
-        Holder, base_type_name, builds_on, decorated_definition_line, definition_holder_at,
+        Holder, Linked, base_type_name, builds_on, decorated_definition_line, definition_holder_at,
         definition_owner, enclosing_definition_at, matched_by_name, names_definition, names_module,
         split_qualified,
     };

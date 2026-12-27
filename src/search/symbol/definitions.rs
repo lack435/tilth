@@ -8,7 +8,8 @@ use tilth_core::program::definitions::{Definitions, Name, Reader, Thing};
 use tilth_core::program::lines::{line_of, lines_between};
 use tilth_core::program::markdown::Markdown;
 use tilth_core::program::scope::{
-    base_type_name, builds_on, definition_owner, names_definition, names_module, split_qualified,
+    Linked, base_type_name, builds_on, definition_owner, names_definition, names_module,
+    split_qualified,
 };
 use tilth_core::program::table::spec;
 use tilth_core::program::treesitter::{
@@ -212,6 +213,7 @@ impl DefinitionWalk<'_> {
             name: query.to_string(),
             range: range(node, wrapper_start),
             weight: definition.weight(),
+            linked: Linked::of(&definition, node, lines, self.lang),
         };
         self.found.matches.push(self.hit(name.line, kind));
         self.found.constructors += usize::from(definition.thing() == Thing::Constructor);

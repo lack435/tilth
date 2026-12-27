@@ -1,6 +1,7 @@
 //! What a grok's target resolves to, from its text down to the entry of the
 //! outline.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -141,6 +142,131 @@ fn grok_of_a_type_answers_with_the_type_and_not_its_constructor() {
 
 /// An operator, a destructor and an indexer have names no word search
 /// matches.
+/// A file named as the function ranks what it declares above a body.
+#[test]
+fn grok_opens_the_body_of_what_the_top_match_declares() {
+    let deep = "src/shop/money/engine.cpp";
+    // More than a search shows, and each ranks above the body.
+    let unrelated: String = (0..60).fold(String::new(), |mut text, i| {
+        let _ = writeln!(text, "struct A{i} {{ int run() {{ return {i}; }} }};");
+        text
+    });
+    for (declared, defined, line) in [
+        ("int run(int a);\n", "\nint run(int a) { return a; }\n", 2),
+        (
+            "namespace shop {\nint run(int a);\n}\n",
+            "namespace shop {\nint run(int a) { return a; }\n}\n",
+            2,
+        ),
+        (
+            "namespace shop {\nint run(int a);\n}\n",
+            "int run() { return 0; }\nint shop::run(int a) { return a; }\n",
+            2,
+        ),
+        (
+            "class Till {\n  int run(int a);\n};\n",
+            "int Lid::run(int a) { return 0; }\nint Till::run(int a) { return a; }\n",
+            2,
+        ),
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            "int bank::Till::run(int a) { return 0; }\nint Till::run(int a) { return a; }\n",
+            2,
+        ),
+        // The first may be another `Till`'s.
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            "int Till::run(int a) { return 0; }\nint shop::Till::run(int a) { return a; }\n",
+            2,
+        ),
+    ] {
+        for nl in ["\n", "\r\n"] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_fixture(tmp.path(), "run.h", &declared.replace('\n', nl));
+            write_fixture(tmp.path(), deep, &defined.replace('\n', nl));
+            write_fixture(tmp.path(), "src/lids.cpp", &unrelated);
+            let target = grok_target(tmp.path(), "run").unwrap();
+            assert_eq!(
+                (target.path, target.lines.first()),
+                (tmp.path().join(deep), line),
+                "{declared}"
+            );
+        }
+    }
+}
+
+/// A function of the name that is another's is no body of it.
+#[test]
+fn grok_stays_at_a_declaration_whose_body_is_not_there() {
+    for (declared, line, file, other) in [
+        (
+            "int run(int a);\n",
+            1,
+            "a.cpp",
+            "int Till::run(int a) { return a; }\n",
+        ),
+        (
+            "int run(int a);\n",
+            1,
+            "a.cpp",
+            "namespace shop { int run(int a) { return a; } }\n",
+        ),
+        (
+            "int run(int a);\n",
+            1,
+            "a.py",
+            "def run(a):\n    return a\n",
+        ),
+        (
+            "class Till {\n  int run(int a);\n};\n",
+            2,
+            "a.cpp",
+            "int Lid::run(int a) { return a; }\nint run(int a) { return a; }\n",
+        ),
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            3,
+            "a.cpp",
+            "int bank::Till::run(int a) { return a; }\n",
+        ),
+        // The body is that of the other `Till`, or may be.
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            3,
+            "a.cpp",
+            "class Till { int run(int a); };\nint Till::run(int a) { return a; }\n",
+        ),
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            3,
+            "a.cpp",
+            "namespace bank { class Till { int run(int a); }; }\nint Till::run(int a) { return a; }\n",
+        ),
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            3,
+            "a.cpp",
+            "class Till { int run(int a) { return a; } };\n",
+        ),
+        (
+            "class Till {\n  int run(int a);\n};\n",
+            2,
+            "a.cpp",
+            "int shop::Till::run(int a) { return a; }\nnamespace bank { int Till::run(int a) { return a; } }\n",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_fixture(tmp.path(), "run.h", declared);
+        write_fixture(tmp.path(), &format!("src/shop/money/{file}"), other);
+        let target = grok_target(tmp.path(), "run").unwrap();
+        assert_eq!(
+            (target.path, target.lines.first()),
+            (tmp.path().join("run.h"), line),
+            "{other}"
+        );
+    }
+}
+
 #[test]
 fn grok_finds_a_member_named_by_a_keyword_or_a_sign() {
     let tmp = tempfile::tempdir().unwrap();

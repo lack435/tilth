@@ -45,7 +45,7 @@ pub(crate) fn is_export(word: &str) -> bool {
 
 /// Upper case is the one sign of a macro: `struct FVector ALIGN16 at{0, 0};`
 /// has the shape of a type behind an export macro.
-fn is_macro_shaped(word: &str) -> bool {
+pub(crate) fn is_macro_shaped(word: &str) -> bool {
     let mut bytes = word.bytes();
     word.contains(|c: char| c.is_ascii_uppercase())
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')

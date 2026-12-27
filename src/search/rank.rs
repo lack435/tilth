@@ -511,6 +511,7 @@ mod tests {
             name: name.to_string(),
             range: LineRange::one(1),
             weight: 80,
+            linked: None,
         });
         Hit::new(Path::new(path), 1, text, 40, SystemTime::now(), kind)
     }
@@ -831,6 +832,7 @@ mod tests {
             name: String::new(),
             range: LineRange::one(1),
             weight,
+            linked: None,
         };
         let heading = || HitKind::Heading {
             name: String::new(),
