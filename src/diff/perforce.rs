@@ -54,25 +54,29 @@ pub(super) fn opened(
     changes.retain(|change| keep(&change.path, change.old_path.as_deref()));
     let root = &workspace.root;
     // The one it is compared with is not asked for then.
-    let (large, mut changes): (Vec<_>, Vec<_>) = changes
+    let (large, changes): (Vec<_>, Vec<_>) = changes
         .into_iter()
         .partition(|change| !change.is_binary && is_large(&root.join(&change.path)));
     let mut overlays: Vec<Unlinked> = large
         .iter()
         .map(|change| unread(change, Unread::OverLimit))
         .collect();
-    while !changes.is_empty() {
-        let mut batch: Vec<Change> = changes.drain(..changes.len().min(READ_AT_ONCE)).collect();
+    let mut changes = changes.into_iter();
+    let mut batch: Vec<Change> = Vec::new();
+    loop {
+        batch.extend(changes.by_ref().take(READ_AT_ONCE - batch.len()));
+        if batch.is_empty() {
+            break;
+        }
         let specs: Vec<&str> = batch.iter().filter_map(Change::to_print).collect();
         let mut texts = workspace.texts(&specs)?;
-        // Those with no entry were too much for this batch.
+        // Those with no entry were too much at once, and stay for the next.
         let is_settled = |change: &mut Change| {
             change
                 .to_print()
                 .is_none_or(|spec| texts.contains_key(spec))
         };
         let settled: Vec<Change> = batch.extract_if(.., is_settled).collect();
-        changes.splice(..0, batch);
         let read: Vec<(Change, Option<Printed>)> = settled
             .into_iter()
             .map(|change| {

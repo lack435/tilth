@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     if let Some(answers) = std::env::var_os(ANSWERS) {
         return play_p4(Path::new(&answers));
     }
-    let checks: [(&str, fn()); 7] = [
+    let checks: [(&str, fn()); 8] = [
         (
             "opened files show what changed",
             opened_files_show_what_changed,
@@ -37,6 +37,10 @@ fn main() -> ExitCode {
             a_file_over_the_limit_is_named_and_the_rest_compared,
         ),
         (
+            "part of an answer is not taken for all of it",
+            part_of_an_answer_is_not_taken_for_all_of_it,
+        ),
+        (
             "a server without unicode is asked again",
             a_server_without_unicode_is_asked_again,
         ),
@@ -50,7 +54,8 @@ fn main() -> ExitCode {
 
 /// Answers `p4 <options> <command>` with the file `<command>`, or
 /// `<command>.<charset>` where there is one, and notes the call in `calls`. The
-/// second `print` of a run has `print.again`, where there is one.
+/// second `print` of a run has `print.again`, where there is one. It exits with the
+/// code in `<command>.exit`, or 0.
 fn play_p4(answers: &Path) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let after = |option: &str| {
@@ -83,7 +88,8 @@ fn play_p4(answers: &Path) -> ExitCode {
     }
     let answer = std::fs::read(by_charset).or_else(|_| std::fs::read(answers.join(command)));
     std::io::stdout().write_all(&answer.unwrap()).unwrap();
-    ExitCode::SUCCESS
+    let exit = std::fs::read_to_string(answers.join(format!("{command}.exit")));
+    ExitCode::from(exit.map_or(0, |code| code.parse().unwrap()))
 }
 
 /// A workspace on disk, and beside it a `p4` and its answers.
@@ -420,6 +426,57 @@ fn a_file_over_the_limit_is_named_and_the_rest_compared() {
         "{calls}"
     );
     assert!(calls.ends_with("print\n//depot/c.cpp#1\n\n"), "{calls}");
+}
+
+/// p4 can die between two records, so how it exits counts too.
+fn part_of_an_answer_is_not_taken_for_all_of_it() {
+    let ws = workspace_with_opened_files();
+    let exits = |command: &str, code: &str| {
+        let exit = ws
+            .dir
+            .path()
+            .join("answers")
+            .join(format!("{command}.exit"));
+        std::fs::write(exit, code).unwrap();
+    };
+    for command in ["info", "clients", "fstat"] {
+        for code in ["1", "3"] {
+            exits(command, code);
+            let error = ws.diff(&[]).unwrap_err();
+            let says = format!("p4 {command} failed: exit ");
+            assert!(error.contains(&says) && error.contains(code), "{error}");
+        }
+        exits(command, "0");
+    }
+    // The text before the last is whole.
+    exits("print", "3");
+    let out = ws.diff(&[]).unwrap();
+    assert!(out.contains("## lib/moved.cpp (+1/−1,"), "{out}");
+    let cut = "Perforce gave no text of src/a b@1#2%.cpp: p4 print failed: exit ";
+    assert!(out.contains(cut), "{out}");
+    // Alone, it is the whole answer.
+    let text = [("code", "text"), ("data", OLD)];
+    let stat = [
+        ("depotFile", "//depot/src/a b%401%232%25.cpp"),
+        ("rev", "3"),
+    ];
+    ws.answer("print", &[&stat, &text]);
+    let error = ws.diff(&["--scope", "src"]).unwrap_err();
+    assert!(error.contains("p4 print failed: exit "), "{error}");
+    // A warning of one file explains a 1, and no other end.
+    let warning = [
+        ("code", "error"),
+        ("data", "//depot/lib/start.cpp#7 - no such file(s).\n"),
+        ("severity", "2"),
+        ("generic", "17"),
+    ];
+    ws.answer("print", &[&warning, &stat, &text]);
+    for (code, is_whole) in [("1", true), ("3", false)] {
+        exits("print", code);
+        let out = ws.diff(&[]).unwrap();
+        assert!(out.contains("start.cpp#7 - no such file(s)."), "{out}");
+        assert_eq!(out.contains("%.cpp (+1/−1, 1 symbol)"), is_whole, "{out}");
+    }
 }
 
 fn a_server_without_unicode_is_asked_again() {

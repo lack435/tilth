@@ -244,8 +244,15 @@ impl Workspace {
         let mut p4 = self.p4().start(command, &[], Some(input))?;
         let read = read_texts(&mut p4, specs, FILE_LIMIT, TEXTS_LIMIT);
         let mut read = read.map_err(|broken| broken.of(command))?;
-        if !read.is_cut && read.failure.is_none() && read.by_spec.is_empty() {
-            read.failure = ended(command, p4)?;
+        // One that is stopped here exits as it must.
+        if !read.is_cut
+            && let Some(failure) = ended(command, p4, read.has_error)?
+        {
+            // Its end may be missing.
+            if let Some(last) = &read.last {
+                read.by_spec.remove(last);
+            }
+            read.failure.get_or_insert(failure);
         }
         read.settled(specs)
     }
@@ -282,8 +289,12 @@ fn opened(record: &Record) -> Option<Opened> {
 #[derive(Default)]
 struct Texts {
     by_spec: HashMap<String, Printed>,
+    /// The file whose text came last.
+    last: Option<String>,
     /// What ended the command.
     failure: Option<P4Error>,
+    /// Whether p4 told of an error, of a file or of the command.
+    has_error: bool,
     /// The answer was not read to its end, because of its size.
     is_cut: bool,
 }
@@ -304,7 +315,10 @@ fn read_texts(
         let mut room = file + RECORD_ROOM;
         let mut record = match next_record(from, &mut room) {
             Ok(Some(record)) => record,
-            Ok(None) => return Ok(read),
+            Ok(None) => {
+                read.last = current;
+                return Ok(read);
+            }
             Err(Broken::TooLong) => {
                 let spec = current.ok_or(Broken::TooLong)?;
                 read.by_spec.insert(spec, Err(Withheld::TooLarge));
@@ -328,6 +342,7 @@ fn read_texts(
                 }
             }
             Some("error") => {
+                read.has_error = true;
                 let said = said(&record);
                 let of = specs.iter().find(|spec| {
                     let rest = said.strip_prefix(&one_line(spec));
@@ -338,6 +353,10 @@ fn read_texts(
                     read.by_spec.insert((*spec).to_owned(), Err(why));
                 } else if let Some(failure) = failed("print", &record) {
                     read.failure = Some(failure);
+                    // The end of the text before it may be missing.
+                    if let Some(spec) = current.take() {
+                        read.by_spec.remove(&spec);
+                    }
                 }
             }
             _ => {
@@ -395,22 +414,20 @@ impl P4<'_> {
         let mut p4 = self.start(command, args, None)?;
         let mut room = ANSWER_LIMIT;
         let mut records = Vec::new();
-        let mut is_silent = true;
+        let mut has_error = false;
         while let Some(record) =
             next_record(&mut p4, &mut room).map_err(|broken| broken.of(command))?
         {
-            is_silent = false;
             if let Some(failure) = failed(command, &record) {
                 return Err(failure);
             }
-            if text(&record, "code").as_deref() == Some("stat") {
-                records.push(record);
+            match text(&record, "code").as_deref() {
+                Some("stat") => records.push(record),
+                Some("error") => has_error = true,
+                _ => {}
             }
         }
-        if is_silent && let Some(failure) = ended(command, p4)? {
-            return Err(failure);
-        }
-        Ok(records)
+        ended(command, p4, has_error)?.map_or(Ok(records), Err)
     }
 
     /// Start `p4 <command> <args>`. `names` are further arguments, a line each.
@@ -462,11 +479,13 @@ fn failed(command: &'static str, record: &Record) -> Option<P4Error> {
     is_failure.then(|| failure(command, said(record), generic))
 }
 
-/// Why a p4 that answered nothing failed, if it did. It says what goes wrong
-/// before it speaks to a server on stderr.
-fn ended(command: &'static str, p4: Running) -> Result<Option<P4Error>, P4Error> {
+/// Why a p4 whose answer has ended failed, if it did, so that part of an answer
+/// is not taken for all of it. After an error that its answer `has_error` for,
+/// be it a warning of one file, p4 may exit with 1, and that says nothing more.
+/// What goes wrong before it speaks to a server it says on stderr.
+fn ended(command: &'static str, p4: Running, has_error: bool) -> Result<Option<P4Error>, P4Error> {
     let (status, stderr) = p4.finish().map_err(|e| Broken::Io(e).of(command))?;
-    if status.success() {
+    if status.success() || (has_error && status.code() == Some(1)) {
         return Ok(None);
     }
     let said = one_line(&process::text(&stderr));
@@ -824,7 +843,8 @@ mod tests {
         let given = read(&specs, &[records, vec![ended.clone()]].concat()).unwrap();
         assert_eq!(given[specs[0]].as_deref(), Ok(&b"one\ntwo\n"[..]));
         assert_eq!(given[specs[1]], Err(refused.trim().into()));
-        assert_eq!(given[specs[2]].as_deref(), Ok(&b""[..]));
+        // The file before the failure may lack its end.
+        assert_eq!(given[specs[2]], Err("p4 print failed: Gone.".into()));
         assert_eq!(given[specs[3]], Err("p4 print failed: Gone.".into()));
         // A file's own refusal is no failure of the command, even alone.
         assert_eq!(read(&specs[1..2], &[error]).unwrap().len(), 1);
