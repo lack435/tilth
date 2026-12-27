@@ -17,11 +17,11 @@ fn callers_of(query: &str, walk: Walk<'_>, expand: usize, full: bool) -> String 
         find: Find::Callers(Names::parse(query).unwrap()),
         door: Door::Mcp,
         walk,
+        case: crate::search::content::Case::Smart,
         context: None,
         full,
         expand,
         budget: DEFAULT_BUDGET,
-        fallback: None,
     };
     crate::search::answer(&query, &OutlineCache::new(), &BloomFilterCache::new()).unwrap()
 }
@@ -58,11 +58,11 @@ fn the_answer_holds_sites_their_source_and_the_second_hop() {
         find: Find::Callers(Names::parse("target").unwrap()),
         door: Door::Mcp,
         walk: Walk::new(dir.path(), WalkConfig::default()),
+        case: crate::search::content::Case::Smart,
         context: None,
         full: false,
         expand: 1,
         budget: DEFAULT_BUDGET,
-        fallback: None,
     };
     let targets = ["target", "top", "absent"];
     let answer = answer(&targets, &query, &BloomFilterCache::new()).unwrap();
@@ -178,11 +178,11 @@ fn caller_totals_are_exact_and_identical_across_runs() {
         find: Find::Callers(Names::parse("hot").unwrap()),
         door: Door::Mcp,
         walk: Walk::new(dir.path(), WalkConfig::default()),
+        case: crate::search::content::Case::Smart,
         context: None,
         full: false,
         expand: 0,
         budget: DEFAULT_BUDGET,
-        fallback: None,
     };
     // One bloom cache for every run, so the later runs meet it warm.
     let (cache, bloom) = (OutlineCache::new(), BloomFilterCache::new());

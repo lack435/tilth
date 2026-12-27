@@ -2,7 +2,6 @@
 //! call shows again.
 
 use super::*;
-use crate::types::estimate_tokens;
 use tilth_core::BloomFilterCache;
 use tilth_core::program::cache::OutlineCache;
 use tilth_core::program::{canonical, shown};
@@ -536,28 +535,6 @@ fn directory_scope_with_a_glob_narrows_to_the_one_file() {
     );
 }
 
-/// A scope that does not exist at all (usually a typo) keeps the soft
-/// fallback: search root and say so. This is deliberate, so it is pinned.
-#[test]
-fn missing_dir_scope_with_root_still_falls_back_with_warning() {
-    let tmp = two_file_checkout();
-    let out = run_search(&serde_json::json!({
-        "query": "needle",
-        "scope": "no/such/dir",
-        "root": tmp.path().to_str().unwrap(),
-    }));
-    assert!(
-        out.starts_with(
-            "scope \"no/such/dir\" is not a valid directory, searching the root/checkout directory instead."
-        ),
-        "a missing directory must warn and fall back to root: {out}"
-    );
-    assert!(
-        out.contains("x.py") && out.contains("y.py"),
-        "the fallback must search the whole root: {out}"
-    );
-}
-
 /// Below its floor, an MCP answer is each name's header and the fit's
 /// line under it: the door cuts nothing after the fit.
 #[test]
@@ -570,41 +547,6 @@ fn below_its_floor_an_mcp_answer_is_each_header_and_the_fit_s_line() {
         "budget": 50,
     }));
     assert_floor(query, &out);
-}
-
-/// The scope warning prints above the answer, inside its budget, and the
-/// line on what that left out names the budget of the call.
-#[test]
-fn a_scope_warning_is_inside_the_budget() {
-    let tree = Tree::new();
-    let queries = [
-        ("Context", "symbol"),
-        ("Router,Context,Engine", "symbol"),
-        ("new", "callers"),
-    ];
-    for ((query, kind), budget) in queries
-        .into_iter()
-        .flat_map(|query| [300, 600, 1500].map(|budget| (query, budget)))
-    {
-        let out = run_search(&serde_json::json!({
-            "query": query,
-            "kind": kind,
-            "full": true,
-            "scope": "no/such/dir",
-            "root": tree.scope,
-            "budget": budget,
-        }));
-        assert!(out.starts_with("scope \"no/such/dir\""), "{out}");
-        assert!(
-            crate::fit::fits(&out, budget),
-            "{} tokens at {budget}",
-            estimate_tokens(out.len() as u64)
-        );
-        assert!(
-            out.contains(&format!(" left out (budget: {budget}). ")),
-            "{out}"
-        );
-    }
 }
 
 /// How many of the `n` numbered `<prefix>_NN.rs` fixture files the output
@@ -1121,4 +1063,44 @@ fn both_doors_give_one_answer_to_a_callers_search() {
 #[test]
 fn both_doors_give_one_answer_to_an_expanded_callers_search() {
     assert_doors_agree(|q| matches!(q.kind, Kind::Callers), &[2]);
+}
+
+/// `ignore_case` decides for text, and no call may take a name's exact
+/// matches for matches in any case.
+#[test]
+fn ignore_case_is_for_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.log"), "Alert Fired\nalert fired\n").unwrap();
+    let search = |kind: &str, query: &str, ignore_case: Value| {
+        let args = serde_json::json!({
+            "query": query, "kind": kind, "scope": tmp.path(), "ignore_case": ignore_case,
+        });
+        let bloom = Arc::new(BloomFilterCache::new());
+        tool_search(
+            &args,
+            &OutlineCache::new(),
+            &bloom,
+            WalkConfig::default(),
+            None,
+        )
+    };
+    for (kind, query, ignore_case, count) in [
+        ("content", "alert fired", Value::Null, "2 matches"),
+        ("content", "alert fired", false.into(), "1 match"),
+        ("content", "ALERT fired", true.into(), "2 matches"),
+        ("regex", r"ALERT\sf", true.into(), "2 matches"),
+        ("regex", r"ALERT\sf", Value::Null, "0 matches"),
+        ("symbol", "alert", false.into(), "1 match"),
+    ] {
+        let out = search(kind, query, ignore_case).unwrap();
+        let header = out.lines().next().unwrap();
+        assert!(header.ends_with(&format!(" — {count}")), "{out}");
+    }
+    for kind in ["symbol", "callers"] {
+        let refusal = search(kind, "alert", true.into()).unwrap_err();
+        assert!(
+            refusal.ends_with("only a search of kind content or regex can ignore case"),
+            "{refusal}"
+        );
+    }
 }

@@ -49,7 +49,6 @@ fn deps_in(path: &Path, scope: &Path) -> String {
     let request = Request {
         path: path.to_path_buf(),
         scope: scope.to_path_buf(),
-        fallback: None,
         full: false,
         budget: None,
     };
@@ -96,7 +95,7 @@ fn an_import_that_is_not_looked_up_is_not_called_external() {
     let mut result = twenty_dependents();
     result.target = PathBuf::from("/r/App.java");
     result.uses_external = vec!["com.shop.till.Till".to_owned()];
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert!(out.contains("0 local, 1 import, 20 dependents"), "{out}");
     assert!(!out.contains("external"), "{out}");
     assert!(
@@ -119,7 +118,7 @@ fn an_unresolved_include_is_listed_as_one() {
         unresolved("\"x/log.h\"", &["/r/a/x/log.h", "/r/b/x/log.h"]),
     ];
     let answer = answered(result, false);
-    let out = print(&answer, None, u64::MAX);
+    let out = print(&answer, u64::MAX);
     assert!(
         out.contains("0 local, 0 external, 2 unresolved, 20 dependents"),
         "{out}"
@@ -129,10 +128,13 @@ fn an_unresolved_include_is_listed_as_one() {
         "\"x/log.h\""
     );
     assert!(out.contains(&section), "{out}");
-    let cut = print(&answer, None, 60);
-    assert!(cut.contains("2 unresolved includes"), "{cut}");
+    let cut = print(&answer, 60);
+    assert!(
+        cut.contains("1 unresolved include and 15 dependent rows left out"),
+        "{cut}"
+    );
 
-    let none = print(&answered(twenty_dependents(), false), None, u64::MAX);
+    let none = print(&answered(twenty_dependents(), false), u64::MAX);
     assert!(!none.contains("unresolved"), "{none}");
 }
 
@@ -163,7 +165,7 @@ fn importers_and_unsearched_names_are_shown() {
         unsearched: vec!["get_dependant".to_string(), "x_y".to_string()],
         importable: true,
     };
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert!(
         out.contains("\na.py:3                         imports it\n"),
         "{out}"
@@ -188,7 +190,7 @@ fn importers_and_unsearched_names_are_shown() {
         importable: false,
         ..twenty_dependents()
     };
-    let out = print(&answered(left_out, false), None, u64::MAX);
+    let out = print(&answered(left_out, false), u64::MAX);
     assert!(
         out.contains(
             "... truncated: the callers of 1 of 26 names left out. \
@@ -214,7 +216,7 @@ fn a_file_with_tests_of_its_own_has_rows_for_each() {
     };
     result.used_by[0].calls.push(in_test(Link::Imports));
     result.used_by[1].calls = vec![in_test(Link::Imports)];
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert_eq!(
         under(&out, "## Used by"),
         [
@@ -240,7 +242,7 @@ fn an_importer_whose_calls_are_all_by_name_keeps_its_import_line() {
     let importer = &mut result.used_by[0];
     importer.import_lines = vec![IMPORT];
     importer.calls[0].link = Link::ByName;
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert!(
         out.contains(
             "## Used by\n\
@@ -272,7 +274,7 @@ fn a_files_rows_follow_its_callers_and_name_each_change_of_tie() {
         call("main", "libFn", 3, Link::Imports),
         call("next", "close", 5, Link::ByName),
     ];
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert!(
         out.contains(
             "## Used by\n\
@@ -307,7 +309,7 @@ fn a_row_says_each_name_once_with_its_first_line_and_its_count() {
         call("open", 3),
         call("wait", 4),
     ];
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert!(
         out.contains(
             "## Used by\n\
@@ -340,7 +342,7 @@ fn many_callers(links: &[Link]) -> DepsResult {
 #[test]
 fn the_rows_of_one_dependent_past_the_cap_are_summed_up() {
     let answer = |full| answered(many_callers(&[Link::Imports; 16]), full);
-    let out = print(&answer(false), None, u64::MAX);
+    let out = print(&answer(false), u64::MAX);
     assert_eq!(listed(&out), MAX_ROWS + 1, "{out}");
     assert!(
         out.contains(
@@ -350,11 +352,11 @@ fn the_rows_of_one_dependent_past_the_cap_are_summed_up() {
         ),
         "{out}"
     );
-    let full = print(&answer(true), None, u64::MAX);
+    let full = print(&answer(true), u64::MAX);
     assert_eq!(listed(&full), 16, "{full}");
     assert!(!full.contains(" more"), "{full}");
     let at_the_cap = answered(many_callers(&[Link::Imports; MAX_ROWS]), false);
-    let out = print(&at_the_cap, None, u64::MAX);
+    let out = print(&at_the_cap, u64::MAX);
     assert_eq!(listed(&out), MAX_ROWS, "{out}");
     assert!(!out.contains(" more"), "{out}");
 }
@@ -365,7 +367,7 @@ fn the_rows_past_the_cap_are_summed_up_by_how_they_are_tied() {
     let mut links = [Link::ByName; 16];
     links[11] = Link::Imports;
     links[13] = Link::Imports;
-    let out = print(&answered(many_callers(&links), false), None, u64::MAX);
+    let out = print(&answered(many_callers(&links), false), u64::MAX);
     assert!(
         out.contains(
             "\nuser00.ts:12                   and 2 more           \u{2192} \
@@ -387,7 +389,7 @@ fn the_names_of_one_local_import_past_the_cap_are_counted() {
             unit: tilth_core::Unit::File(PathBuf::from("/r/lib.h")),
             symbols: (0..count).map(|i| format!("NAME_{i:02}")).collect(),
         }];
-        let out = print(&answered(result, full), None, u64::MAX);
+        let out = print(&answered(result, full), u64::MAX);
         under(&out, "## Uses (local)").join("\n")
     };
     let cut = names(MAX_SYMBOLS + 7, false);
@@ -414,7 +416,7 @@ fn a_callers_rows_on_one_line_render_the_same_every_time() {
     };
     result.used_by[0].calls = vec![call("new", Link::ByName), call("libFn", Link::Imports)];
     let answer = answered(result, false);
-    let first = print(&answer, None, u64::MAX);
+    let first = print(&answer, u64::MAX);
     assert!(
         first.contains(
             "user00.ts:4                    build                \u{2192} libFn (imports it)\n\
@@ -423,7 +425,7 @@ fn a_callers_rows_on_one_line_render_the_same_every_time() {
         "{first}"
     );
     for _ in 0..50 {
-        assert_eq!(print(&answer, None, u64::MAX), first);
+        assert_eq!(print(&answer, u64::MAX), first);
     }
 }
 
@@ -444,7 +446,7 @@ fn callers_on_one_first_line_follow_the_order_of_their_text() {
         call(caller(None, "alpha"), 4),
         call(caller(Some("Zed"), "run"), 4),
     ];
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert!(
         out.contains(
             "user00.ts:4                    Zed.run              \u{2192} libFn (imports it)\n\
@@ -464,13 +466,13 @@ fn dependents_matched_by_name_only_are_counted_apart() {
     for d in &mut result.used_by[..12] {
         tie(d, Link::ByName);
     }
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert!(
         out.contains("20 dependents, 12 of them by name only"),
         "{out}"
     );
     assert!(out.contains("> By name:"), "{out}");
-    let all_imported = print(&answered(twenty_dependents(), false), None, u64::MAX);
+    let all_imported = print(&answered(twenty_dependents(), false), u64::MAX);
     assert!(!all_imported.contains("by name only"), "{all_imported}");
     assert!(!all_imported.contains("By name:"), "{all_imported}");
 }
@@ -535,7 +537,7 @@ fn mostly_by_name() -> DepsResult {
 /// matches, and the 15 listed ones hid the 4 an import confirms.
 #[test]
 fn dependents_an_import_confirms_come_first_and_by_name_ones_are_capped() {
-    let out = print(&answered(mostly_by_name(), false), None, u64::MAX);
+    let out = print(&answered(mostly_by_name(), false), u64::MAX);
     let rows: Vec<&str> = out.lines().filter(|l| l.starts_with("user")).collect();
     assert_eq!(rows.len(), 7, "{out}");
     assert!(rows[0].starts_with("user08.ts:2") && rows[0].ends_with("(imports it)"));
@@ -547,7 +549,7 @@ fn dependents_an_import_confirms_come_first_and_by_name_ones_are_capped() {
     assert!(out.contains("\n... and 3 more by name only"), "{out}");
     assert!(!out.contains("importing it"), "{out}");
 
-    let full = print(&answered(mostly_by_name(), true), None, u64::MAX);
+    let full = print(&answered(mostly_by_name(), true), u64::MAX);
     assert_eq!(listed(&full), 10, "{full}");
     assert!(!full.contains("more by name only"), "{full}");
 }
@@ -560,7 +562,7 @@ fn the_count_of_the_rest_by_name_says_how_rare_their_names_are() {
         for (dependent, others) in result.used_by.iter_mut().zip(others) {
             dependent.other_definers = others;
         }
-        let out = print(&answered(result, false), None, u64::MAX);
+        let out = print(&answered(result, false), u64::MAX);
         let line = out.lines().find(|line| line.starts_with("... and "));
         line.unwrap().to_owned()
     };
@@ -589,7 +591,7 @@ fn the_by_name_note_shows_only_under_a_by_name_count() {
     let mut result = twenty_dependents();
     result.used_by.truncate(2);
     result.used_by[0].calls[0].link = Link::ByName;
-    let has_note = |answer: &Answer| print(answer, None, u64::MAX).contains("\n> By name:");
+    let has_note = |answer: &Answer| print(answer, u64::MAX).contains("\n> By name:");
     let mut answer = answered(result, false);
     assert!(!has_note(&answer));
     tie(&mut answer.result.used_by[1], Link::ByName);
@@ -602,7 +604,7 @@ fn the_by_name_note_shows_only_under_a_by_name_count() {
 fn the_by_name_note_stays_with_the_header_under_any_budget() {
     let answer = answered(mostly_by_name(), false);
     for budget in [u64::MAX, 60, 40, 1] {
-        let out = print(&answer, None, budget);
+        let out = print(&answer, budget);
         assert!(
             out.starts_with(
                 "# Deps: lib.ts — 0 local, 0 external, 10 dependents, 8 of them by name only\n\
@@ -662,7 +664,7 @@ fn unlisted_dependents_are_counted_by_how_they_reach_the_target() {
         tie(d, Link::SamePackage);
     }
     let mut answer = answered(result, false);
-    let out = print(&answer, None, u64::MAX);
+    let out = print(&answer, u64::MAX);
     let rows: Vec<&str> = out.lines().filter(|l| l.starts_with("user")).collect();
     assert_eq!(rows.len(), 15, "{out}");
     assert!(rows[0].ends_with("(same package)"), "{out}");
@@ -674,7 +676,7 @@ fn unlisted_dependents_are_counted_by_how_they_reach_the_target() {
     for d in &mut answer.result.used_by[10..] {
         tie(d, Link::SamePackage);
     }
-    let out = print(&answer, None, u64::MAX);
+    let out = print(&answer, u64::MAX);
     assert!(out.contains("\n... and 5 more in its package"), "{out}");
     assert!(!out.contains("importing it"), "{out}");
 }
@@ -686,7 +688,7 @@ fn unlisted_dependents_are_counted_by_how_they_reach_the_target() {
 fn dependents_by_name_are_all_listed_when_the_target_is_not_importable() {
     let mut result = mostly_by_name();
     result.importable = false;
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     assert_eq!(listed(&out), 10, "{out}");
     assert!(!out.contains("more by name only"), "{out}");
     assert!(
@@ -727,7 +729,7 @@ fn a_skipped_file_holds_the_name_of_a_target_that_is_not_code() {
     result.used_by.clear();
     result.target = PathBuf::from("/r/data.json");
     result.skipped_large = vec![PathBuf::from("/r/big.ts")];
-    let out = print(&answered(result, false), None, u64::MAX);
+    let out = print(&answered(result, false), u64::MAX);
     let said = "\n\n> 1 file over 500 KB contains the name of `data.json` and was not \
                 searched: big.ts\n\n> Only imports were searched.";
     assert!(out.contains(said), "{out}");
@@ -739,7 +741,7 @@ fn listed(out: &str) -> usize {
 
 #[test]
 fn default_lists_fifteen_and_counts_the_rest() {
-    let out = print(&answered(twenty_dependents(), false), None, u64::MAX);
+    let out = print(&answered(twenty_dependents(), false), u64::MAX);
     assert!(out.contains("20 dependents"), "{out}");
     assert_eq!(listed(&out), 15, "{out}");
     assert!(out.contains("... and 5 more importing it"), "{out}");
@@ -748,7 +750,7 @@ fn default_lists_fifteen_and_counts_the_rest() {
 /// `--full` used to change nothing: the cap sat in the analysis.
 #[test]
 fn full_lists_every_dependent() {
-    let out = print(&answered(twenty_dependents(), true), None, u64::MAX);
+    let out = print(&answered(twenty_dependents(), true), u64::MAX);
     assert_eq!(listed(&out), 20, "{out}");
     assert!(out.contains("## Used by (tests)"), "{out}");
     assert!(!out.contains("more importing it"), "{out}");
@@ -759,10 +761,10 @@ fn full_lists_every_dependent() {
 #[test]
 fn a_budget_cut_says_how_many_dependents_are_not_listed() {
     let answer = answered(twenty_dependents(), true);
-    let whole = print(&answer, None, u64::MAX);
+    let whole = print(&answer, u64::MAX);
     let tokens = crate::types::estimate_tokens(whole.len() as u64);
 
-    let some = print(&answer, None, tokens / 2);
+    let some = print(&answer, tokens / 2);
     let left = 15 - listed(&some);
     assert!((1..15).contains(&left), "{some}");
     assert!(
@@ -777,7 +779,7 @@ fn a_budget_cut_says_how_many_dependents_are_not_listed() {
     );
 
     // With no row to add to, the header alone counts the dependents.
-    let none = print(&answer, None, 60);
+    let none = print(&answer, 60);
     assert_eq!(listed(&none), 0, "{none}");
     assert!(
         none.contains("20 dependents\n\n... truncated: 15 dependent rows"),
@@ -795,7 +797,7 @@ fn a_local_path_with_a_space_prints_whole_without_its_symbols() {
     }];
     let answer = answered(result, false);
     let paths_only: Vec<String> = (1..200)
-        .map(|budget| print(&answer, None, budget))
+        .map(|budget| print(&answer, budget))
         .filter(|out| out.contains("truncated: 1 symbol list and"))
         .collect();
     assert_ne!(paths_only.len(), 0);
@@ -807,14 +809,9 @@ fn a_local_path_with_a_space_prints_whole_without_its_symbols() {
     }
 }
 
-/// The answer printed to a budget, below the warning of a scope that does
-/// not exist.
+/// The answer printed to a budget.
 fn printer(answer: &Answer) -> impl Fn(u64) -> String + use<'_> {
-    let root = tempfile::tempdir().unwrap();
-    let walk = tilth_core::WalkConfig::default();
-    let (_, fallback) = crate::scope::mcp(Some("typo"), Some(root.path()), None, walk).unwrap();
-    assert!(fallback.is_some());
-    move |budget| print(answer, fallback.as_ref(), budget)
+    move |budget| print(answer, budget)
 }
 
 /// Every budget from none to past the whole of a [`crowded`] answer.
@@ -951,8 +948,7 @@ fn a_skipped_file_leads_when_no_dependent_was_found() {
     answer.result.used_by.clear();
     for budget in BUDGETS {
         let out = printer(&answer)(budget);
-        // The first block is the scope warning.
-        let mut blocks = out.split("\n\n").skip(1);
+        let mut blocks = out.split("\n\n");
         let head = blocks.next().unwrap();
         assert!(head.ends_with("0 dependents"), "{out}");
         let note = blocks.next().unwrap();
@@ -997,7 +993,7 @@ fn a_dependent_is_listed_or_counted_once() {
 #[test]
 fn a_fitted_answer_is_the_longest_prefix_that_fits() {
     for answer in [crowded(false), crowded(true)] {
-        let page = Page::new(&answer, None, 300);
+        let page = Page::new(&answer, 300);
         let steps = page.steps();
         let bare = |n: usize| page.text(&steps[..n], &[]).len();
         let cut = |n: usize| page.text(&steps[..n], &steps[n..]);
@@ -1012,7 +1008,7 @@ fn a_fitted_answer_is_the_longest_prefix_that_fits() {
             let longest = (0..=steps.len()).rev().map(cut);
             let longest = longest.into_iter().find(|text| fits(text, budget));
             let want = longest.unwrap_or_else(|| cut(0));
-            let got = print(&answer, None, budget);
+            let got = print(&answer, budget);
             assert_eq!(
                 got,
                 want.replace("budget: 300", &format!("budget: {budget}"))

@@ -96,6 +96,8 @@ pub enum QueryFault {
          and --callers look for a name"
     )]
     PatternForName,
+    #[error("names match exactly: only a search of kind content or regex can ignore case")]
+    NameInAnyCase,
     #[error("not a code file — grok needs source code")]
     NotCode,
     #[error(
@@ -196,6 +198,7 @@ impl QueryFault {
             | Self::NamesAsPattern { .. }
             | Self::UnknownFlag { .. }
             | Self::PatternForName
+            | Self::NameInAnyCase
             | Self::NotCode
             | Self::TooLarge { .. }
             | Self::Binary => Exit::Refused,
@@ -345,7 +348,6 @@ mod tests {
             let request = grok::Request {
                 target: target.to_owned(),
                 scope: Scope::Dir(self.dir.path().to_path_buf()),
-                fallback: None,
                 full: false,
                 budget: None,
             };
@@ -371,7 +373,6 @@ mod tests {
         let gone = deps::Request {
             path: project.path("gone.rs"),
             scope: project.dir.path().to_path_buf(),
-            fallback: None,
             full: false,
             budget: None,
         };
@@ -416,7 +417,6 @@ mod tests {
         let folder = deps::Request {
             path: project.dir.path().to_path_buf(),
             scope: project.dir.path().to_path_buf(),
-            fallback: None,
             full: false,
             budget: None,
         };

@@ -81,6 +81,10 @@ fn search_definition() -> Value {
                     "type": "string",
                     "description": "File pattern filter. Whitelist: \"*.rs\" (only Rust files). Exclude: \"!*.test.ts\" (skip test files). Brace expansion: \"*.{go,rs}\" (Go and Rust). Path patterns: \"src/**/*.ts\"."
                 },
+                "ignore_case": {
+                    "type": "boolean",
+                    "description": "For content and regex. Default: ignore case unless query has an upper-case letter."
+                },
                 "root": {
                     "type": "string",
                     "description": "Absolute project root; anchors relative paths and scopes. Required with any relative path/scope."

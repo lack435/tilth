@@ -324,6 +324,26 @@ fn every_tool_refuses_a_root_that_is_no_folder() {
     }
 }
 
+/// Every tool that looks through a scope refuses one that does not exist,
+/// where they used to look through all of `root`.
+#[test]
+fn every_tool_refuses_a_scope_that_does_not_exist() {
+    let tmp = tree_with_an_ignored_caller();
+    let services = Services::new(Config::default(), false, None);
+    for (tool, mut args) in calls_with_gitignore(tmp.path()) {
+        args["root"] = json!(tmp.path());
+        args["scope"] = json!("scr");
+        assert_eq!(
+            dispatch_tool(tool, &args, &services),
+            Err(format!(
+                "scope \"scr\" is not a valid directory (resolved to \"{}\"). Did you mean \"src\"?",
+                shown::path(&tmp.path().join("scr"))
+            )),
+            "{tool}"
+        );
+    }
+}
+
 /// Arguments that are not an object are refused; absent ones are none.
 #[test]
 fn arguments_that_are_not_an_object_are_refused() {
@@ -437,7 +457,7 @@ fn every_unknown_argument_is_refused_in_one_answer() {
         "unknown argument \"path\"; tilth_search takes \"glob\"\n\
          unknown argument \"type\"; tilth_search takes \"kind\"\n\
          unknown argument \"zzz\"; tilth_search takes \"budget\", \"context\", \
-         \"expand\", \"full\", \"gitignore\", \"glob\", \"kind\", \"query\", \"root\", \"scope\""
+         \"expand\", \"full\", \"gitignore\", \"glob\", \"ignore_case\", \"kind\", \"query\", \"root\", \"scope\""
     );
 }
 

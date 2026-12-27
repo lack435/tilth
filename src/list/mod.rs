@@ -17,7 +17,6 @@ use rayon::prelude::*;
 
 use self::names::Defines;
 use crate::error::Error;
-use crate::scope::Fallback;
 use tilth_core::Walk;
 use tilth_core::program::walk::{ParallelWalk, walk_builder};
 
@@ -43,9 +42,6 @@ pub(crate) enum Ask<'a> {
         patterns: Vec<GlobMatcher>,
         depth: Option<usize>,
         budget: u64,
-        /// Set when an MCP call's `scope` did not exist and its `root` is
-        /// listed instead; the answer opens with it.
-        fallback: Option<Fallback>,
     },
     /// The CLI's `--map`: every file at most [`MAP_DEPTH`] levels down, as
     /// the same tree, a code file with the names it defines.
@@ -64,8 +60,6 @@ pub(crate) enum Ask<'a> {
 /// The tree's answer: every matched file, and every folder on the way to
 /// one.
 struct Tree {
-    /// What it opens with when the scope is not the one the call named.
-    fallback: Option<Fallback>,
     /// The scope.
     root: Folder,
     /// What lies one step below the root, then two, and so on.
@@ -131,10 +125,9 @@ pub(crate) fn list(request: Request<'_>) -> Result<String, Error> {
             patterns,
             depth,
             budget,
-            fallback,
         } => {
             let tree = tree(request.walk, depth, Some(&patterns), |_| Defines::default())?;
-            Ok(fit::tree(&Tree { fallback, ..tree }, budget))
+            Ok(fit::tree(&tree, budget))
         }
         Ask::Map { budget } => Ok(fit::tree(
             &tree(request.walk, Some(MAP_DEPTH), None, names::read)?,
@@ -204,7 +197,6 @@ impl Tree {
             levels.push(Level { folders, files });
         }
         Self {
-            fallback: None,
             root,
             levels,
             extensions,
@@ -404,7 +396,6 @@ pub(super) mod tests {
                 patterns: vec![matcher("*.rs")],
                 depth: None,
                 budget: 110,
-                fallback: None,
             },
             walk: Walk::new(tmp.path(), WalkConfig::default()),
         };

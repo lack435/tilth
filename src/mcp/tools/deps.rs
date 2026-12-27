@@ -48,7 +48,7 @@ pub(in crate::mcp) fn tool_deps(
     let request = Request::parse(&Args::new(args)?)?;
     let walk = walk_for_call(request.gitignore, walk);
     let path = super::resolve_read_path(request.path, request.root)?;
-    let (scope, fallback) =
+    let scope =
         scope::mcp(request.scope, request.root, server_root, walk).map_err(|e| e.to_string())?;
     let scope = scope
         .into_dir(
@@ -62,7 +62,6 @@ pub(in crate::mcp) fn tool_deps(
         &deps::Request {
             path,
             scope,
-            fallback,
             full: request.full,
             budget: request.budget,
         },
@@ -198,7 +197,6 @@ mod tests {
             let request = deps::Request {
                 path: target.clone(),
                 scope: tmp.path().to_path_buf(),
-                fallback: None,
                 full: true,
                 budget,
             };

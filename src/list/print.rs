@@ -75,15 +75,11 @@ fn names(names: &[String]) -> String {
 }
 
 /// The tree with the first entries of each level, as many as `kept` counts,
-/// each under its folder and in tree order, below the note on a scope that
-/// is not there; a folder that shows only some
-/// of its own says how many more it holds. Then the line that nothing
-/// matched, or what was left out.
+/// each under its folder and in tree order; a folder that shows only some of
+/// its own says how many more it holds. Then the line that nothing matched, or
+/// what was left out.
 pub(super) fn tree(tree: &Tree, kept: &[Count], left: Option<&LeftOut>) -> String {
-    let mut out = tree
-        .fallback
-        .as_ref()
-        .map_or_else(String::new, ToString::to_string);
+    let mut out = String::new();
     folder_line(&mut out, &tree.root);
     inside(&mut out, &tree.root, &tree.levels, kept, "");
     out.push_str(&no_match(tree));

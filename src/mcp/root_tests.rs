@@ -110,7 +110,7 @@ fn a_scope_that_names_the_file_systems_root_is_taken() {
         services.root.as_ref(),
         services.config.walk,
     );
-    assert_eq!(scope, Ok((Scope::Dir(top.to_path_buf()), None)));
+    assert_eq!(scope, Ok(Scope::Dir(top.to_path_buf())));
 }
 
 /// A search in a server at the file system's root, for a folder it names.

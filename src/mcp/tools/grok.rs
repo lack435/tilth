@@ -48,13 +48,12 @@ pub(in crate::mcp) fn tool_grok(
 ) -> Result<String, String> {
     let request = Request::parse(&Args::new(args)?)?;
     let walk = walk_for_call(request.gitignore, walk);
-    let (scope, fallback) =
+    let scope =
         scope::mcp(request.scope, request.root, server_root, walk).map_err(|e| e.to_string())?;
     grok::grok(
         &grok::Request {
             target: request.target.to_owned(),
             scope,
-            fallback,
             full: request.full,
             budget: request.budget,
         },
@@ -100,7 +99,6 @@ mod tests {
         let request = grok::Request {
             target: "huge".to_owned(),
             scope: scope::Scope::Dir(dir.path().to_path_buf()),
-            fallback: None,
             full: true,
             budget: Some(u64::MAX),
         };
