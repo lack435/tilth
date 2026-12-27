@@ -7,7 +7,7 @@ use std::path::Path;
 use super::Answer;
 use crate::fit::{counted, left_out, longest};
 use crate::format::{
-    and_more, by_name_note, capped_list, noun, rel, rel_unit, skipped_files_note, times,
+    IGNORED, and_more, by_name_note, capped_list, noun, rel, rel_unit, skipped_files_note, times,
 };
 use crate::scope::Fallback;
 use crate::types::Skip;
@@ -137,6 +137,7 @@ impl<'a> Page<'a> {
             result,
             scope,
             full,
+            ignored,
         } = answer;
         let (confirmed, by_name): (Vec<&Dependent>, Vec<&Dependent>) = result
             .used_by
@@ -201,7 +202,8 @@ impl<'a> Page<'a> {
         };
         // With no dependent to show, the file that may be one comes first.
         let (head, notes) = if total == 0 {
-            (assemble(&[&head, &skipped]), unsearched)
+            let ignored = ignored.then(|| format!("> {IGNORED}")).unwrap_or_default();
+            (assemble(&[&head, &skipped, &ignored]), unsearched)
         } else {
             (head, assemble(&[&unsearched, &skipped]))
         };

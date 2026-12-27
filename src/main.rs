@@ -10,6 +10,7 @@ use std::io::{self, IsTerminal, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
+use std::sync::LazyLock;
 use std::time::{Instant, SystemTime};
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
@@ -25,7 +26,7 @@ use tilth::install::InstallError;
 use tilth::scope::ScopeError;
 use tilth::{Kind, diag, scope};
 use tilth_core::program::cache::OutlineCache;
-use tilth_core::{BloomFilterCache, Walk, WalkConfig};
+use tilth_core::{BloomFilterCache, Flag, Walk, WalkConfig};
 
 /// tilth — Tree-sitter indexed lookups, smart code reading for AI agents.
 /// One tool replaces `read_file`, grep, glob, `ast_grep`, and find.
@@ -53,9 +54,14 @@ struct Cli {
     #[arg(long)]
     scope: Option<PathBuf>,
 
-    /// Respect .gitignore, .ignore, and Git exclude files while walking.
-    #[arg(long)]
+    /// Leave out what .gitignore, .p4ignore, .ignore and Git exclude files
+    /// hide: the default, unless `TILTH_RESPECT_GITIGNORE=0`.
+    #[arg(long, overrides_with = "no_gitignore")]
     respect_gitignore: bool,
+
+    /// Walk what those files hide too. .tilthignore still applies.
+    #[arg(long)]
+    no_gitignore: bool,
 
     /// Line range, line number or markdown heading (e.g. "45-89", "45" or "## Architecture"). Bypasses smart view.
     #[arg(long)]
@@ -275,8 +281,8 @@ impl Cli {
 }
 
 /// The command line. A command reads only the arguments after it, so one
-/// before it is an error, except `--respect-gitignore`, which sets how every
-/// walk goes. A flag of the MCP server is an error without it.
+/// before it is an error, except `--respect-gitignore` and `--no-gitignore`,
+/// which set how every walk goes. A flag of the MCP server is an error without it.
 fn parse() -> Result<Cli, clap::Error> {
     let line: Vec<OsString> = std::env::args_os().collect();
     let matches = Cli::command()
@@ -286,9 +292,10 @@ fn parse() -> Result<Cli, clap::Error> {
         let mut cli = Cli::command();
         cli.build();
         let given = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
-        let unread = cli
-            .get_arguments()
-            .find(|arg| arg.get_id() != "respect_gitignore" && given(arg.get_id().as_str()));
+        let unread = cli.get_arguments().find(|arg| {
+            let id = arg.get_id().as_str();
+            !matches!(id, "respect_gitignore" | "no_gitignore") && given(id)
+        });
         if let Some(arg) = unread {
             let message = format!(
                 "'{arg}' does nothing before the command '{command}'; \
@@ -461,11 +468,16 @@ impl Output {
     }
 }
 
+/// Whether ignore files hid something from the walks of this run.
+static SKIPPED: LazyLock<Flag> = LazyLock::new(Flag::default);
+
 /// Run what the command line asks for.
 fn run(cli: Cli) -> Result<Output, Failure> {
     // A flag overrides its variable.
     let mut config = Config::from_env(env_var);
     config.walk.respect_gitignore |= cli.respect_gitignore;
+    config.walk.respect_gitignore &= !cli.no_gitignore;
+    config.walk.skipped = Some(&SKIPPED);
     config.overview &= !cli.no_overview;
     configure_thread_pools(config.walk.threads);
     let launch_dir = launch_dir();

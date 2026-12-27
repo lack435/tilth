@@ -275,9 +275,37 @@ fn an_argument_before_a_command_is_refused_unless_it_applies() {
         assert_eq!((code, stdout.as_str()), (Some(3), ""), "{args:?}: {stderr}");
         assert!(stderr.contains(named), "{args:?}: {stderr}");
     }
-    let (code, stdout, stderr) = run(&["--respect-gitignore", "overview"], dir.path());
-    assert_eq!(code, Some(0), "{stderr}");
-    assert_ne!(stdout, "");
+    for flag in ["--respect-gitignore", "--no-gitignore"] {
+        let (code, stdout, stderr) = run(&[flag, "overview"], dir.path());
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_ne!(stdout, "");
+    }
+}
+
+/// Ignored files are left out unless `--no-gitignore` asks for them, and an
+/// answer without a match says so, on stdout or as the error.
+#[test]
+fn ignored_files_are_left_out_and_an_empty_answer_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "gen.rs\n").unwrap();
+    std::fs::write(dir.path().join("gen.rs"), "fn made() {}\n").unwrap();
+    let note = "Ignored paths were skipped.";
+    for (args, exit) in [
+        (&["made"][..], 0),
+        (&["*.rs"], 0),
+        (&["src/made"], 2),
+        (&["grok", "made"], 2),
+    ] {
+        let (code, stdout, stderr) = run(args, dir.path());
+        assert_eq!(code, Some(exit), "{args:?}: {stderr}");
+        assert!((stdout + &stderr).contains(note), "{args:?}");
+        let (_, stdout, stderr) = run(&[&["--no-gitignore"], args].concat(), dir.path());
+        assert!(!(stdout + &stderr).contains(note), "{args:?}");
+    }
+    // The last of the two flags counts.
+    let (on, off) = ("--respect-gitignore", "--no-gitignore");
+    assert!(run(&[off, on, "made"], dir.path()).1.contains(note));
+    assert!(!run(&[on, off, "made"], dir.path()).1.contains(note));
 }
 
 /// `tilth grok` fits its answer to 24,000 tokens, as `tilth_grok` does, and

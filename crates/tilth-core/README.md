@@ -76,7 +76,8 @@ the limits.
 | `analyze_deps` | What a file uses, and what uses it. |
 | `DepsResult`, `LocalDep`, `Dependent`, `ImportLine`, `Call`, `Link` | The parts of that answer. |
 | `Walk`, `WalkConfig` | Which files to look at, and how. |
-| `Cancel` | A flag that stops a search. |
+| `Cancel` | A `Flag` that stops a search. |
+| `Flag` | What a search's threads and its caller share: that it should stop, or that ignore files hid something. |
 | `BloomFilterCache` | Remembers which files cannot hold a name. Share one between calls. |
 
 ## Versions

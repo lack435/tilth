@@ -37,6 +37,7 @@ fn tie(dependent: &mut Dependent, link: Link) {
 /// under `/r`.
 fn answered(result: DepsResult, full: bool) -> Answer {
     Answer {
+        ignored: false,
         result,
         scope: PathBuf::from("/r"),
         full,

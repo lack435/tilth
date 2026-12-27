@@ -30,7 +30,7 @@ use crate::format::{
     unread_definitions_note,
 };
 use crate::scope::{Fallback, is_denied};
-use crate::types::{SearchResult, Skip};
+use crate::types::{SearchResult, Skip, Skipped};
 use answer::{OtherReading, Reading};
 use tilth_core::program::cache::OutlineCache;
 use tilth_core::program::walk::walk_builder;
@@ -373,7 +373,7 @@ fn guessed(
             if text.total_found > 0 || !text.past_line_bound.is_empty() || is_search {
                 return Ok(fitted(&text, other.as_ref(), query, cache, bloom));
             }
-            Err(missing(path, other, walk.scope))
+            Err(missing(path, other, walk))
         }
         Guess::Phrase(phrase) => {
             let exact = content::search(phrase, walk, false, context, full)?;
@@ -400,8 +400,9 @@ fn guessed(
 
 /// Why the `path` a query names under `scope` has no answer: it may not be
 /// read, or nothing is there, where `other` may hold the files of its name.
-fn missing(path: &str, other: Option<OtherReading>, scope: &Path) -> Error {
-    let path = scope.join(path);
+fn missing(query: &str, other: Option<OtherReading>, walk: Walk<'_>) -> Error {
+    let scope = walk.scope;
+    let path = scope.join(query);
     if is_denied(&path) {
         return Error::PermissionDenied { path };
     }
@@ -412,6 +413,17 @@ fn missing(path: &str, other: Option<OtherReading>, scope: &Path) -> Error {
         }
         _ => meant(&path),
     };
+    if walk.config.has_skipped() {
+        return Error::NotSearched {
+            query: query.to_owned(),
+            skipped: Box::new(Skipped {
+                ignored: true,
+                ..Skipped::default()
+            }),
+            scope: scope.to_path_buf(),
+            suggestion,
+        };
+    }
     Error::NotFound { path, suggestion }
 }
 

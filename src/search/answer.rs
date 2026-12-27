@@ -290,6 +290,8 @@ pub(super) struct Callers<'a> {
     pub root: &'a Path,
     /// Whether a glob narrowed the walk.
     pub glob: bool,
+    /// Whether ignore files hid something from the walk.
+    pub ignored: bool,
     pub parts: Vec<CallerPart<'a>>,
 }
 

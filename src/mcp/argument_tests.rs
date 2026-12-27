@@ -13,38 +13,99 @@ use super::tools::tool_definitions;
 use crate::config::Config;
 use crate::scope::ServerRoot;
 
-/// A call's `gitignore` argument decides for that call alone; without
-/// one, the server's setting decides.
-#[test]
-fn a_calls_gitignore_argument_wins_over_the_server_setting() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(tmp.path().join("ignored")).unwrap();
-    std::fs::write(tmp.path().join(".gitignore"), "ignored/\n").unwrap();
-    std::fs::write(tmp.path().join("ignored/hidden.rs"), "fn needle() {}\n").unwrap();
-    let scope = tmp.path().to_str().unwrap();
-    let calls = [
+/// One call to every tool that takes `gitignore`, on `dir`, whose answer
+/// names `caller.rs` unless a walk leaves it out.
+fn calls_with_gitignore(dir: &Path) -> [(&'static str, Value); 4] {
+    [
         (
             "tilth_list",
-            json!({ "scope": scope, "patterns": ["*.rs"] }),
+            json!({ "scope": dir, "patterns": ["caller.*"] }),
         ),
-        ("tilth_search", json!({ "scope": scope, "query": "needle" })),
-    ];
-    for (tool, args) in calls {
-        let hidden_found = |server: bool, call: Option<bool>| {
+        (
+            "tilth_search",
+            json!({ "scope": dir, "query": "target", "kind": "callers" }),
+        ),
+        (
+            "tilth_deps",
+            json!({ "scope": dir, "path": dir.join("src/lib.rs") }),
+        ),
+        ("tilth_grok", json!({ "scope": dir, "target": "target" })),
+    ]
+}
+
+/// A call's `gitignore` argument decides for that call alone; without
+/// one, the server's setting decides, and that is on by default.
+#[test]
+fn a_calls_gitignore_argument_wins_over_the_server_setting() {
+    let tmp = tree_with_an_ignored_caller();
+    for (tool, args) in calls_with_gitignore(tmp.path()) {
+        let hidden_found = |server: Option<bool>, call: Option<bool>| {
             let mut config = Config::default();
-            config.walk.respect_gitignore = server;
+            if let Some(server) = server {
+                config.walk.respect_gitignore = server;
+            }
             let mut args = args.clone();
             if let Some(call) = call {
                 args["gitignore"] = call.into();
             }
             dispatch_tool(tool, &args, &Services::new(config, false, None))
                 .unwrap()
-                .contains("hidden.rs")
+                .contains("caller.rs")
         };
-        assert!(hidden_found(false, None), "{tool}");
-        assert!(!hidden_found(true, None), "{tool}");
-        assert!(hidden_found(true, Some(false)), "{tool}");
-        assert!(!hidden_found(false, Some(true)), "{tool}");
+        assert!(!hidden_found(None, None), "{tool}");
+        assert!(hidden_found(Some(false), None), "{tool}");
+        assert!(!hidden_found(Some(true), None), "{tool}");
+        assert!(hidden_found(Some(true), Some(false)), "{tool}");
+        assert!(!hidden_found(Some(false), Some(true)), "{tool}");
+    }
+}
+
+/// An answer that found nothing says when ignore files hid something, also
+/// where they hid all there is, and no other answer does.
+#[test]
+fn an_empty_answer_says_that_ignored_paths_were_skipped() {
+    let tmp = tree_with_an_ignored_caller();
+    let dir = tmp.path();
+    let all = dir.join("all");
+    std::fs::create_dir(&all).unwrap();
+    std::fs::write(all.join(".gitignore"), "*\n").unwrap();
+    std::fs::write(all.join("gone.rs"), "fn gone() {}\n").unwrap();
+    let services = Services::new(Config::default(), false, None);
+    let says = |tool: &str, args: &Value| {
+        let (Ok(text) | Err(text)) = dispatch_tool(tool, args, &services);
+        text.matches(crate::format::IGNORED).count()
+    };
+    let search =
+        |scope: &Path, query, kind| json!({ "scope": scope, "query": query, "kind": kind });
+    let mut empty = vec![
+        ("tilth_grok", json!({ "scope": dir, "target": "zzz" })),
+        ("tilth_grok", json!({ "scope": all, "target": "gone" })),
+        ("tilth_list", json!({ "scope": dir, "patterns": ["*.zzz"] })),
+        ("tilth_list", json!({ "scope": all, "patterns": ["*"] })),
+        (
+            "tilth_deps",
+            json!({ "scope": dir, "path": dir.join("src/lib.rs") }),
+        ),
+        ("tilth_search", search(dir, "target", "callers")),
+    ];
+    for kind in ["symbol", "content", "regex", "callers"] {
+        empty.push(("tilth_search", search(dir, "zzz", kind)));
+        empty.push(("tilth_search", search(&all, "gone", kind)));
+    }
+    for (tool, mut args) in empty {
+        assert_eq!(says(tool, &args), 1, "{tool} {args}");
+        args["gitignore"] = false.into();
+        assert_eq!(says(tool, &args), 0, "{tool} {args}");
+    }
+    for (tool, args) in [
+        ("tilth_grok", json!({ "scope": dir, "target": "target" })),
+        ("tilth_list", json!({ "scope": dir, "patterns": ["*.rs"] })),
+        ("tilth_search", search(dir, "target", "symbol")),
+        ("tilth_search", search(dir, "target", "content")),
+        // Nothing is hidden there.
+        ("tilth_search", search(&dir.join("src"), "zzz", "content")),
+    ] {
+        assert_eq!(says(tool, &args), 0, "{tool} {args}");
     }
 }
 
@@ -75,7 +136,7 @@ const LIB: &str = "pub fn target() {}\n";
 
 /// One call to every tool that does not advertise `gitignore`, on `dir`,
 /// each with whether its answer depends on what a walk sees.
-fn calls_without_gitignore(dir: &Path) -> [(&'static str, bool, Value); 5] {
+fn calls_without_gitignore(dir: &Path) -> [(&'static str, bool, Value); 3] {
     let scope = dir.to_str().unwrap();
     let lib = dir.join("src/lib.rs");
     let lib = lib.to_str().unwrap();
@@ -83,12 +144,6 @@ fn calls_without_gitignore(dir: &Path) -> [(&'static str, bool, Value); 5] {
     let anchor = crate::anchor::Anchor::of(1, LIB.trim_end()).to_string();
     [
         ("tilth_read", false, json!({ "path": lib })),
-        (
-            "tilth_grok",
-            true,
-            json!({ "target": "target", "scope": scope }),
-        ),
-        ("tilth_deps", true, json!({ "path": lib, "scope": scope })),
         (
             "tilth_diff",
             true,
@@ -141,18 +196,8 @@ fn tools_that_do_not_advertise_gitignore_refuse_it() {
 #[test]
 fn only_the_tools_that_advertise_gitignore_refuse_a_non_boolean_one() {
     let tmp = tree_with_an_ignored_caller();
-    let scope = tmp.path().to_str().unwrap();
-    let calls = [
-        (
-            "tilth_list",
-            json!({ "scope": scope, "patterns": ["*.rs"], "gitignore": "yes" }),
-        ),
-        (
-            "tilth_search",
-            json!({ "scope": scope, "query": "target", "gitignore": "yes" }),
-        ),
-    ];
-    for (tool, args) in calls {
+    for (tool, mut args) in calls_with_gitignore(tmp.path()) {
+        args["gitignore"] = "yes".into();
         assert_eq!(
             dispatch_tool(tool, &args, &Services::new(Config::default(), false, None)),
             Err("gitignore must be a boolean, got \"yes\"".to_string()),

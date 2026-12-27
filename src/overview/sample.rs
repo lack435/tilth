@@ -217,7 +217,7 @@ pub(super) fn sample_files(
     let mut builder = base_walk_builder(root, walk);
     builder.max_depth(Some(units.depth()));
     let of_walk = Arc::clone(&units);
-    narrow(&mut builder, walk, move |entry| {
+    narrow(&mut builder, root, walk, move |entry| {
         of_walk.sampled(entry.path())
     });
     for entry in builder.build().flatten() {
