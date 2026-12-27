@@ -27,6 +27,8 @@ A Cargo workspace of two crates. `crates/tilth-core` is the parsing substrate as
 | `guide/` | What a user looks up: the command line, and the agents tilth installs into. The README says what tilth is and links here; detail goes in a guide. |
 | `npm/` | The npm wrapper: its postinstall downloads the binary, `run.js` starts it. |
 | `garden.json` | What tilth is to the tools that install it beside others. `tests/mcp/garden.rs` holds it to the code; the release archives carry it and `skills/SKILL.md`. |
+| `benchmark/accuracy/` | How often search and grok find a definition, on labelled files and on real trees. |
+| `tools/` | The local gate, and the cross-model review. |
 | `scripts/fixtures/` | `setup_repos.py` clones four real repositories at pinned commits, for the examples in the README and the checks below. |
 
 Every module opens with a `//!` heading that says what it is for, and that is the one place it is said. To see them all:
@@ -71,6 +73,35 @@ Some things are done in one place only. `clippy.toml` forbids the standard libra
 
 An `#[expect(clippy::disallowed_methods)]` excuses every forbidden call in its item, so put it on the smallest one: a `let` statement where one will do. A helper function in `tests/*.rs` needs its own `#[expect]` to unwrap or print; a `#[test]` function and a `#[cfg(test)]` module do not.
 
+## How changes land
+
+This is the `lack435/tilth` fork: upstream 0.18.0 plus what the fork adds. `next` is the working branch until it replaces `main`, which still holds the fork as it was. `/orchestrate` runs this with subagents; the rules hold either way.
+
+1. Work on a branch from `origin/next`, never on `next` itself.
+2. Run the gate, `py -3 tools/gate.py`, until it passes. Push and open a PR against `next` on the fork, not `jahala/tilth`.
+3. Have Codex review it through the `cross-review` MCP server until the review reports `converged`. Any later commit, including a merge from `next`, needs another review turn. A review by the same model doesn't count.
+4. Merge once CI has passed on the reviewed commit. The agent may do this without asking.
+
+Stop and ask the user when a review ends in `escalate`, `rebaseline` or a tool error, before `next` replaces `main`, and for every release.
+
+The repository is public. Never name or quote private repositories, their paths or their code in commits, PRs, issues or review instructions. Turn such a finding into a synthetic fixture first.
+
+Setup is in `tools/cross-review/README.md`.
+
+## Definition accuracy
+
+`benchmark/accuracy/accuracy.py` drives any tilth binary over MCP and needs only Python.
+
+```bash
+python3 benchmark/accuracy/accuracy.py fixture --check            # the labelled files, against target/debug/tilth; the gate and CI run it
+python3 benchmark/accuracy/accuracy.py fixture --update-baseline  # after a change that makes it report NOW PASSES
+python3 benchmark/accuracy/accuracy.py sample --root TREE --probes benchmark/accuracy/local/probes.json --bin old=OLD --bin new=NEW
+```
+
+A trailing `//@ method Run` (`#@` in Python) in `benchmark/accuracy/fixture/` labels a definition, and `//! call Run` a line that must not be reported as one. tilth sees a copy without the markers. `benchmark/accuracy/baseline.json` lists the known failures.
+
+`sample` picks declarations from a real tree by regex and asks every binary the same ones. The regexes are approximate, so compare binaries with it. Its output holds no path or name; the probes and details files do, and belong in the ignored folder `local` beside the script.
+
 ## Languages supported
 
 Rust, TypeScript, TSX, JavaScript, Python, Go, Java, Scala, C, C++, Ruby, PHP, C#, Swift, Kotlin, Elixir, Bash.
@@ -81,6 +112,7 @@ JSON, YAML and TOML have grammars but are a `DataFormat`, not a `Lang`: an outli
 
 ```bash
 cargo build --release        # release build of the tilth binary
+py -3 tools/gate.py          # every local check below that needs no other toolchain or profile
 cargo test --workspace       # unit tests of both crates + tilth-core's tests/api.rs
 TILTH_PIN_ANSWERS=1 cargo test -p tilth --lib pinned  # pin the new text of answers a change means to change, in tests/answers/
 cargo clippy --workspace --all-targets --features tilth/panic-probe -- -D warnings  # lint (incl. tests and the panic probe)
@@ -103,9 +135,9 @@ The toolchain is pinned in `rust-toolchain.toml`. Clippy's lints change between 
 | Workflow | Runs |
 |---|---|
 | `ci.yml` | On every push and pull request, on Linux: format, clippy, docs without a warning, the library's publish dry-run, the release-profile panic and nesting tests, both crates on their `rust-version`. It lints `prompts/` and `AGENTS.md`, and fails if `AGENTS.md` is not what its script makes. |
-| `test.yml` | `cargo test --workspace` on Linux, macOS and Windows, when the code, tests, prompts, documents, toolchain, manifests or workflows change. |
+| `test.yml` | `cargo test --workspace` and the accuracy check on Linux, macOS and Windows, when the code, tests, prompts, documents, toolchain, manifests or workflows change. |
 | `fuzz.yml` | Each target in `fuzz/`, on a pull request that changes the code it tests. |
-| `semver.yml` | `cargo semver-checks`, when `tilth-core` changes. |
+| `semver.yml` | `cargo semver-checks`, when `tilth-core` changes. Skipped in a fork. |
 | `release.yml` | On a tag: the checks above on the version, a build per platform, and `release_smoke.py` on each packaged binary before anything is published. A pull request that changes the release runs its build and smoke jobs too. |
 
 ## Version bumps
@@ -113,6 +145,8 @@ The toolchain is pinned in `rust-toolchain.toml`. Clippy's lints change between 
 `tilth` and `tilth-core` share one version. Update it in `Cargo.toml` (the package version and both `tilth-core` dependency lines, which pin it exactly with `=`), `crates/tilth-core/Cargo.toml`, `npm/package.json` and `garden.json`, then both lockfiles (`cargo update --workspace`, and `cargo update -p tilth -p tilth-core --manifest-path fuzz/Cargo.toml`). The version on main is the next release's: the first pull request that breaks `tilth-core`'s public API since the last release raises it, and `semver.yml` fails until it does. Tag with `v<version>` on main. `release.yml` refuses a tag that any of these disagree with, and publishes `tilth-core` to crates.io before `tilth`, because the binary depends on it by version.
 
 Releases publish **two npm names** from the same `npm/` wrapper: the canonical unscoped `tilth` and the org anchor `@plotplot/tilth` (the `publish-npm` job renames the artifact and republishes with `--access public`). Both names have an OIDC trusted publisher on npmjs.com (`jahala/tilth` + `release.yml`), so releases need no token. `@plotplot/tilth` was bootstrapped with a one-time manual publish — npm cannot configure trusted publishing for a package that does not exist yet.
+
+In a fork nothing is published: `publish-crate`, `publish-npm` and the semver checks run only in `jahala/tilth`. A tag still builds, smoke-checks and attaches the archives to a GitHub release.
 
 ## MCP instructions
 

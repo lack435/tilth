@@ -14,6 +14,7 @@ permissions: read-all
 jobs:
   analysis:
     name: scorecard analysis
+    if: github.repository == 'jahala/tilth'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

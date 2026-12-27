@@ -27,6 +27,8 @@ concurrency:
 
 jobs:
   tilth-core:
+    # A fork publishes no library, so its version promises nothing.
+    if: github.repository == 'jahala/tilth'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
