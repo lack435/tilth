@@ -501,8 +501,18 @@ impl Path {
                 }
             }
             Kind::Sign(b'<') => {
-                let name = (was == Part::Name).then_some(self.start);
-                self.open.push(Bracket::Angle(name));
+                // `Till<A < B>`: spaces tell a comparison in the arguments.
+                let around = [
+                    scanner.text.as_bytes().get(token.start.wrapping_sub(1)),
+                    scanner.text.as_bytes().get(token.end),
+                ];
+                let is_spaced = around
+                    .iter()
+                    .all(|b| b.is_some_and(u8::is_ascii_whitespace));
+                if !(is_spaced && matches!(self.open.last(), Some(Bracket::Angle(_)))) {
+                    let name = (was == Part::Name).then_some(self.start);
+                    self.open.push(Bracket::Angle(name));
+                }
             }
             Kind::Sign(b'>') => {
                 let is_arrow = scanner.text.as_bytes()[..token.start].ends_with(b"-");
@@ -1917,6 +1927,10 @@ mod tests {
                     "variable a:5",
                 ],
             ),
+            (
+                "struct Row\n{\n\tint Till<A < B>::* a;\n\tint Till < int >::* b;\n\tint c;\n};\n",
+                &["struct Row:1", "field a:3", "field b:4", "field c:5"],
+            ),
             // Comments, quotes and lines in it.
             (
                 "struct Row\n{\n\tint shop /* a */ ::Till::* a;\n\tint shop:: // <\n\t\tTill</* < */ '<'>::/* b */* b;\n\tint\n\tTill::template Lid<int>::* c;\n\tint d;\n};\n",
@@ -1949,6 +1963,20 @@ mod tests {
             "a: :*b",
         ] {
             assert_eq!(misread(text), [], "{text:?}");
+        }
+    }
+
+    /// Each class stands at its own bytes, however many stand before it.
+    #[test]
+    fn the_classes_of_pointers_to_members_keep_their_offsets() {
+        let text =
+            "int Till::*a; int Ü::Lid<Box>::*b;\r\nint shop\n::Jar::*c; int D::*d; int E::*e;\n";
+        let classes = member_classes(text, &misread(text)).unwrap();
+        for class in ["Till", "Ü::Lid<Box>", "shop\n::Jar", "D", "E"] {
+            assert_eq!(classes.find(class), text.find(class), "{class}");
+        }
+        for (at, _) in text.match_indices('\n').take(2) {
+            assert_eq!(classes.as_bytes()[at], b'\n');
         }
     }
 
