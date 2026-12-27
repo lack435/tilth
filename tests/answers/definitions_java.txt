@@ -48,7 +48,7 @@ void turned() {                             turned 100                  function
 class Outer {                               Outer 100                   class Outer                     Class Outer
 void locals() {                             locals 100                  function Outer.locals           Function locals
 int localVar = 1;                           -                           function Outer.locals           -
-class Nested {}                             -                           class Outer.Nested              -
+class Nested {}                             Nested 100                  class Outer.Nested              -
 }                                           -                           function Outer.locals           -
 }                                           -                           class Outer                     -
 

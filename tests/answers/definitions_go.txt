@@ -50,7 +50,7 @@ var count, floor int                        count 40, floor 40          variable
 func locals() {                             locals 100                  function locals                 Function locals
 const localConst = 1                        -                           function locals                 -
 var localVar = 1                            -                           function locals                 -
-type localType int                          -                           type localType                  -
+type localType int                          localType 100               type localType                  -
 }                                           -                           function locals                 -
 
 // type_spec

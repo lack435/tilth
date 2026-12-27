@@ -20,7 +20,7 @@ pub mod conflict {
     pub use crate::conflict::find;
 }
 pub mod definitions {
-    pub use crate::lang::definitions::{Definitions, Name, Reader, Thing};
+    pub use crate::lang::definitions::{Name, Reader, Thing};
 }
 pub mod deps {
     pub use crate::search::deps::MAX_EXPORTED_SYMBOLS;
@@ -74,8 +74,7 @@ pub mod table {
 }
 pub mod treesitter {
     pub use crate::lang::treesitter::{
-        PASS_THROUGH_KINDS, WRAPPER_KINDS, decorators_start, extract_impl_type, is_body_of,
-        is_comment, is_or_body_of, rebinds,
+        WRAPPER_KINDS, decorators_start, extract_impl_type, is_comment, rebinds,
     };
 }
 pub mod types {

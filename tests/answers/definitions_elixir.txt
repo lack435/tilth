@@ -28,7 +28,7 @@ end                                         -                           module B
 defmodule Bank2 do                          Bank2 100                   module Bank2                    Module Bank2
 defmacro post(a) do                         post 100                    function Bank2.post             Function post
 quote do                                    -                           function Bank2.post             -
-def injected, do: 1                         -                           function post.injected          -
+def injected, do: 1                         injected 100                function post.injected          -
 end                                         -                           function Bank2.post             -
 end                                         -                           function Bank2.post             -
 end                                         -                           module Bank2                    -
@@ -95,7 +95,7 @@ end                                         -                           function
 # def
 defmodule Outer2 do                         Outer2 100                  module Outer2                   Module Outer2
 def holds do                                holds 100                   function Outer2.holds           Function holds
-[[def too_deep, do: 1]]                     -                           function Outer2.holds           -
+[[def deep_in_holds, do: 1]]                deep_in_holds 100           function Outer2.holds           -
 end                                         -                           function Outer2.holds           -
 end                                         -                           module Outer2                   -
 

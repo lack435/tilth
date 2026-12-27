@@ -119,3 +119,10 @@ void Open() {}
 enum Coin {
 Penny, Dime = 2
 }
+
+// local_function_statement
+class Scales {
+void Weigh() {
+int Grams(int coins) => coins;
+}
+}

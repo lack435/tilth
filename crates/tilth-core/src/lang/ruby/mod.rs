@@ -6,7 +6,7 @@ mod load_path;
 
 use tree_sitter::Node;
 
-use crate::lang::definitions::{Definitions, Difference, Row, Thing};
+use crate::lang::definitions::{Definitions, Row, Thing};
 use crate::lang::spec::{
     Bases, CallForms, EntryRules, LangSpec, NameRule, OutlineWords, StdlibRule, TestRules,
 };
@@ -177,8 +177,7 @@ const DEFINES: Definitions = Definitions::keyed(
         Row::new("module", Thing::Module),
         Row::new("assignment", Thing::Constant)
             .when(opens_assignment)
-            .binding(assigned, is_constant)
-            .differs(&[Difference::FreeAtTop]),
+            .binding(assigned, is_constant),
     ],
 );
 

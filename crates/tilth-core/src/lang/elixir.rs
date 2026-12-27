@@ -120,7 +120,7 @@ const DEFINES: Definitions = Definitions::keyed(
 const fn function(word: &'static str) -> Row {
     Row::new(word, Thing::Function)
         .named_at(head_name)
-        .differs(&[Difference::Owns, Difference::FreeAtTop])
+        .differs(&[Difference::Owns])
 }
 
 /// A head alone: a function of a protocol, or the one that gives a function
@@ -129,7 +129,6 @@ const fn head(word: &'static str) -> Row {
     Row::new(word, Thing::Signature)
         .when(is_head_alone)
         .named_at(head_name)
-        .differs(&[Difference::FreeAtTop])
 }
 
 /// A struct is the module around it (`%MyModule{}`) and has no name of its
@@ -138,7 +137,7 @@ const fn head(word: &'static str) -> Row {
 const fn structure(word: &'static str) -> Row {
     Row::new(word, Thing::Struct)
         .named(keyword)
-        .differs(&[Difference::FreeAtTop, Difference::Weight(80)])
+        .differs(&[Difference::Weight(80)])
 }
 
 /// A protocol and an implementation are modules too.

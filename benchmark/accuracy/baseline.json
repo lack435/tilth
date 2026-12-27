@@ -1,12 +1,4 @@
 [
-  "grok Inventory.cs field _pending",
-  "grok Telemetry.cs localfunction NotifyAll",
   "grok TurretActor.h delegate FOnTurretFired",
-  "grok geometry.h field dirty",
-  "grok scheduler.py attribute strict",
-  "search Inventory.cs field _pending",
-  "search Telemetry.cs localfunction NotifyAll",
-  "search TurretActor.h delegate FOnTurretFired",
-  "search geometry.h field dirty",
-  "search scheduler.py attribute strict"
+  "search TurretActor.h delegate FOnTurretFired"
 ]

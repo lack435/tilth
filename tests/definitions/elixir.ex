@@ -94,7 +94,7 @@ end
 # def
 defmodule Outer2 do
 def holds do
-[[def too_deep, do: 1]]
+[[def deep_in_holds, do: 1]]
 end
 end
 

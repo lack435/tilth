@@ -938,8 +938,8 @@ type (
 
 #[test]
 fn go_function_local_declarations_are_not_definitions() {
-    // Only package-level declarations are definitions. A `var`, `const` or
-    // `type` inside a function body is local to that function.
+    // A `var` or a `const` inside a function body is local to that function.
+    // A type there is a definition, as it is in the other languages.
     let code = "package p
 
 func run() {
@@ -949,13 +949,15 @@ func run() {
 \t_ = local
 }
 ";
-    for name in ["local", "limit", "pair"] {
+    for name in ["local", "limit"] {
         assert!(
             go_find(code, name).is_empty(),
             "{name} is function-local and must not be a definition"
         );
     }
-    assert_eq!(go_find(code, "run").len(), 1, "run is a definition");
+    for name in ["run", "pair"] {
+        assert_eq!(go_find(code, name).len(), 1, "{name} is a definition");
+    }
 }
 
 /// Search `fixture`, written to `file`, for `query` end to end and return
@@ -2042,20 +2044,142 @@ fn only_a_bare_query_finds_implementations() {
     }
 }
 
-/// Python's file root is a `module`, which is also a type kind. The root
-/// is not a type: a function inside a method is a local, as it is in
-/// TypeScript, and a function inside a top-level function is found.
+/// A function or a type is a definition however deep it stands, and so is a
+/// member of a type in a function. A variable of a function is local however
+/// deep it stands.
 #[test]
-fn python_nesting_counts_from_the_file_root() {
+fn a_definition_is_found_at_any_depth() {
     let py = "def outer():\n    def inner():\n        return 1\n    return inner()\n\n\n\
               class K:\n    def m(self):\n        def deep():\n            return 2\n        return deep()\n";
     let ts = "class K {\n  m() {\n    function deep() { return 2; }\n    return deep();\n  }\n}\n";
     assert_definitions(
         "nest.py",
         py,
-        &[("inner", &[2]), ("m", &[8]), ("deep", &[])],
+        &[("inner", &[2]), ("m", &[8]), ("deep", &[9])],
     );
-    assert_definitions("nest.ts", ts, &[("m", &[2]), ("deep", &[])]);
+    assert_definitions("nest.ts", ts, &[("m", &[2]), ("deep", &[3])]);
+
+    let py = "class Till:
+    def open(self):
+        for coin in self.coins:
+            with coin.lock:
+                def weigh():
+                    grams = 1
+                class Scale:
+                    limit = 5
+                    def reset(self): pass
+";
+    let cs = "namespace Shop {
+  class Till {
+    private class Drawer {
+      public int Coins;
+      private struct Slot { public string Label { get; set; } int width; }
+      void Fill() { if (Coins > 0) { int added = 1; int Twice(int n) => n; } }
+    }
+  }
+}
+";
+    let cpp = "namespace shop {
+class Till {
+  struct Drawer {
+    enum class Side { Left };
+    struct Slot { int width; };
+  };
+  void fill() {
+    for (;;) { struct Pile { int coins; }; int added = 1; Pile pile(added); }
+  }
+};
+}
+";
+    for text in [py.to_owned(), py.replace('\n', "\r\n")] {
+        let found: &[(&str, &[u32])] = &[
+            ("weigh", &[5]),
+            ("grams", &[]),
+            ("Scale", &[7]),
+            ("limit", &[8]),
+            ("reset", &[9]),
+        ];
+        assert_definitions("till.py", &text, found);
+    }
+    for text in [cs.to_owned(), cs.replace('\n', "\r\n")] {
+        let found: &[(&str, &[u32])] = &[
+            ("Coins", &[4]),
+            ("Slot", &[5]),
+            ("Label", &[5]),
+            ("width", &[5]),
+            ("Twice", &[6]),
+            ("added", &[]),
+        ];
+        assert_definitions("Till.cs", &text, found);
+    }
+    for text in [cpp.to_owned(), cpp.replace('\n', "\r\n")] {
+        let found: &[(&str, &[u32])] = &[
+            ("Left", &[4]),
+            ("width", &[5]),
+            ("Pile", &[8]),
+            ("coins", &[8]),
+            ("added", &[]),
+            ("pile", &[]),
+        ];
+        assert_definitions("till.cpp", &text, found);
+    }
+}
+
+/// A block that a macro opens reads as no function, and what it declares is
+/// local all the same.
+#[test]
+fn a_variable_in_the_block_of_a_macro_is_local() {
+    let cpp = "int total = 0;
+namespace shop {
+int open = 1;
+TEST_CASE(\"Till\", \"[shop]\")
+{
+  int coins = 1;
+  SECTION(\"open\")
+  {
+    if (int grams = weigh()) { auto lid = grams; }
+    struct Slot { int width; };
+  }
+}
+}
+";
+    assert_definitions(
+        "till.cpp",
+        cpp,
+        &[
+            ("total", &[1]),
+            ("open", &[3]),
+            ("coins", &[]),
+            ("grams", &[]),
+            ("lid", &[]),
+            ("Slot", &[10]),
+            ("width", &[10]),
+        ],
+    );
+}
+
+/// A name that is no plain word can be spaced in the source as it is not in
+/// the query.
+#[test]
+fn an_operator_is_found_however_it_is_spaced() {
+    let cs = "class Coin {
+  public static bool operator ==(Coin a, Coin b) => true;
+  // operator ==
+}
+";
+    assert_definitions("Coin.cs", cs, &[("operator ==", &[2])]);
+}
+
+/// The walk goes as deep as the tree of a file may.
+#[test]
+fn a_definition_at_the_bottom_of_a_deep_tree_is_found() {
+    let deep = 300;
+    let indented = |level, code: String| " ".repeat(level) + &code;
+    let mut py: String = (0..deep)
+        .map(|level| indented(level, format!("def f{level}():\n")))
+        .collect();
+    py += &indented(deep, "def last(): pass\n".to_owned());
+    assert_definitions("deep.py", &py, &[("last", &[deep as u32 + 1])]);
 }
 
 /// An `if`, `try` or `with` at the top of a file opens no scope: a class
@@ -2334,7 +2458,7 @@ p = None
             ("attr", &[9]),
             ("k", &[]),
             ("g", &[]),
-            ("field", &[]),
+            ("field", &[15]),
             ("loc", &[]),
             ("COND", &[18]),
             ("ujson", &[]),
