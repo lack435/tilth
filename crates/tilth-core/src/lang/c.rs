@@ -6,10 +6,11 @@ use std::path::Path;
 use tree_sitter::{Node, Point};
 
 use crate::lang::definitions::{Definitions, Difference, Row, Thing};
-use crate::lang::entries::{DocMarks, header, header_end};
+use crate::lang::entries::{DocMarks, header, header_end, header_start};
 use crate::lang::import_rules::{
     Binding, Import, ImportRules, Reference, Resolver, Statements, Target, module_by_stem, text,
 };
+use crate::lang::macros::{is_export, misread};
 use crate::lang::spec::{
     CallForms, EntryRules, LangSpec, NameRule, OutlineWords, StdlibRule, StripFamily, TestRules,
 };
@@ -111,12 +112,22 @@ fn macro_or_header_end(
 }
 
 /// `#define` stands before the name of a macro however the source spaces it.
+/// The macro that exports a function stands before its node.
 fn signature(node: Node, end: Point, lines: &[&str]) -> String {
     let named = macro_parameters(node).zip(extract_definition_name(node, lines));
-    named.map_or_else(
-        || header(node, end, lines),
-        |(parameters, name)| format!("#define {name}{}", header(parameters, end, lines)),
-    )
+    if let Some((parameters, name)) = named {
+        return format!("#define {name}{}", header(parameters, end, lines));
+    }
+    let start = header_start(node, lines);
+    let before = lines.get(start.row).and_then(|l| l.get(..start.column));
+    let export = before
+        .and_then(|before| before.split_whitespace().next_back())
+        .filter(|word| is_export(word));
+    let header = header(node, end, lines);
+    match export {
+        Some(export) => format!("{export} {header}"),
+        None => header,
+    }
 }
 
 pub(crate) const SPEC: LangSpec = LangSpec {
@@ -124,6 +135,7 @@ pub(crate) const SPEC: LangSpec = LangSpec {
     extensions: &["c", "h"],
     filenames: &[],
     by_content: Some(header_lang),
+    macros: Some(misread),
     compile_target: false,
     grammar: Some(tree_sitter_c::LANGUAGE),
     callee_query: Some(CALLEE_QUERY),

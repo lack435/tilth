@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use tilth_core::Lang;
-use tilth_core::program::lang::outline_language;
+use tilth_core::{Lang, Parsed};
 
 /// A word, a sign or a string of a file's code.
 pub struct Token<'a> {
@@ -88,10 +87,9 @@ pub fn production(source: &str, depth: usize) -> Vec<Token<'_>> {
             }
         }
     }
-    let rust = outline_language(Lang::Rust).expect("Rust has a grammar");
-    let tree = tilth_core::program::parser::tree(&rust, source).expect("the file parses");
+    let parsed = Parsed::new(source.to_owned(), Lang::Rust).expect("the file parses");
     let mut code = Vec::new();
-    collect(tree.root_node(), depth, "", source, &mut code);
+    collect(parsed.root(), depth, "", source, &mut code);
     code
 }
 

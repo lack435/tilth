@@ -569,8 +569,7 @@ fn stripped(head: &Head, text: &str, skip: &std::collections::HashSet<u32>) -> T
 mod tests {
     use std::path::Path;
 
-    use tilth_core::Lang;
-    use tilth_core::program::lang::outline_language;
+    use tilth_core::{Lang, Parsed};
 
     /// The files of the read module the printer may take from. Anything else of
     /// `super` may read. So does its function `answer`, which takes the cache
@@ -605,11 +604,10 @@ mod tests {
     /// `crate::read::name`, and the first name of each item of a `use` list
     /// under them. A glob import shows as `*`.
     fn names_from_read(code: &str) -> Vec<&str> {
-        let rust = outline_language(Lang::Rust).unwrap();
-        let tree = tilth_core::program::parser::tree(&rust, code).unwrap();
+        let parsed = Parsed::new(code.to_owned(), Lang::Rust).unwrap();
         let text = |node: tree_sitter::Node| &code[node.byte_range()];
         let mut names = Vec::new();
-        let mut nodes = vec![tree.root_node()];
+        let mut nodes = vec![parsed.root()];
         while let Some(node) = nodes.pop() {
             nodes.extend(node.children(&mut node.walk()));
             if node.kind() == "use_wildcard" {

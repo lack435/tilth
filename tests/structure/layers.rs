@@ -111,7 +111,13 @@ const LIBRARY: Order = &[
 const LANG: Order = &[
     // What the node kinds of all grammars have in common.
     &["treesitter"],
-    &["detection", "import_rules", "entries", "test_calls"],
+    &[
+        "detection",
+        "import_rules",
+        "entries",
+        "macros",
+        "test_calls",
+    ],
     &["definitions"],
     &["spec"],
     &[
