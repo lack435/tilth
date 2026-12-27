@@ -36,7 +36,8 @@ pub(super) struct ScopeSpec {
     /// The path from the top of the repository, when it lies inside one.
     from_top: Option<PathBuf>,
     /// The caller's relative path with `.` parts dropped, matched as a
-    /// trailing part of a changed path (`main.rs` for `src/main.rs`).
+    /// trailing part of a changed path (`main.rs` for `src/main.rs`). `None`
+    /// when the repository has what the scope names.
     suffix: Option<PathBuf>,
     /// The path exists on disk, so a scope with no changes is not a typo.
     exists: bool,
@@ -64,6 +65,9 @@ pub(super) enum Hit {
     Exact,
     /// The file lies under the scope directory.
     Under,
+    /// The scope names a directory, and the file stands in its place: a
+    /// submodule, or the file that the directory replaced.
+    InPlace,
     /// The scope is a trailing part of the file's path.
     Suffix,
 }
@@ -81,15 +85,16 @@ impl ScopeSpec {
             None if given.is_relative() => Some(canonical::normalize_path(given)),
             None => None,
         };
-        let suffix = given
-            .is_relative()
+        let exists = absolute.exists();
+        let is_there = exists && toplevel.is_some() && from_top.is_some();
+        let suffix = (given.is_relative() && !is_there)
             .then(|| canonical::normalize_path(given))
             .filter(|p| !p.as_os_str().is_empty());
         Self {
             raw: path.to_string(),
             from_top,
             suffix,
-            exists: absolute.exists(),
+            exists,
             is_dir: path.ends_with('/'),
             is_dir_on_disk: absolute.is_dir(),
             function: function.map(str::to_string),
@@ -118,11 +123,15 @@ impl ScopeSpec {
             if top.as_os_str().is_empty() {
                 return Some(Hit::Under);
             }
-            if !self.is_dir && paths().any(|p| p == top) {
+            let is_named = paths().any(|p| p == top);
+            if is_named && !self.is_dir && !self.is_dir_on_disk {
                 return Some(Hit::Exact);
             }
-            if paths().any(|p| p.starts_with(top)) {
+            if paths().any(|p| p != top && p.starts_with(top)) {
                 return Some(Hit::Under);
+            }
+            if is_named {
+                return Some(Hit::InPlace);
             }
         }
         match &self.suffix {
@@ -146,6 +155,11 @@ impl ScopeSpec {
         }
     }
 
+    /// The best kind of hit among `files`, the only one that counts.
+    pub fn best<'a>(&self, files: impl IntoIterator<Item = &'a FileOverlay>) -> Option<Hit> {
+        files.into_iter().filter_map(|file| self.hit(file)).min()
+    }
+
     /// The files this scope names and how they show, or `None` when nothing
     /// changed there. Only the best kind of [`Hit`] counts, and a trailing
     /// part of a path must be that of one file.
@@ -153,12 +167,13 @@ impl ScopeSpec {
         &self,
         mut files: Vec<FileOverlay>,
     ) -> Result<Option<(View<'_>, Vec<FileOverlay>)>, DiffError> {
-        let Some(best) = files.iter().filter_map(|file| self.hit(file)).min() else {
+        let Some(best) = self.best(&files) else {
             return self.without_a_hit().map(|()| None);
         };
         files.retain(|file| self.hit(file) == Some(best));
         match best {
-            Hit::Under => {
+            Hit::InPlace if !self.is_dir => files.truncate(1),
+            Hit::Under | Hit::InPlace => {
                 self.refuse_function()?;
                 return Ok(Some((View::Overview, files)));
             }
@@ -368,6 +383,40 @@ mod tests {
         setup_test_repo, write_files,
     };
     use crate::git::tests::{git, repo};
+
+    /// A scope is one file or one folder, though the change holds both of its
+    /// name: as it is written or, without a `/`, as it is on disk.
+    #[test]
+    fn a_file_and_a_folder_of_one_name_do_not_mix() {
+        let dir = repo_with(&[("item", "old\n"), ("tool/a.rs", "fn a() {}\n")]);
+        let there = dir.path();
+        git(there, &["rm", "-q", "-r", "item", "tool"]);
+        write_files(there, &[("item/b.rs", "fn b() {}\n"), ("tool", "new\n")]);
+        commit_all(there, "swap");
+        for (scope, shown, hidden) in [
+            ("item", "item/b.rs (", "item ("),
+            ("item/", "item/b.rs (", "item ("),
+            ("tool", "tool (", "tool/a.rs ("),
+            ("tool/", "tool/a.rs (", "tool ("),
+        ] {
+            let diff = diff_at(there, last_commit(), Some(scope)).unwrap();
+            let log = log_at(there, "HEAD", Some(scope)).unwrap();
+            for out in [diff, log] {
+                assert!(out.contains(&format!(" {shown}")), "{scope}: {out}");
+                assert!(!out.contains(&format!(" {hidden}")), "{scope}: {out}");
+            }
+        }
+    }
+
+    /// A file that is there and did not change is not another one whose path
+    /// ends in its own.
+    #[test]
+    fn a_path_that_is_there_names_no_other_file() {
+        let dir = repo_with(&[("m.rs", "fn m() {}\n"), ("d/m.rs", "fn m() {}\n")]);
+        write_files(dir.path(), &[("d/m.rs", "fn m() { 1; }\n")]);
+        let out = diff_at(dir.path(), Source::Uncommitted, Some("m.rs")).unwrap();
+        assert!(out.contains("No changes"), "{out}");
+    }
 
     /// A declaration of several names is one change, found by each of them.
     #[test]

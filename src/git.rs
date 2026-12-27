@@ -305,6 +305,32 @@ pub(crate) fn empty_tree(dir: &Path) -> Result<String, GitError> {
         .map(|id| id.trim().to_string())
 }
 
+/// `HEAD`, or the empty tree when no commit was made yet on the branch it is.
+/// Against the empty tree every file reads as new, so a `HEAD` that git cannot
+/// read is an error instead.
+pub(crate) fn head_or_empty_tree(dir: &Path) -> Result<String, GitError> {
+    let names = |git: Git| match git.run() {
+        Ok(name) => Ok(Some(name.trim().to_owned())),
+        Err(GitError::Failed { .. }) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let verify = |args| names(Git::new(dir, "rev-parse").args(args));
+    if verify(&["--verify", "--quiet", "HEAD^{commit}"])?.is_some() {
+        return Ok("HEAD".to_owned());
+    }
+    // A branch with no commit has a name, but no id and no log.
+    let branch = names(Git::new(dir, "symbolic-ref").args(&["--quiet", "HEAD"]))?;
+    let Some(branch) = branch else {
+        return Err(GitError::BrokenHead);
+    };
+    let has_id = verify(&["--verify", "--quiet", "HEAD"])?.is_some();
+    let log = Git::new(dir, "reflog").args(&["exists"]).revision(&branch);
+    if has_id || names(log)?.is_some() {
+        return Err(GitError::BrokenHead);
+    }
+    empty_tree(dir)
+}
+
 /// The best common ancestor of `a` and `b`.
 pub(crate) fn merge_base(dir: &Path, a: &str, b: &str) -> Result<String, GitError> {
     Git::new(dir, "merge-base")
@@ -336,6 +362,9 @@ pub enum GitError {
         "'{revision}' names one file. Name the revision alone, and give the file as the scope."
     )]
     OneFile { revision: String },
+    /// `HEAD` names a commit, or a branch that had one, and git cannot read it.
+    #[error("HEAD is broken: git cannot read the commit it names. `git fsck` says more")]
+    BrokenHead,
     /// Git exited with a failure; `stderr` is what it said.
     #[error("git {command} failed: {stderr}")]
     Failed {
@@ -353,6 +382,7 @@ impl GitError {
         match self {
             Self::Io { .. }
             | Self::NotARepository { .. }
+            | Self::BrokenHead
             | Self::Failed { .. }
             | Self::TimedOut { .. } => Exit::Failed,
             Self::UnknownRevision { .. } => Exit::Missing,
@@ -509,6 +539,34 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
         git(dir.path(), &["init", "-q"]);
         dir
+    }
+
+    /// Before a branch's first commit its files are new. Where git cannot read
+    /// the commit, all of them would only look so.
+    #[test]
+    fn a_head_that_git_cannot_read_is_no_empty_tree() {
+        let dir = repo();
+        let p = dir.path();
+        let empty = empty_tree(p).unwrap();
+        assert_eq!(head_or_empty_tree(p).unwrap(), empty);
+        std::fs::write(p.join("a.rs"), "fn a() {}\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-m", "one"]);
+        assert_eq!(head_or_empty_tree(p).unwrap(), "HEAD");
+
+        let branch = git(p, &["symbolic-ref", "HEAD"]);
+        git(p, &["symbolic-ref", "HEAD", "refs/heads/fresh"]);
+        assert_eq!(head_or_empty_tree(p).unwrap(), empty);
+        git(p, &["symbolic-ref", "HEAD", branch.trim()]);
+        let branch = p.join(".git").join(branch.trim());
+
+        let is_broken = || matches!(head_or_empty_tree(p), Err(GitError::BrokenHead));
+        for id in ["garbage\n".to_owned(), format!("{}\n", "12".repeat(20))] {
+            std::fs::write(&branch, &id).unwrap();
+            assert!(is_broken(), "{id}");
+        }
+        std::fs::remove_file(&branch).unwrap();
+        assert!(is_broken(), "a branch that is gone");
     }
 
     /// Each text is the one `git show` gives, whatever it holds, and what names
