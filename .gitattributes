@@ -1,0 +1,3 @@
+# LF everywhere, on every platform. `prompts/*.md` is embedded into the binary, so a CRLF checkout
+# would put CRLF into the instructions a Windows build sends (and did, before this file).
+* text=auto eol=lf

@@ -3399,6 +3399,33 @@ mod tests {
         }
     }
 
+    /// Symlink `link` to `target`. `false` when Windows refuses: that takes admin rights or
+    /// Developer Mode, which a dev machine may lack, so the caller skips. CI's runner has them.
+    #[must_use]
+    fn symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        match made {
+            Ok(()) => true,
+            // ERROR_PRIVILEGE_NOT_HELD
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(1314) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "CI must be able to run the symlink tests: {e}"
+                );
+                eprintln!("skipped: no right to create symlinks here");
+                false
+            }
+            Err(e) => panic!("cannot create symlink: {e}"),
+        }
+    }
+
     #[test]
     fn walker_follows_symlinked_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3408,11 +3435,9 @@ mod tests {
 
         let link_dir = tmp.path().join("linked");
         std::fs::create_dir(&link_dir).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(real_dir.join("hello.rs"), link_dir.join("hello.rs")).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_file(real_dir.join("hello.rs"), link_dir.join("hello.rs"))
-            .unwrap();
+        if !symlink(&real_dir.join("hello.rs"), &link_dir.join("hello.rs")) {
+            return;
+        }
 
         let paths = walk_paths(tmp.path(), None);
         let names: Vec<&str> = paths
@@ -3436,10 +3461,9 @@ mod tests {
         std::fs::write(real_dir.join("util.rs"), "pub fn helper() {}").unwrap();
 
         // Symlink the entire directory
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_dir, tmp.path().join("deps_link")).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&real_dir, tmp.path().join("deps_link")).unwrap();
+        if !symlink(&real_dir, &tmp.path().join("deps_link")) {
+            return;
+        }
 
         let paths = walk_paths(tmp.path(), None);
         let link_files: Vec<_> = paths
@@ -3459,8 +3483,9 @@ mod tests {
         std::fs::write(tmp.path().join("real.rs"), "fn main() {}").unwrap();
 
         // Create a symlink cycle: loop -> .
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("loop")).unwrap();
+        if !symlink(tmp.path(), &tmp.path().join("loop")) {
+            return;
+        }
 
         // Should complete without hanging — ignore crate detects the cycle via inode tracking
         let paths = walk_paths(tmp.path(), None);
@@ -3486,10 +3511,9 @@ mod tests {
         .unwrap();
 
         // Symlink the directory into the search scope
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_dir, tmp.path().join("linked")).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&real_dir, tmp.path().join("linked")).unwrap();
+        if !symlink(&real_dir, &tmp.path().join("linked")) {
+            return;
+        }
 
         let result = content::search(
             "unique_symlink_test_symbol",
