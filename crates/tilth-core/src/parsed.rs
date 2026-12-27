@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::lang::macros::blank;
+use crate::lang::macros::{Misread, blank};
 use crate::lang::outline_language;
 use crate::lang::table::spec;
 use crate::lines::LineRange;
@@ -17,6 +17,7 @@ pub struct Parsed {
     text: String,
     lang: Lang,
     tree: tree_sitter::Tree,
+    misread: Vec<Misread>,
     macros: Vec<Range<usize>>,
 }
 
@@ -26,7 +27,8 @@ impl Parsed {
     /// nested more than 1,000 levels deep. Where merge conflicts keep the
     /// grammar from reading the text as it stands, it is parsed without their
     /// markers. The grammar is given spaces for the macros of C and C++ that
-    /// it misreads, so no node holds their names.
+    /// it misreads, so no node holds their names, and a declaration for one
+    /// that declares a name.
     #[must_use]
     pub fn new(text: String, lang: Lang) -> Option<Self> {
         Self::read(text, lang, tree)
@@ -46,15 +48,16 @@ impl Parsed {
         parse: fn(&tree_sitter::Language, &str) -> Option<tree_sitter::Tree>,
     ) -> Option<Self> {
         let grammar = outline_language(lang)?;
-        let macros = spec(lang).macros.map_or_else(Vec::new, |find| find(&text));
-        let tree = parse(&grammar, &without(&text, &macros))?;
+        let misread = spec(lang).macros.map_or_else(Vec::new, |find| find(&text));
+        let tree = parse(&grammar, &without(&text, &misread))?;
         #[cfg(any(test, feature = "test-fixtures"))]
         parses::count(&text);
         Some(Self {
             text,
             lang,
             tree,
-            macros,
+            macros: misread.iter().map(|found| found.at.clone()).collect(),
+            misread,
         })
     }
 
@@ -70,7 +73,8 @@ impl Parsed {
         self.lang
     }
 
-    /// The bytes of the macros that no node of the tree holds, in order.
+    /// The bytes of the macros that the tree does not hold as they are
+    /// written, in order.
     #[doc(hidden)]
     #[must_use]
     pub fn macros(&self) -> &[Range<usize>] {
@@ -83,11 +87,13 @@ impl Parsed {
     #[must_use]
     pub fn unread_sides(&self) -> Option<(Self, Vec<LineRange>)> {
         let grammar = outline_language(self.lang)?;
-        let (tree, lines) = unread_sides(&grammar, &without(&self.text, &self.macros), &self.tree)?;
+        let (tree, lines) =
+            unread_sides(&grammar, &without(&self.text, &self.misread), &self.tree)?;
         let other = Self {
             text: self.text.clone(),
             lang: self.lang,
             tree,
+            misread: self.misread.clone(),
             macros: self.macros.clone(),
         };
         Some((other, lines))
@@ -123,7 +129,7 @@ impl Parsed {
 }
 
 /// `text` as the parser is given it.
-fn without<'t>(text: &'t str, macros: &[Range<usize>]) -> Cow<'t, str> {
+fn without<'t>(text: &'t str, macros: &[Misread]) -> Cow<'t, str> {
     if macros.is_empty() {
         Cow::Borrowed(text)
     } else {

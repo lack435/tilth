@@ -6,7 +6,7 @@
 class UTurretMesh; //! forward UTurretMesh
 struct FTurretStats; //! forward FTurretStats
 
-DECLARE_LOG_CATEGORY_EXTERN(LogTurret, Log, All);
+DECLARE_LOG_CATEGORY_EXTERN(LogTurret, Log, All); //@ variable LogTurret
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTurretFired, int32, ShotsLeft); //@ delegate FOnTurretFired
 
 UENUM(BlueprintType)
@@ -75,4 +75,18 @@ protected:
     TMap<FName, TArray<int32>> AmmoBySocket; //@ field AmmoBySocket
     FTimerHandle ReloadTimer; //@ field ReloadTimer
     uint8 bLocked : 1; //@ field bLocked
+};
+
+DECLARE_DELEGATE_RetVal_OneParam(bool, FCanFireTurret, const FTurretStats&); //@ delegate FCanFireTurret
+
+class FTurretTicker //@ class FTurretTicker
+#if WITH_EDITOR
+    : public FTickableEditorObject
+#else
+    : public FTickableGameObject
+#endif
+{
+public:
+    void TickTurret(float Seconds); //@ method TickTurret
+    float TurretSeconds; //@ field TurretSeconds
 };

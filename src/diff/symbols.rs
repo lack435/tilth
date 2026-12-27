@@ -148,7 +148,7 @@ fn push_symbols(
             signature,
             parent: parent.display.clone(),
             content_hash: hash_string(&source),
-            structural_hash: structural_hash(symbol.statement, parsed.text(), &names),
+            structural_hash: structural_hash(symbol.statement, parsed, &names),
             signature_key,
             source_text: source,
         });
@@ -204,11 +204,10 @@ impl Header {
         let mut display = String::new();
         let mut hasher = DefaultHasher::new();
         let mut previous: Option<&Range<usize>> = None;
+        let macros = parsed.macros();
         for token in &kept {
             // A macro is one token, which may span lines.
-            let is_macro = parsed
-                .macros()
-                .binary_search_by_key(&token.start, |at| at.start);
+            let is_macro = macros.binary_search_by_key(&token.start, |at| at.start);
             let t = match is_macro {
                 Ok(_) => Cow::Owned(one_spaced(text(token))),
                 Err(_) => Cow::Borrowed(text(token)),
@@ -286,11 +285,17 @@ fn overlaps(names: &[Range<usize>], token: &Range<usize>) -> bool {
 }
 
 /// Hash of the kinds and texts of the nodes in `node`, without comments,
-/// layout and the text of the `names` it defines: two definitions with one
-/// hash are the same but for their name.
-fn structural_hash(node: Node, content: &str, names: &[Range<usize>]) -> u64 {
+/// layout and the text of the `names` it defines, and of the macros in it:
+/// two definitions with one hash are the same but for their name.
+fn structural_hash(node: Node, parsed: &Parsed, names: &[Range<usize>]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    hash_structure(node, content, names, &mut hasher);
+    hash_structure(node, parsed.text(), names, &mut hasher);
+    let within = node.byte_range();
+    let macros = parsed.macros();
+    let first = macros.partition_point(|at| at.start < within.start);
+    for at in macros[first..].iter().take_while(|at| at.end <= within.end) {
+        one_spaced(&parsed.text()[at.clone()]).hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -791,11 +796,32 @@ pub(super) mod tests {
         }
     }
 
+    /// A change of a macro's arguments is one of the name it declares.
+    #[test]
+    fn a_name_that_a_macro_declares_changes_with_the_macro() {
+        let old = "DECLARE_DELEGATE_OneParam(FShut, int32);\nDEFINE_LOG_CATEGORY_STATIC(LogTill, Log, All)\n";
+        let changed = |was, new| {
+            let mut changes = changes_for(Lang::Cpp, old, &old.replace(was, new));
+            changes.retain(|change| !matches!(change.change, ChangeType::Unchanged));
+            changes
+        };
+        for (was, new, name) in [("int32", "float", "FShut"), ("All", "Log", "LogTill")] {
+            let changes = changed(was, new);
+            assert!(
+                matches!(&changes[..], [one] if one.name == name),
+                "{changes:?}"
+            );
+        }
+        assert_eq!(changed("FShut", "FOpened").len(), 1);
+        // One with other parameters is no new name for the old one.
+        assert_eq!(changed("FShut, int32", "FOpened, float").len(), 2);
+    }
+
     /// The structural hash of a Rust definition called `name`.
     fn hash_of(source: &str, name: &str) -> u64 {
         let parsed = Parsed::new(source.to_owned(), Lang::Rust).unwrap();
         let named = source.find(name).map(|at| at..at + name.len());
-        structural_hash(parsed.root(), source, named.as_slice())
+        structural_hash(parsed.root(), &parsed, named.as_slice())
     }
 
     pub(in crate::diff) fn make_sym(

@@ -6,7 +6,6 @@
 //! constant or function (`TestRules::BY_DIRECTORY`, `OutlineWords::COMMON`);
 //! each language's file holds what is its own.
 
-use std::ops::Range;
 use std::path::Path;
 
 use tree_sitter::{Node, Point};
@@ -15,6 +14,7 @@ use tree_sitter_language::LanguageFn;
 use crate::lang::definitions::Definitions;
 use crate::lang::entries::{DocMarks, doc_comment, header, header_end};
 use crate::lang::import_rules::ImportRules;
+use crate::lang::macros::Misread;
 use crate::lang::test_calls::called_tests;
 use crate::types::{Lang, OutlineKind, TestEntry};
 
@@ -23,7 +23,7 @@ use crate::types::{Lang, OutlineKind, TestEntry};
 pub(crate) type CalleeFilterFn = fn(&tree_sitter::Node, &[u8]) -> bool;
 
 /// Signature of [`LangSpec::macros`]: the file's text.
-pub(crate) type MacrosFn = fn(&str) -> Vec<Range<usize>>;
+pub(crate) type MacrosFn = fn(&str) -> Vec<Misread>;
 
 /// Signature of [`CallForms::around`]: what the call is written through, the
 /// called name, and the file's text.
@@ -115,7 +115,7 @@ pub struct LangSpec {
     /// (`refine_lang`). `None` where no other language shares a name.
     pub by_content: Option<fn(&Path, &str) -> Lang>,
     /// Where a text holds macros that the grammar misreads, in order. The
-    /// parser is given spaces for them (`Parsed`).
+    /// parser is given what each reads as (`Parsed`).
     pub(crate) macros: Option<MacrosFn>,
     /// Whether another language here compiles to it, so that a file of it may
     /// be the output of a source of the same name.
