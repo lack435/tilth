@@ -709,6 +709,7 @@ fn words<'t>(parsed: &'t Parsed, names: &Names) -> HashMap<&'t str, Vec<Word<'t>
     let mut found = Vec::new();
     let mut variables = HashSet::new();
     let mut nodes = vec![(parsed.root(), None, None)];
+    nodes.extend(parsed.member_classes().map(|root| (root, None, None)));
     while let Some((node, parent, function)) = nodes.pop() {
         let is_function = FUNCTION_KINDS.contains(&node.kind());
         let function = function.or_else(|| is_function.then(|| node.id()));
@@ -1104,6 +1105,27 @@ mod tests {
             takes("main.hpp", &files),
             ["shop.hpp: ESide FCoin FFrom FLid FTill FTo"]
         );
+    }
+
+    /// The class of a pointer to a member is one.
+    #[test]
+    fn cpp_names_are_also_those_of_a_pointer_to_a_member() {
+        let shop = ("shop.hpp", "struct Till {};\n");
+        for text in [
+            "int Till::* a;",
+            "struct Box { void run(int Till::* a); };",
+            "struct Box { int Till::* a; };",
+            "struct Box { int b; void (Till::*a)(int); };",
+            "struct Box { int Lid<Till>::* a; };",
+            "void run() { int Till::* a = nullptr; }",
+        ] {
+            let main = format!("#include \"shop.hpp\"\n{text}\n");
+            assert_eq!(
+                takes("main.cpp", &[("main.cpp", main.as_str()), shop]),
+                ["shop.hpp: Till"],
+                "{text}"
+            );
+        }
     }
 
     /// A header can hold a function's prototype alone. A file that defines the

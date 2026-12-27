@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::OnceLock;
 
-use crate::lang::macros::{Misread, blank};
+use crate::lang::macros::{Misread, blank, member_classes};
 use crate::lang::outline_language;
 use crate::lang::table::spec;
 use crate::lines::LineRange;
@@ -19,6 +20,7 @@ pub struct Parsed {
     tree: tree_sitter::Tree,
     misread: Vec<Misread>,
     macros: Vec<Range<usize>>,
+    member_classes: OnceLock<Option<tree_sitter::Tree>>,
 }
 
 impl Parsed {
@@ -58,6 +60,7 @@ impl Parsed {
             tree,
             macros: misread.iter().map(|found| found.at.clone()).collect(),
             misread,
+            member_classes: OnceLock::new(),
         })
     }
 
@@ -95,6 +98,7 @@ impl Parsed {
             tree,
             misread: self.misread.clone(),
             macros: self.macros.clone(),
+            member_classes: OnceLock::new(),
         };
         Some((other, lines))
     }
@@ -118,6 +122,18 @@ impl Parsed {
     #[must_use]
     pub fn root(&self) -> tree_sitter::Node<'_> {
         self.tree.root_node()
+    }
+
+    /// The root of a tree of the class names that the other leaves out: `Till`
+    /// in the `int Till::* coin;` of a class. Its nodes stand where the text
+    /// has the names.
+    pub(crate) fn member_classes(&self) -> Option<tree_sitter::Node<'_>> {
+        let read = || {
+            let classes = member_classes(&self.text, &self.misread)?;
+            tree(&outline_language(self.lang)?, &classes)
+        };
+        let classes = self.member_classes.get_or_init(read).as_ref();
+        classes.map(tree_sitter::Tree::root_node)
     }
 
     /// The node of `part`, a slice of its text.
