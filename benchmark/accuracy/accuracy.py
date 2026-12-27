@@ -9,10 +9,11 @@ never contains a path or a symbol name, so it can be pasted into a public issue.
 """
 
 import argparse
+import hashlib
+import heapq
 import json
 import os
 import queue
-import random
 import re
 import subprocess
 import sys
@@ -380,26 +381,34 @@ def read_lines(path):
         return None
 
 
-def scan(root, rng, limit):
-    """Source files met on a random walk that ends after `limit` files, so it is repeatable."""
-    pending, found, seen = [root], defaultdict(list), 0
+def rank(seed, *parts):
+    """A random-looking order that depends only on the item.
+
+    So a file added to a tree moves no other pick, as it would with a random number generator.
+    """
+    return hashlib.blake2b(repr((seed, *parts)).encode(errors="surrogatepass"), digest_size=8).digest()
+
+
+def scan(root, seed, limit):
+    """Source files, relative to `root`, from directories visited in `rank` order until `limit` files are seen."""
+    pending, found, seen = [(b"", "")], defaultdict(list), 0
     while pending and seen < limit:
-        index = rng.randrange(len(pending))
-        pending[index], pending[-1] = pending[-1], pending[index]
+        directory = heapq.heappop(pending)[1]
         try:
-            entries = sorted(os.scandir(pending.pop()), key=lambda entry: entry.name)
+            entries = list(os.scandir(root / directory))
         except OSError:
             continue
         for entry in entries:
+            relative = f"{directory}/{entry.name}".lstrip("/")
             try:
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name not in SKIP_DIRS:
-                        pending.append(entry.path)
+                        heapq.heappush(pending, (rank(seed, relative), relative))
                     continue
                 seen += 1
                 ext = os.path.splitext(entry.name)[1].lower()
                 if ext in DECLARATIONS and 1500 < entry.stat().st_size < 300_000:
-                    found[ext].append(entry.path)
+                    found[ext].append(relative)
             except OSError:
                 continue
     return found
@@ -408,23 +417,22 @@ def scan(root, rng, limit):
 def build_probes(roots, per_kind, seed, scan_files):
     probes = []
     for number, root in enumerate(roots):
-        rng = random.Random(seed)
-        found = scan(root, rng, scan_files)
+        found = scan(root, seed, scan_files)
         for ext, kinds in DECLARATIONS.items():
             counts = Counter()
-            rng.shuffle(found[ext])
-            for path in found[ext][:900]:
+            for path in sorted(found[ext], key=lambda path: rank(seed, path))[:900]:
                 if all(counts[kind] >= per_kind for kind in kinds):
                     break
-                lines = read_lines(Path(path)) or []
+                lines = read_lines(root / path) or []
                 words = Counter(re.findall(r"\w+", "\n".join(lines)))
                 for kind in kinds:
                     names = [(i, name) for i in range(len(lines)) if (name := declared_name(lines, i, ext, kind))]
                     # Search shows a limited number of matches, so a very common name proves nothing.
                     names = [(i, name) for i, name in names if words[name] <= 6]
-                    for i, name in rng.sample(names, min(2, len(names), per_kind - counts[kind])):
+                    names.sort(key=lambda item: rank(seed, path, kind, item[1]))
+                    for i, name in names[:min(2, per_kind - counts[kind])]:
                         counts[kind] += 1
-                        probes.append({"root": number, "file": Path(path).relative_to(root).as_posix(),
+                        probes.append({"root": number, "file": path,
                                        "ext": ext, "kind": kind, "line": i + 1, "name": name})
     return probes
 
