@@ -171,6 +171,11 @@ fn completions_into_a_closed_pipe_exits_quietly() {
 #[test]
 fn a_missing_scope_is_refused_on_every_path() {
     let dir = project();
+    let resolved = canonical::path(dir.path()).unwrap().join("scr");
+    let words = format!(
+        "scope \"scr\" is not a valid directory (resolved to \"{}\"). Did you mean \"src\"?",
+        shown::path(&resolved)
+    );
     for args in [
         &["shared_helper", "--scope", "scr"][..],
         &["shared_helper", "--callers", "--scope", "scr"],
@@ -187,10 +192,7 @@ fn a_missing_scope_is_refused_on_every_path() {
             .expect("run tilth");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
-        assert!(
-            stderr.contains("scope \"scr\" is not a valid directory. Did you mean \"src\"?"),
-            "{args:?}: {stderr}"
-        );
+        assert!(stderr.contains(&words), "{args:?}: {stderr}");
         assert!(out.stdout.is_empty(), "{args:?} printed a result");
     }
 }
@@ -811,7 +813,11 @@ fn a_missing_file_or_folder_is_one_fault_in_every_command() {
     assert_one_ending(
         &root,
         2,
-        "scope \"scr\" is not a valid directory. The nearest existing directory is \".\".",
+        &format!(
+            "scope \"scr\" is not a valid directory (resolved to \"{}\"). The nearest existing \
+             directory is \".\".",
+            at("scr")
+        ),
         &[
             "main --scope scr",
             "main --callers --scope scr",

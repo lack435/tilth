@@ -1116,7 +1116,6 @@ fn grok_and_search_each_show_an_annotated_definition_whole() {
                 full: false,
                 expand: 1,
                 budget: crate::fit::DEFAULT_BUDGET,
-                fallback: None,
             };
             crate::search::answer(&query, &cache, &bloom).unwrap()
         };

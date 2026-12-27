@@ -545,7 +545,6 @@ fn grok(args: GrokArgs, config: &Config) -> Result<Output, Failure> {
     let request = tilth::grok::Request {
         target: args.target,
         scope: scope::cli(&args.scope, config.walk).map_err(Failure::Scope)?,
-        fallback: None,
         full: args.full,
         budget: args.budget,
     };
@@ -641,7 +640,6 @@ fn deps(
     let request = tilth::deps::Request {
         path,
         scope,
-        fallback: None,
         full: cli.full,
         budget: cli.budget,
     };

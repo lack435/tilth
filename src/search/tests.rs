@@ -18,7 +18,6 @@ fn answer_to(find: Find<'_>, walk: Walk<'_>, expand: usize, budget: u64) -> Stri
         full: false,
         expand,
         budget,
-        fallback: None,
     };
     answer(&query, &OutlineCache::new(), &BloomFilterCache::new()).unwrap()
 }
@@ -882,7 +881,6 @@ fn caller_walks_name_a_big_file_that_holds_the_target() {
     let request = crate::grok::Request {
         target: "big_callee".to_owned(),
         scope: crate::scope::Scope::Dir(tmp.path().to_path_buf()),
-        fallback: None,
         full: false,
         budget: None,
     };
@@ -896,7 +894,6 @@ fn caller_walks_name_a_big_file_that_holds_the_target() {
     let request = crate::deps::Request {
         path: tmp.path().join("lib.rs"),
         scope: tmp.path().to_path_buf(),
-        fallback: None,
         full: false,
         budget: None,
     };

@@ -29,7 +29,7 @@ use crate::format::{
     self, FILES_SHOWN, names_phrase, rel, skipped_files_note, skipped_notes,
     unread_definitions_note,
 };
-use crate::scope::{Fallback, is_denied};
+use crate::scope::is_denied;
 use crate::types::{SearchResult, Skip, Skipped};
 use answer::{OtherReading, Reading};
 use tilth_core::program::cache::OutlineCache;
@@ -168,23 +168,6 @@ pub(crate) struct Query<'a> {
     /// Tokens the answer may take. Each door supplies its default, and
     /// `u64::MAX` sets no cap.
     pub budget: u64,
-    /// Set when an MCP call's `scope` did not exist and its `root` is
-    /// searched instead; the answer opens with it.
-    pub fallback: Option<Fallback>,
-}
-
-impl Query<'_> {
-    /// What the answer opens with.
-    fn note(&self) -> String {
-        self.fallback
-            .as_ref()
-            .map_or_else(String::new, ToString::to_string)
-    }
-
-    /// The bytes the budget leaves below the note.
-    fn room(&self) -> usize {
-        crate::fit::bytes(self.budget).saturating_sub(self.note().len())
-    }
 }
 
 /// The door a search came through. An answer that says how to ask again says
@@ -272,15 +255,6 @@ pub(crate) fn answer(
     cache: &OutlineCache,
     bloom: &BloomFilterCache,
 ) -> Result<String, Error> {
-    found(query, cache, bloom).map(|answer| query.note() + &answer)
-}
-
-/// What `query` finds, in the room below its note.
-fn found(
-    query: &Query<'_>,
-    cache: &OutlineCache,
-    bloom: &BloomFilterCache,
-) -> Result<String, Error> {
     let Query {
         walk,
         context,
@@ -298,11 +272,7 @@ fn found(
         Find::Regex(pattern) => show(&content::search(pattern, walk, true, context, full)?),
         Find::Callers(names) => {
             let answer = callers::answer(names, query, bloom)?;
-            Ok(print::callers(&fit::callers(
-                answer,
-                query.room(),
-                query.budget,
-            )))
+            Ok(print::callers(&fit::callers(answer, query.budget)))
         }
     }
 }
@@ -584,9 +554,7 @@ fn several_symbols(
     let mut reader = enrich::Reader::new(slots, cache, bloom);
     let mut parts: Vec<_> = found.iter().map(|result| reader.several(result)).collect();
     locations::add(&mut parts);
-    let room = query
-        .room()
-        .saturating_sub(SEPARATOR.len() * (names.len() - 1));
+    let room = crate::fit::bytes(budget).saturating_sub(SEPARATOR.len() * (names.len() - 1));
     let parts = fit::parts(parts, room, budget, |part| printed(part).len());
     Ok(parts
         .iter()
@@ -635,9 +603,12 @@ fn fitted(
         ..enrich::enrich(found, query, cache, bloom)
     }];
     locations::add(&mut parts);
-    fit::parts(parts, query.room(), query.budget, |part| {
-        with_footer(part).len()
-    })
+    fit::parts(
+        parts,
+        crate::fit::bytes(query.budget),
+        query.budget,
+        |part| with_footer(part).len(),
+    )
     .iter()
     .map(with_footer)
     .collect()

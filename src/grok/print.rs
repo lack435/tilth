@@ -23,7 +23,7 @@ use tilth_core::LineRange;
 /// Sections are skipped when empty. Over the budget the answer keeps the
 /// longest prefix of its steps that fits (see [`fit::fit`]), and its last
 /// line counts the rest and says how to get it. The rest of the text prints
-/// whatever the budget: the scope note, the header, the notes, the signature,
+/// whatever the budget: the header, the notes, the signature,
 /// the doc line, and each section's heading with the line that counts what
 /// the section does not show.
 pub(crate) fn print(answer: &Answer, request: &Request) -> String {
@@ -51,9 +51,6 @@ struct Page<'a> {
 impl Page<'_> {
     fn text(&self, budget: u64) -> String {
         let mut out = String::new();
-        if let Some(fallback) = &self.request.fallback {
-            let _ = write!(out, "{fallback}");
-        }
         // The walk looked for the target's bare name, whatever qualified it.
         let name = [self.answer.target.name.as_str()];
         let mut skipped = String::new();

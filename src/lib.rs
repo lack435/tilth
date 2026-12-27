@@ -255,7 +255,6 @@ pub fn run(
                 full: flags.full,
                 expand,
                 budget,
-                fallback: None,
             };
             search::answer(&query, cache, &tilth_core::BloomFilterCache::new())
         }

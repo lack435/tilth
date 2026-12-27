@@ -28,7 +28,7 @@ use tilth_core::{
 
 use crate::config::Config;
 use crate::error::Error;
-use crate::scope::{Fallback, Scope};
+use crate::scope::Scope;
 use crate::types::Capped;
 use answer::{Answer, Body, ResolvedTarget, SiblingEntry};
 use calls::{Calls, find_calls, lines_naming};
@@ -43,9 +43,6 @@ pub struct Request {
     pub target: String,
     /// Where the target is resolved and its callers and tests are found.
     pub scope: Scope,
-    /// Set when an MCP call's `scope` did not exist and `scope` is its
-    /// `root` instead; the answer opens with it.
-    pub fallback: Option<Fallback>,
     /// Widen every section's caps.
     pub full: bool,
     /// Tokens the whole response may take; `None` is the default, 24,000.

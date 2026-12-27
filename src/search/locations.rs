@@ -137,7 +137,6 @@ mod tests {
             full: false,
             expand: 2,
             budget,
-            fallback: None,
         };
         answer(&query, &OutlineCache::new(), &BloomFilterCache::new()).unwrap()
     }

@@ -10,7 +10,7 @@ use tilth_core::{BloomFilterCache, WalkConfig};
 use super::{assert_pinned, tool_answer, write_files};
 use crate::config::Config;
 use crate::grok::{self, answer::Answer, print::print};
-use crate::scope::{self, Scope};
+use crate::scope::Scope;
 
 /// Every pinned grok call: what it reaches, and the call's arguments.
 fn pins() -> Vec<(&'static str, Value)> {
@@ -19,10 +19,6 @@ fn pins() -> Vec<(&'static str, Value)> {
         ("delegate", json!({"target": "wrapper"})),
         ("by_name", json!({"target": "ping"})),
         ("skipped", json!({"target": "flush"})),
-        (
-            "scope_warning",
-            json!({"target": "compute", "scope": "clac"}),
-        ),
         ("full", json!({"target": "compute", "full": true})),
         // Over the default budget, with rows past the caps too.
         ("cap", json!({"target": "huge", "full": true})),
@@ -145,15 +141,13 @@ fn request(root: &Path, target: &str, full: bool) -> grok::Request {
     grok::Request {
         target: target.to_owned(),
         scope: Scope::Dir(root.to_path_buf()),
-        fallback: None,
         full,
         budget: None,
     }
 }
 
-/// An answer prints the same text, whole and fitted, with and without the
-/// scope note, after the checkout it was read from is deleted: the printer
-/// reads nothing.
+/// An answer prints the same text, whole and fitted, after the checkout it
+/// was read from is deleted: the printer reads nothing.
 #[test]
 fn a_grok_answer_prints_the_same_after_its_checkout_is_gone() {
     let dir = tempfile::tempdir().unwrap();
@@ -161,7 +155,6 @@ fn a_grok_answer_prints_the_same_after_its_checkout_is_gone() {
     checkout(&root);
     let walk = WalkConfig::default();
     let config = Config::default();
-    let (_, fallback) = scope::mcp(Some("clac"), Some(&root), None, walk).unwrap();
     let answers: Vec<Answer> = [
         ("render", false),
         ("wrapper", false),
@@ -176,17 +169,12 @@ fn a_grok_answer_prints_the_same_after_its_checkout_is_gone() {
         grok::answer(&request, &BloomFilterCache::new(), walk, &config).unwrap()
     })
     .collect();
-    let mut requests = [None, fallback].map(|fallback| grok::Request {
-        fallback,
-        ..request(&root, "", false)
-    });
+    let mut request = request(&root, "", false);
     let mut print_all = || {
         let mut prints = Vec::new();
         for budget in [Some(u64::MAX), None, Some(400), Some(60)] {
-            for request in &mut requests {
-                request.budget = budget;
-                prints.extend(answers.iter().map(|answer| print(answer, request)));
-            }
+            request.budget = budget;
+            prints.extend(answers.iter().map(|answer| print(answer, &request)));
         }
         prints
     };
@@ -196,7 +184,6 @@ fn a_grok_answer_prints_the_same_after_its_checkout_is_gone() {
         "## delegate body",
         "> By name: what a call of `ping`",
         "was not searched: store/big.py",
-        "scope \"clac\"",
         "left out (budget: 24000)",
     ] {
         assert!(

@@ -180,7 +180,6 @@ pub(super) mod tests {
         Request {
             target: "f".into(),
             scope: Scope::Dir(PathBuf::from("/r")),
-            fallback: None,
             full: false,
             budget: Some(budget),
         }

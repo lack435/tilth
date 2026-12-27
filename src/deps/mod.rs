@@ -10,7 +10,6 @@ use tilth_core::program::canonical;
 use tilth_core::{BloomFilterCache, DepsResult, WalkConfig};
 
 use crate::fit::DEFAULT_BUDGET;
-use crate::scope::Fallback;
 
 /// One question to [`deps`], as both doors ask it.
 #[derive(Debug)]
@@ -19,9 +18,6 @@ pub struct Request {
     pub path: PathBuf,
     /// The directory dependents are looked for in.
     pub scope: PathBuf,
-    /// Set when an MCP call's `scope` did not exist and `scope` is its
-    /// `root` instead; the answer opens with it.
-    pub fallback: Option<Fallback>,
     /// List every dependent, where the default lists the first ones.
     pub full: bool,
     /// Tokens the whole response may take; `None` is the default, 24,000.
@@ -47,8 +43,7 @@ pub fn deps(
     walk: WalkConfig,
 ) -> Result<String, Error> {
     let budget = request.budget.unwrap_or(DEFAULT_BUDGET);
-    answer(request, bloom, walk)
-        .map(|answer| print::print(&answer, request.fallback.as_ref(), budget))
+    answer(request, bloom, walk).map(|answer| print::print(&answer, budget))
 }
 
 /// Answer `request`. Every read happens here, none in the printer.

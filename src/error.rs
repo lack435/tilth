@@ -345,7 +345,6 @@ mod tests {
             let request = grok::Request {
                 target: target.to_owned(),
                 scope: Scope::Dir(self.dir.path().to_path_buf()),
-                fallback: None,
                 full: false,
                 budget: None,
             };
@@ -371,7 +370,6 @@ mod tests {
         let gone = deps::Request {
             path: project.path("gone.rs"),
             scope: project.dir.path().to_path_buf(),
-            fallback: None,
             full: false,
             budget: None,
         };
@@ -416,7 +414,6 @@ mod tests {
         let folder = deps::Request {
             path: project.dir.path().to_path_buf(),
             scope: project.dir.path().to_path_buf(),
-            fallback: None,
             full: false,
             budget: None,
         };

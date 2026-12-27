@@ -61,8 +61,7 @@ pub(in crate::mcp) fn tool_search(
     let request = Request::parse(&Args::new(args)?)?;
     let config = walk_for_call(request.gitignore, config);
     let root = request.root;
-    let (scope, fallback) =
-        scope::mcp(request.scope, root, server_root, config).map_err(|e| e.to_string())?;
+    let scope = scope::mcp(request.scope, root, server_root, config).map_err(|e| e.to_string())?;
     let context = request
         .context
         .map(|context| anchor_path(context, root, "context"))
@@ -83,7 +82,6 @@ pub(in crate::mcp) fn tool_search(
         full: request.full,
         expand: request.expand,
         budget: request.budget,
-        fallback,
     };
     search::answer(&query, cache, bloom).map_err(|e| e.to_string())
 }
