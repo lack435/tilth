@@ -441,6 +441,14 @@ mod tests {
     fn overwrite_is_never_observable_as_partial() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        /// Stops the reader when the writer ends, by a panic too.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("racy.txt");
         let before: String = "old\n".repeat(40_000);
@@ -450,11 +458,11 @@ mod tests {
         let stop = AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
+                let _stop = Stop(&stop);
                 for _ in 0..200 {
                     write_overwrite(&p, &after, true).unwrap();
                     crate::util::atomic_write_bytes(&p, before.as_bytes()).unwrap();
                 }
-                stop.store(true, Ordering::Relaxed);
             });
             while !stop.load(Ordering::Relaxed) {
                 let seen = match std::fs::read_to_string(&p) {
