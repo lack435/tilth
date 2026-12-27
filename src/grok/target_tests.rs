@@ -229,6 +229,25 @@ fn grok_stays_at_a_declaration_whose_body_is_not_there() {
             "a.cpp",
             "int bank::Till::run(int a) { return a; }\n",
         ),
+        // The body is that of the other `Till`, or may be.
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            3,
+            "a.cpp",
+            "class Till { int run(int a); };\nint Till::run(int a) { return a; }\n",
+        ),
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            3,
+            "a.cpp",
+            "namespace bank { class Till { int run(int a); }; }\nint Till::run(int a) { return a; }\n",
+        ),
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            3,
+            "a.cpp",
+            "class Till { int run(int a) { return a; } };\n",
+        ),
         (
             "class Till {\n  int run(int a);\n};\n",
             2,

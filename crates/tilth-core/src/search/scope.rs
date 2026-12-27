@@ -145,6 +145,8 @@ pub(super) fn owner_name(node: tree_sitter::Node, lines: &[&str], lang: Lang) ->
 pub struct Linked {
     /// The types and modules that hold it, the outermost first.
     holders: Vec<String>,
+    /// Whether its own name says what holds it, as `Till::run` does.
+    is_qualified: bool,
     has_body: bool,
 }
 
@@ -167,10 +169,13 @@ impl Linked {
         let around = around.filter_map(|around| owner_name(around, lines, lang));
         let mut around: Vec<String> = around.collect();
         around.reverse();
+        let outside = around.len();
         around.extend(declarator_scopes(node, lines));
+        let is_qualified = around.len() > outside;
         let holders = around.iter().flat_map(|name| name.split("::"));
         Some(Self {
             holders: holders.map(|name| name.trim().to_owned()).collect(),
+            is_qualified,
             has_body,
         })
     }
@@ -181,15 +186,26 @@ impl Linked {
         self.has_body
     }
 
-    /// How many types and modules this names around it, if it can be the body
-    /// of `declared`, which has its name. A declaration stands in all that hold
-    /// it, and a `using` lets the body leave out the outer ones, but not all.
+    /// Whether this can be the body of `declared`, which has its name, and how
+    /// many types and modules it names around it. A declaration stands in all
+    /// that hold it. A `using` lets a body such as `Till::run` leave out the
+    /// outer ones, but not all.
     #[must_use]
     pub fn as_body_of(&self, declared: &Self) -> Option<usize> {
         let (body, declared) = (&self.holders, &declared.holders);
-        let is_body =
-            self.has_body && declared.ends_with(body) && body.is_empty() == declared.is_empty();
-        is_body.then_some(body.len())
+        let leaves_out =
+            self.is_qualified && declared.ends_with(body) && body.is_empty() == declared.is_empty();
+        (self.has_body && (body == declared || leaves_out)).then_some(body.len())
+    }
+
+    /// Whether this body is as well that of `other`, a declaration held by
+    /// something else than `declared`. Nothing it names then tells whose it is.
+    #[must_use]
+    pub fn may_be_of_another(&self, declared: &Self, other: &Self) -> bool {
+        self.holders != declared.holders
+            && other.holders != declared.holders
+            && !other.has_body
+            && self.as_body_of(other).is_some()
     }
 }
 

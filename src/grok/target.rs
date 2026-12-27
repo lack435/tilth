@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use tilth_core::program::lang::outline_language;
-use tilth_core::program::scope::decorated_definition_line;
+use tilth_core::program::scope::{Linked, decorated_definition_line};
 use tilth_core::program::shown;
 use tilth_core::{
     FileType, Lang, LineRange, OutlineEntry, Parsed, UnreadSide, Walk, detect_file_type,
@@ -16,7 +16,6 @@ use tilth_core::{
 use super::answer::ResolvedTarget;
 use crate::config::Config;
 use crate::error::{Error, QueryFault, path_error};
-use crate::types::Hit;
 
 /// A target and the file it stands in, read and parsed once for the whole
 /// grok.
@@ -86,11 +85,18 @@ pub(super) fn resolve_by_name(
     let top = result.matches.first().map(|top| {
         let declared = top.linked().filter(|top| !top.has_body());
         let body = declared.and_then(|declared| {
-            let named = |m: &Hit| m.linked()?.as_body_of(declared);
-            let bodies = result.matches.iter().filter_map(|m| Some((named(m)?, m)));
-            // The first of those that name the most.
-            let body = bodies.min_by_key(|(named, _)| Reverse(*named));
-            body.map(|(_, body)| body)
+            let linked = || result.matches.iter().filter_map(|m| Some((m.linked()?, m)));
+            let bodies =
+                linked().filter_map(|(body, m)| Some((body.as_body_of(declared)?, body, m)));
+            let mut bodies: Vec<_> = bodies.collect();
+            // Those that name the most come first. Bodies of `declared` that
+            // name as many name the same, so the first stands for them all.
+            bodies.sort_by_key(|(named, ..)| Reverse(*named));
+            bodies.dedup_by_key(|(named, ..)| *named);
+            let is_sure =
+                |body: &Linked| !linked().any(|(other, _)| body.may_be_of_another(declared, other));
+            let body = bodies.into_iter().find(|(_, body, _)| is_sure(body));
+            body.map(|(.., m)| m)
         });
         body.unwrap_or(top)
     });
