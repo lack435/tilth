@@ -36,6 +36,7 @@ pub(crate) const IMPORTS: ImportRules = ImportRules {
             held_at,
             is_value: true,
         }),
+        may_name: None,
     }),
     module_name: |file, manifests| {
         if is_init(file) {

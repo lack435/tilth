@@ -50,6 +50,9 @@ pub struct DepsResult {
     /// without those of its language's standard library where tilth knows
     /// them. See [`Self::looks_up_imports`].
     pub uses_external: Vec<String>,
+    /// The quoted C and C++ includes that no file was found for, or more than
+    /// one that fits equally well, sorted.
+    pub unresolved: Vec<Unresolved>,
     /// Every file that calls one of the target's symbols, uses one of its
     /// types or imports it: those an import or the package ties, then those
     /// only a name does, by their `other_definers`. Among equals the target's
@@ -107,6 +110,17 @@ pub struct LocalDep {
     /// it reaches through them, and those it uses of a file beside it in its
     /// package. Empty when an import takes no name.
     pub symbols: Vec<String>,
+}
+
+/// An include that names a file of the project by its own words, but which file
+/// is not known.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unresolved {
+    /// The path as the file spells it, in its quotes.
+    pub written: String,
+    /// The files that fit it equally well, sorted. Empty when none was found,
+    /// as for a header the build generates.
+    pub may_name: Vec<PathBuf>,
 }
 
 /// A file that depends on the target: it calls one of the target's names,
@@ -239,7 +253,7 @@ pub fn analyze_deps(
     let walk = Walk::new(scope, config);
     // Every resolution of this call reads `go.mod` and `Cargo.toml` through
     // this one value, so each is found and read once.
-    let manifests = &Manifests::default();
+    let manifests = &Manifests::within(scope);
 
     let lang = match detect_file_type(path) {
         FileType::Code(lang) => Some(lang),
@@ -271,7 +285,7 @@ pub fn analyze_deps(
     let types: HashSet<&str> = exports.iter().flat_map(Exports::types).collect();
     let (searched, unsearched) = offers.chosen(&direct, &types);
 
-    let (uses_local, uses_external) = parsed
+    let (uses_local, uses_external, unresolved) = parsed
         .as_ref()
         .map(|parsed| uses(path, parsed, manifests))
         .unwrap_or_default();
@@ -329,6 +343,7 @@ pub fn analyze_deps(
         target: path.clone(),
         uses_local,
         uses_external,
+        unresolved,
         used_by: in_order(found, path),
         skipped_large,
         exported_count,
@@ -367,8 +382,13 @@ pub(super) fn read_code(path: &Path) -> Option<Parsed> {
 }
 
 /// What the file at `path` uses: the local files and packages, by path, each
-/// with the names taken from it, and the external modules, sorted.
-fn uses(path: &Path, parsed: &Parsed, manifests: &Manifests) -> (Vec<LocalDep>, Vec<String>) {
+/// with the names taken from it, the external modules, sorted, and the includes
+/// that are `Unresolved`.
+fn uses(
+    path: &Path,
+    parsed: &Parsed,
+    manifests: &Manifests,
+) -> (Vec<LocalDep>, Vec<String>, Vec<Unresolved>) {
     let lang = parsed.lang();
     let user = User::new(path, parsed);
     // What the imports name, whether or not a name is used from it: a file,
@@ -404,6 +424,20 @@ fn uses(path: &Path, parsed: &Parsed, manifests: &Manifests) -> (Vec<LocalDep>, 
         let first = import.source.split_once("::").map(|(first, _)| first);
         first.is_some_and(|first| user.own().is_module(first) || user.own().holds(first))
     };
+    let may_name = spec(lang).imports.resolver.as_ref();
+    let may_name = may_name.and_then(|resolver| resolver.may_name);
+    let mut unresolved: Vec<Unresolved> = may_name.map_or_else(Vec::new, |may_name| {
+        let includes = elsewhere.iter();
+        let includes = includes.filter(|import| !is_external(&import.source, lang));
+        let unresolved = includes.map(|import| Unresolved {
+            written: import.source.clone(),
+            may_name: may_name(import, path, manifests),
+        });
+        unresolved.collect()
+    });
+    unresolved.sort();
+    unresolved.dedup();
+
     // External deps: one per module the imports name that is not local
     let external = elsewhere.into_iter().filter(|import| {
         is_external(&import.source, lang) && !is_own(import) && !is_stdlib(&import.source, lang)
@@ -411,7 +445,7 @@ fn uses(path: &Path, parsed: &Parsed, manifests: &Manifests) -> (Vec<LocalDep>, 
     let mut uses_external: Vec<String> = external.map(|import| import.source.clone()).collect();
     uses_external.sort();
     uses_external.dedup();
-    (uses_local, uses_external)
+    (uses_local, uses_external, unresolved)
 }
 
 /// Returns true if the import source is a standard library module.

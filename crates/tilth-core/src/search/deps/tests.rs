@@ -6,6 +6,7 @@ use std::fs;
 use super::offers::exported_names;
 use super::*;
 use crate::imports::resolves_imports;
+use crate::test_imports::write_tree;
 
 /// The external modules `analyze_deps` reports for one file.
 fn externals_of(file: &str, content: &str) -> Vec<String> {
@@ -2135,6 +2136,68 @@ fn uses_of(root: &Path, rel: &str) -> (Vec<String>, Vec<String>) {
         .map(|d| shown_unit(&d.unit, root))
         .collect();
     (local, result.uses_external)
+}
+
+/// A module's header is found through the folder that shows it, from both
+/// sides: by the file that includes it, and as what that file depends on. An
+/// include that leads nowhere once stood in no list.
+#[test]
+fn an_include_across_unreal_modules_ties_both_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let panel = "Engine/Source/Ui/Public/Widgets/Panel.h";
+    let shop = "Game/Source/Shop/Private/Till.cpp";
+    let include = if cfg!(windows) {
+        "widgets/panel.h"
+    } else {
+        "Widgets/Panel.h"
+    };
+    let till = format!(
+        "#include \"{include}\"\n#include \"Till.generated.h\"\n#include \"Twice/Log.h\"\n\
+         #include <curl/curl.h>\nvoid ring() {{ Panel panel; }}\n"
+    );
+    write_tree(
+        tmp.path(),
+        &[
+            ("Engine/Source/Ui/Ui.Build.cs", ""),
+            (panel, "class Panel {\n};\n"),
+            ("Game/Game.uproject", "{}"),
+            ("Game/Source/Shop/Shop.Build.cs", ""),
+            ("Game/Source/A/A.Build.cs", ""),
+            ("Game/Source/A/Public/Twice/Log.h", ""),
+            ("Game/Source/B/B.Build.cs", ""),
+            ("Game/Source/B/Public/Twice/Log.h", ""),
+            (shop, &till),
+        ],
+    );
+    let root = &canonical::path(tmp.path()).unwrap();
+    let bloom = BloomFilterCache::new();
+    let deps =
+        |rel: &str| analyze_deps(&root.join(rel), root, &bloom, WalkConfig::default()).unwrap();
+
+    let (local, external) = uses_of(root, shop);
+    assert_eq!(local, [panel]);
+    assert_eq!(external, ["<curl/curl.h>"]);
+    let may_name = ["A", "B"].map(|m| root.join(format!("Game/Source/{m}/Public/Twice/Log.h")));
+    assert_eq!(
+        deps(shop).unresolved,
+        [
+            Unresolved {
+                written: "\"Till.generated.h\"".to_owned(),
+                may_name: Vec::new(),
+            },
+            Unresolved {
+                written: "\"Twice/Log.h\"".to_owned(),
+                may_name: may_name.to_vec(),
+            },
+        ]
+    );
+
+    let used_by = deps(panel).used_by;
+    let [dependent] = &used_by[..] else {
+        panic!("{used_by:?}");
+    };
+    assert_eq!(dependent.path, root.join(shop));
+    assert_eq!(dependent.link(), Link::Imports);
 }
 
 /// A page that is loaded only when it is shown has a file that uses it.

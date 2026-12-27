@@ -3,11 +3,12 @@
 //! and `Gemfile` of Ruby gems. Import resolution reads them to tell an import
 //! of the project's own code from an import of another project's. A
 //! workspace's list of members, Cargo's, npm's or pnpm's, is read here too.
+//! What a call learns of where C headers are is kept beside them.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
 
@@ -61,6 +62,40 @@ pub(crate) struct Bundle {
     pub(crate) load_path: Vec<PathBuf>,
 }
 
+/// What a folder shows of where C and C++ headers are looked for.
+#[derive(Debug, Default)]
+pub(crate) struct HeaderFolder {
+    /// It is the root of a repository.
+    pub(crate) is_repository: bool,
+    /// It is an Unreal module: it holds a `*.Build.cs`.
+    pub(crate) is_module: bool,
+    /// It is an Unreal project or plugin: it holds a `*.uproject` or a
+    /// `*.uplugin`.
+    pub(crate) is_project: bool,
+    /// The folder in it that holds the Unreal engine's own `Source`.
+    pub(crate) engine: Option<PathBuf>,
+    /// The folders in it that includes start at, those of a tier alike, the
+    /// first tier before the next.
+    pub(crate) tiers: Vec<Vec<PathBuf>>,
+}
+
+/// The folders that includes of an Unreal project's modules start at, by the
+/// lower-case name of each file and folder in them.
+pub(crate) type IncludeRoots = HashMap<String, Vec<PathBuf>>;
+
+/// Where C and C++ headers were looked for.
+#[derive(Debug, Default)]
+pub(crate) struct Headers {
+    /// The directory the caller searches, canonical. Only a caller that has
+    /// one pays for the search of a whole project's modules.
+    pub(crate) scope: Option<PathBuf>,
+    /// Per path asked for, the file there as the disk spells it.
+    pub(crate) files: DashMap<PathBuf, Option<PathBuf>>,
+    pub(crate) folders: DashMap<PathBuf, Arc<HeaderFolder>>,
+    /// Per Unreal project, plugin or engine, by its directory.
+    pub(crate) roots: DashMap<PathBuf, Arc<OnceLock<IncludeRoots>>>,
+}
+
 /// The manifests above the directories asked about, each found and read
 /// once for the life of the value. One value serves every resolution of a
 /// call, across threads: a deps call makes one and resolves every import
@@ -88,9 +123,22 @@ pub(crate) struct Manifests {
     /// Per directory, whether the Python project around it can give a package
     /// another name than its directory's.
     renames: DashMap<PathBuf, Option<Arc<()>>>,
+    /// What a C or C++ include is resolved by.
+    pub(crate) headers: Headers,
 }
 
 impl Manifests {
+    /// Those a search of `scope`, a canonical path, reads.
+    pub(crate) fn within(scope: &Path) -> Self {
+        Self {
+            headers: Headers {
+                scope: Some(scope.to_path_buf()),
+                ..Headers::default()
+            },
+            ..Self::default()
+        }
+    }
+
     /// The Go module `dir` belongs to: the one the nearest `go.mod` at or
     /// above it declares. `None` outside any module, or when that `go.mod`
     /// declares no module path.

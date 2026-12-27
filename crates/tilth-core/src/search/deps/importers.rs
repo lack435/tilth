@@ -322,8 +322,11 @@ impl<'a> Wanted<'a> {
 
     /// Whether `file`, with the text `content`, can import it.
     fn can_be_taken_by(&self, file: &Path, content: &str, manifests: &Manifests) -> bool {
-        let holds =
-            |word: &str| memchr::memmem::find(content.as_bytes(), word.as_bytes()).is_some();
+        let any_case = cfg!(windows) && names_files_in_any_case(file);
+        let holds = |word: &str| {
+            memchr::memmem::find(content.as_bytes(), word.as_bytes()).is_some()
+                || any_case && holds_in_any_case(content.as_bytes(), word.as_bytes())
+        };
         let around = self.around.iter().filter(|(dir, _)| file.starts_with(dir));
         let mut words = around.flat_map(|(_, words)| words.iter());
         let is_named =
@@ -337,6 +340,25 @@ impl<'a> Wanted<'a> {
                         .is_some_and(|rules| (rules.may_pass_all)(file, content, manifests))
             })
     }
+}
+
+/// Whether an import in `file` finds the file it names in any case, where the
+/// file system does.
+fn names_files_in_any_case(file: &Path) -> bool {
+    let resolver = import_rules_of(file).and_then(|rules| rules.resolver.as_ref());
+    resolver.is_some_and(|resolver| resolver.may_name.is_some())
+}
+
+/// Whether `text` holds `word`, whatever the case of its ASCII letters.
+fn holds_in_any_case(text: &[u8], word: &[u8]) -> bool {
+    let Some(first) = word.first() else {
+        return true;
+    };
+    let (lower, upper) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    memchr::memchr2_iter(lower, upper, text).any(|at| {
+        let there = text.get(at..at + word.len());
+        there.is_some_and(|there| there.eq_ignore_ascii_case(word))
+    })
 }
 
 /// `file` as an `Importer` of one of the `wanted` targets, if its imports

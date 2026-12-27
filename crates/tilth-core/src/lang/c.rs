@@ -1,5 +1,7 @@
 //! C language spec, and when a header it claims is C++.
 
+mod includes;
+
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -8,7 +10,7 @@ use tree_sitter::{Node, Point};
 use crate::lang::definitions::{Definitions, Difference, Row, Thing};
 use crate::lang::entries::{DocMarks, header, header_end, header_start};
 use crate::lang::import_rules::{
-    Binding, Import, ImportRules, Reference, Resolver, Statements, Target, module_by_stem, text,
+    Binding, Import, ImportRules, Reference, Resolver, Statements, module_by_stem, text,
 };
 use crate::lang::macros::{TYPE_WORDS, is_annotated, is_export, misread, work};
 use crate::lang::spec::{
@@ -18,7 +20,6 @@ use crate::lang::treesitter::{
     PASS_THROUGH_KINDS, declarators, declares_function, extract_definition_name, has_child,
 };
 use crate::lines::line_of;
-use crate::manifests::Manifests;
 use crate::types::{Lang, OutlineKind};
 
 const CALLEE_QUERY: &str = concat!(
@@ -320,7 +321,7 @@ pub(crate) const IMPORTS: ImportRules = ImportRules {
     },
     is_external,
     resolver: Some(Resolver {
-        target: included_file,
+        target: includes::included_file,
         // What uses a source file includes its header, and seldom the file
         // itself. The endings of source files alone start with a `c`, but
         // for the `.ixx` of a module.
@@ -329,6 +330,7 @@ pub(crate) const IMPORTS: ImportRules = ImportRules {
             !ending.is_some_and(|ending| matches!(ending, [b'c' | b'C', ..] | b"ixx"))
         },
         outside: None,
+        may_name: Some(includes::may_name),
     }),
     module_name: module_by_stem,
     around: None,
@@ -584,13 +586,6 @@ fn is_external(source: &str) -> bool {
     !source.starts_with('"')
 }
 
-/// The file a quoted include in `file` names.
-fn included_file(reference: &Reference, file: &Path, _: &Manifests) -> Option<Target> {
-    let source = &reference.import()?.source;
-    let candidate = file.parent()?.join(source.trim_matches('"'));
-    (!is_external(source) && candidate.exists()).then(|| candidate.into())
-}
-
 /// C definitions of every shape the outline, symbol search and grok must see,
 /// next to the declarations that must not count as definitions: a forward
 /// `struct point;` (line 3), a prototype (line 9) and a bodiless
@@ -625,6 +620,7 @@ mod tests {
     use super::*;
     use crate::imports::{extract_imports, reached_by_import};
     use crate::lang::detect_file_type_with_content;
+    use crate::manifests::Manifests;
     use crate::parsed::parse;
     use crate::test_imports::{related, sources, write_tree};
     use crate::types::FileType;

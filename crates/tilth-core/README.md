@@ -74,7 +74,7 @@ the limits.
 | `CallerWalk`, `CallerMatch`, `UnreadSide` | What it found, one call, and a side of a merge conflict it could not read. |
 | `Caller`, `SymbolPath` | Which definition a call is in. |
 | `analyze_deps` | What a file uses, and what uses it. |
-| `DepsResult`, `LocalDep`, `Dependent`, `ImportLine`, `Call`, `Link` | The parts of that answer. |
+| `DepsResult`, `LocalDep`, `Unresolved`, `Dependent`, `ImportLine`, `Call`, `Link` | The parts of that answer. |
 | `Walk`, `WalkConfig` | Which files to look at, and how. |
 | `Cancel` | A `Flag` that stops a search. |
 | `Flag` | What a search's threads and its caller share: that it should stop, or that ignore files hid something. |

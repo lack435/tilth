@@ -122,6 +122,7 @@ const IMPORTS: ImportRules = ImportRules {
         // An autoloader finds most classes, and no statement names their file.
         reached_by_import: |_, _| false,
         outside: None,
+        may_name: None,
     }),
     module_name: module_by_stem,
     around: None,

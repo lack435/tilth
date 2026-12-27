@@ -5,7 +5,7 @@ use super::*;
 use crate::deps::{Request, deps};
 use crate::fit::fits;
 use std::path::PathBuf;
-use tilth_core::{Call, ImportLine, LocalDep, SymbolPath};
+use tilth_core::{Call, ImportLine, LocalDep, SymbolPath, Unresolved};
 
 const IMPORT: ImportLine = ImportLine {
     line: 1,
@@ -80,6 +80,7 @@ fn twenty_dependents() -> DepsResult {
         target: PathBuf::from("/r/lib.ts"),
         uses_local: Vec::new(),
         uses_external: Vec::new(),
+        unresolved: Vec::new(),
         used_by,
         skipped_large: Vec::new(),
         exported_count: 1,
@@ -104,6 +105,37 @@ fn an_import_that_is_not_looked_up_is_not_called_external() {
     );
 }
 
+/// An include whose file is not known is told of, with the files it may name,
+/// and is not called external.
+#[test]
+fn an_unresolved_include_is_listed_as_one() {
+    let mut result = twenty_dependents();
+    let unresolved = |written: &str, files: &[&str]| Unresolved {
+        written: written.to_owned(),
+        may_name: files.iter().map(PathBuf::from).collect(),
+    };
+    result.unresolved = vec![
+        unresolved("\"till.generated.h\"", &[]),
+        unresolved("\"x/log.h\"", &["/r/a/x/log.h", "/r/b/x/log.h"]),
+    ];
+    let answer = answered(result, false);
+    let out = print(&answer, None, u64::MAX);
+    assert!(
+        out.contains("0 local, 0 external, 2 unresolved, 20 dependents"),
+        "{out}"
+    );
+    let section = format!(
+        "## Uses (unresolved)\n\"till.generated.h\"\n{:<30} may be any of a/x/log.h, b/x/log.h\n\n## Used by",
+        "\"x/log.h\""
+    );
+    assert!(out.contains(&section), "{out}");
+    let cut = print(&answer, None, 60);
+    assert!(cut.contains("2 unresolved includes"), "{cut}");
+
+    let none = print(&answered(twenty_dependents(), false), None, u64::MAX);
+    assert!(!none.contains("unresolved"), "{none}");
+}
+
 /// A dependent that imports the target without calling it had no line,
 /// and the old note claimed a barrel file for any file with many names.
 #[test]
@@ -121,6 +153,7 @@ fn importers_and_unsearched_names_are_shown() {
         target: PathBuf::from("/r/lib.py"),
         uses_local: Vec::new(),
         uses_external: Vec::new(),
+        unresolved: Vec::new(),
         used_by: vec![
             dependent("a.py", None),
             dependent("b.py", Some("pkg/__init__.py")),

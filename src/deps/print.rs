@@ -32,6 +32,10 @@ const MAX_ROWS: usize = 10;
 /// unless the caller asks for the full list.
 const MAX_SYMBOLS: usize = 25;
 
+/// Files that one unresolved include may name listed before the rest are
+/// counted.
+const MAX_MAY_NAME: usize = 5;
+
 /// What ends a line that [`MAX_ROWS`] or [`MAX_SYMBOLS`] cut.
 const HOW: &str = "Set full to list them.";
 
@@ -66,6 +70,8 @@ enum Step {
     /// The symbols used from a local import that has any.
     LocalSymbols,
     External,
+    /// An include that no one file was found for.
+    Unresolved,
     /// A row under "Used by".
     Dependent,
     /// A row under "Used by (tests)".
@@ -78,6 +84,7 @@ const fn nouns(step: Step) -> (&'static str, &'static str) {
         Step::LocalPath => ("local import", "local imports"),
         Step::LocalSymbols => ("symbol list", "symbol lists"),
         Step::External => ("external import", "external imports"),
+        Step::Unresolved => ("unresolved include", "unresolved includes"),
         Step::Dependent => ("dependent row", "dependent rows"),
         Step::Test => ("test row", "test rows"),
     }
@@ -156,10 +163,14 @@ impl<'a> Page<'a> {
 
         let total = result.used_by.len();
         let target = rel(&result.target, scope);
+        let unresolved = match result.unresolved.len() {
+            0 => String::new(),
+            n => format!(", {n} unresolved"),
+        };
         let mut head = fallback.map(ToString::to_string).unwrap_or_default();
         let _ = write!(
             head,
-            "# Deps: {target} — {} local, {} {}, {total} {}",
+            "# Deps: {target} — {} local, {} {}{unresolved}, {total} {}",
             result.uses_local.len(),
             result.uses_external.len(),
             if result.looks_up_imports() {
@@ -229,6 +240,7 @@ impl<'a> Page<'a> {
             (Step::LocalPath, local.len()),
             (Step::LocalSymbols, with_symbols),
             (Step::External, self.result.uses_external.len()),
+            (Step::Unresolved, self.result.unresolved.len()),
             (Step::Dependent, self.dependents.len()),
             (Step::Test, self.tests.len()),
         ]
@@ -262,6 +274,7 @@ impl<'a> Page<'a> {
                 },
                 &self.result.uses_external[..count(kept, Step::External)],
             ),
+            &self.unresolved(count(kept, Step::Unresolved)),
             &section("## Used by", dependents.iter().map(|row| &row.text)),
             &section("## Used by (tests)", tests.iter().map(|row| &row.text)),
             &unlisted,
@@ -289,6 +302,24 @@ impl<'a> Page<'a> {
                     let _ = write!(line, ". {HOW}");
                 }
                 line
+            }),
+        )
+    }
+
+    /// The first `includes` that no one file was found for, each with the files
+    /// it may name.
+    fn unresolved(&self, includes: usize) -> String {
+        let includes = self.result.unresolved[..includes].iter();
+        section(
+            "## Uses (unresolved)",
+            includes.map(|include| {
+                let written = &include.written;
+                if include.may_name.is_empty() {
+                    return written.clone();
+                }
+                let files = include.may_name.iter().map(|file| rel(file, self.scope));
+                let files = capped_list(files, MAX_MAY_NAME);
+                format!("{written:<30} may be any of {files}")
             }),
         )
     }
@@ -327,6 +358,7 @@ impl<'a> Page<'a> {
             Step::LocalPath,
             Step::LocalSymbols,
             Step::External,
+            Step::Unresolved,
             Step::Dependent,
             Step::Test,
         ];

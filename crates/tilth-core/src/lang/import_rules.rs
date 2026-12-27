@@ -182,7 +182,15 @@ pub(crate) struct Resolver {
     /// How an import that `target` finds nothing for is told to lead out of
     /// the project. `None` for a language where nothing tells it.
     pub(crate) outside: Option<Outside>,
+    /// For a language whose imports are paths that the build looks up in
+    /// folders of its own: the files that one `target` finds nothing for may
+    /// name, where they fit it equally well. Such an import is told of as
+    /// unresolved, and names a file in any case where the file system does.
+    pub(crate) may_name: Option<MayName>,
 }
+
+/// The files that an import in the file at this path may name.
+pub(crate) type MayName = fn(&Import, &Path, &Manifests) -> Vec<PathBuf>;
 
 /// How a language tells an import of another project's code from one of the
 /// project's own that no file was found for.
