@@ -530,7 +530,11 @@ fn has_cpp_syntax(src: &str) -> bool {
                 after_name.next() == Some(Punct(b':'))
                     && matches!(at(i + 1), Some(Ident(_)))
                     && matches!(after_name.next(), Some(Ident(_)))
-                    && after_name.find(|t| matches!(t, Punct(b'{' | b';'))) == Some(Punct(b'{'))
+                    && match after_name.find(|t| matches!(t, Punct(b'{' | b';' | b'<'))) {
+                        // `box<struct lid>`; a bit-field's `ONE << 2` is C.
+                        Some(Punct(b'<')) => after_name.next() != Some(Punct(b'<')),
+                        end => end == Some(Punct(b'{')),
+                    }
             }
             "virtual" | "explicit" | "friend" => line_start && matches!(at(i + 1), Some(Ident(_))),
             "using" => {
@@ -660,6 +664,7 @@ mod tests {
             "struct crate : box { };\n",
             "struct crate final\n  : public box\n{\n};\n",
             "struct CORE_API crate : ns::box<int> { };\n",
+            "struct crate : box<struct lid> { };\n",
             "enum class side { L, R };\n",
             "enum side : uint8 { L, R };\n",
             "struct crate {\n  virtual void open();\n};\n",
@@ -699,7 +704,7 @@ mod tests {
             "[[gnu::unused, gnu::cold]] int g(void);\n",
             "[[deprecated, gnu::cold]] int h(void);\n",
             // Bit-fields, and what only looks like a member or a reference.
-            "struct a {\n  struct b c : BITS;\n  enum d e : 3;\n  int f;\n};\nstruct g { int h; };\n",
+            "struct a {\n  struct b c : BITS;\n  enum d e : ONE << 2;\n  int f;\n};\nstruct g { int h; };\n",
             "struct a {\n  int class : 1;\n  int operator : 2;\n  int virtual, explicit, friend, final;\n};\n",
             "int f(int operator, int override, int using);\n#define G(a, b) (operator == (a) & (b))\n",
             "int f(char *const);\nint operator[4];\nstatic int using = 1;\n",
