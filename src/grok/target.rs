@@ -87,7 +87,7 @@ pub(super) fn resolve_by_name(
     let Some((top, range)) = definitions.find_map(|m| Some((m, m.range()?))) else {
         let suggestion = (!result.other_owners.is_empty())
             .then(|| crate::search::owner_candidates(name, &result.other_owners, walk.scope));
-        return Err(if result.skipped.is_empty() {
+        return Err(if result.skipped.is_empty() && !result.skipped.ignored {
             Error::NotFound {
                 path: PathBuf::from(name),
                 suggestion,

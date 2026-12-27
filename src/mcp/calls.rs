@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 use tilth_core::program::cache::OutlineCache;
-use tilth_core::{BloomFilterCache, Cancel, WalkConfig};
+use tilth_core::{BloomFilterCache, Cancel, Flag, WalkConfig};
 
 use super::tools::{
     tool_deps, tool_diff, tool_grok, tool_list, tool_read, tool_search, tool_takes, tool_write,
@@ -126,8 +126,10 @@ pub(super) fn dispatch_tool(
         return Err(format!("unknown tool: {tool}"));
     };
     takes.refuse_unknown(args)?;
+    let skipped = Flag::default();
     let walk = WalkConfig {
         cancel: &services.cancel,
+        skipped: Some(&skipped),
         ..config.walk
     };
     let root = services.root.as_ref();

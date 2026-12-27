@@ -36,6 +36,8 @@ pub(crate) struct Answer {
     /// shown relative to it.
     scope: PathBuf,
     full: bool,
+    /// Whether ignore files hid something from the walk.
+    ignored: bool,
 }
 
 /// Answer `request` and print the answer.
@@ -66,5 +68,6 @@ pub(crate) fn answer(
         result,
         scope,
         full: request.full,
+        ignored: walk.has_skipped(),
     })
 }

@@ -21,8 +21,8 @@ use super::symbol::word_pattern;
 use super::{Door, other_owners_note, unsearched_note, window};
 use crate::fit;
 use crate::format::{
-    self, FILES_SHOWN, calls_by_name_note, capped_list, elsewhere_note, lower_bound, noun, rel,
-    unread_calls_notes,
+    self, FILES_SHOWN, IGNORED, calls_by_name_note, capped_list, elsewhere_note, lower_bound, noun,
+    rel, unread_calls_notes,
 };
 use crate::types::{Capped, FacetKind, Hit, HitKind, SearchResult, UsagesAre, estimate_tokens};
 
@@ -530,6 +530,9 @@ fn caller_part(out: &mut String, part: &CallerPart<'_>, answer: &Callers<'_>) {
             elsewhere,
         } => {
             out.push_str(&no_callers_message(target, name, answer));
+            if answer.ignored {
+                let _ = write!(out, "\n\n> {IGNORED}");
+            }
             if let Some(note) = elsewhere_note(*elsewhere, [called_name(target)]) {
                 let _ = write!(out, "\n\n> {note}");
             }
@@ -930,6 +933,7 @@ pub(crate) mod tests {
             searched: root,
             root,
             glob,
+            ignored: false,
             parts: Vec::new(),
         };
         no_callers_message(target, name, &answer)

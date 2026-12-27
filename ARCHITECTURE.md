@@ -77,7 +77,7 @@ Bytes become text in one place (`source::into_text`). A zero byte in the first 5
 
 ### Walking the project
 
-All walks use `search/walk.rs`, so every tool sees the same files. Build and dependency folders are skipped. `.tilthignore` always counts and `.gitignore` only when asked, because agents often need files that Git ignores. A `glob` can narrow a walk, and can never bring back what is ignored.
+All walks use `search/walk.rs`, so every tool sees the same files. Build and dependency folders are skipped. `.tilthignore` always counts. `.gitignore`, `.p4ignore` and `.ignore` count unless the caller turns them off, because a large tree holds more generated files than source. `search/ignored.rs` reads them all, and an answer that found nothing says when they hid something. A `glob` can narrow a walk, and can never bring back what is ignored.
 
 Walks run in parallel and return their results in path order. The same question gives the same bytes every time, and totals are exact.
 

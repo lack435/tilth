@@ -10,16 +10,20 @@ use std::sync::{Arc, LazyLock, mpsc};
 
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
+use super::ignored::{Hidden, Rules};
 use crate::error::TilthError;
 use crate::source::SKIP_DIRS;
 
-/// The flag that stops a walk: once it is set, the walker hands out no
-/// further entry below the walk's root. Clones share the flag.
+/// A flag that walks share: clones are the same flag.
 #[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Flag(Arc<AtomicBool>);
 
-impl Cancel {
-    /// Stop every walk that carries this flag.
+/// The flag that stops a walk: once it is set, the walker hands out no
+/// further entry below the walk's root.
+pub type Cancel = Flag;
+
+impl Flag {
+    /// Set it for every walk that carries it.
     pub fn set(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -32,13 +36,13 @@ impl Cancel {
 }
 
 /// Two flags are equal when they are the same flag.
-impl PartialEq for Cancel {
+impl PartialEq for Flag {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl Eq for Cancel {}
+impl Eq for Flag {}
 
 /// The flag of every walk that nothing stops: the CLI's, and the MCP
 /// server's outside a call's time limit.
@@ -51,13 +55,23 @@ static NEVER: LazyLock<Cancel> = LazyLock::new(Cancel::default);
 pub struct WalkConfig<'a> {
     /// Worker threads for a parallel walk. `None` lets the walker choose.
     pub threads: Option<NonZeroUsize>,
-    /// Whether walks honor `.gitignore`, `.ignore` and Git exclude rules.
+    /// Whether walks honor `.gitignore`, `.p4ignore`, `.ignore` and Git
+    /// exclude rules.
     pub respect_gitignore: bool,
+    /// Set when one of those rules hides an entry from a walk, for a caller
+    /// that wants to know.
+    pub skipped: Option<&'a Flag>,
     /// Stops the walk when set.
     pub cancel: &'a Cancel,
 }
 
 impl WalkConfig<'_> {
+    /// Whether [`skipped`](Self::skipped) is there and set.
+    #[must_use]
+    pub fn has_skipped(&self) -> bool {
+        self.skipped.is_some_and(Flag::is_set)
+    }
+
     /// Half the available cores, kept between 2 and 6, or 4 when the core
     /// count is unknown.
     #[must_use]
@@ -72,12 +86,13 @@ impl WalkConfig<'_> {
 }
 
 impl Default for WalkConfig<'static> {
-    /// [`default_threads`](Self::default_threads) workers, gitignore off,
+    /// [`default_threads`](Self::default_threads) workers, ignore files respected,
     /// and a flag nothing sets.
     fn default() -> Self {
         Self {
             threads: Some(Self::default_threads()),
-            respect_gitignore: false,
+            respect_gitignore: true,
+            skipped: None,
             cancel: &NEVER,
         }
     }
@@ -125,17 +140,18 @@ impl<'a> Walk<'a> {
 }
 
 /// Shared walker policy: searches files except known junk directories and
-/// `.tilthignore` entries. Gitignore-style files are opt-in.
-/// Parent `.tilthignore` files apply at every level above the scope.
+/// what ignore files hide: `.tilthignore` always, the others while
+/// `config` respects them.
+/// Parent `.tilthignore` files apply at every level above the scope, the
+/// others up to the root of its repository, else of its project.
 /// The scope itself is an explicit traversal root: `--scope src/tmp` searches
-/// that directory even if a parent `.gitignore` excludes `src/tmp/`; ignore
-/// rules still filter entries beneath the scope.
+/// that directory even if a parent `.gitignore` excludes `src/tmp/` or
+/// `src/tmp/*`; ignore rules still filter entries beneath the scope.
 /// Used by both the parallel search walker (`walker()`) and the sequential map
 /// walker (the `tilth` binary's `map::generate`), which each apply their own final
 /// `.max_depth()`/`.threads()` and `.build()`/`.build_parallel()`.
 #[must_use]
 pub fn base_walk_builder(scope: &Path, config: WalkConfig) -> WalkBuilder {
-    let respect_gitignore = config.respect_gitignore;
     #[expect(
         clippy::disallowed_methods,
         reason = "by design: the one walker every other walk builds on"
@@ -144,32 +160,42 @@ pub fn base_walk_builder(scope: &Path, config: WalkConfig) -> WalkBuilder {
     builder
         .follow_links(true)
         .same_file_system(true) // Stop at mount boundaries (NFS, external volumes).
-        .hidden(false)
-        .git_ignore(respect_gitignore)
-        .git_global(respect_gitignore)
-        .git_exclude(respect_gitignore)
-        .ignore(respect_gitignore)
-        .require_git(!respect_gitignore)
-        .parents(true)
-        .add_custom_ignore_filename(".tilthignore");
-    narrow(&mut builder, config, |_| true);
+        // `narrow` applies the ignore files.
+        .standard_filters(false);
+    narrow(&mut builder, scope, config, |_| true);
     builder
 }
 
-/// Narrows `builder`, a [`base_walk_builder`] of `config`, to the entries
+/// Narrows `builder`, a [`base_walk_builder`] of `scope` and `config`, to the entries
 /// `keep` accepts too, and what lies below those. A builder holds one
 /// filter, so this sets the shared policy again beside `keep`, and a second
 /// call replaces the first.
 pub fn narrow(
     builder: &mut WalkBuilder,
+    scope: &Path,
     config: WalkConfig,
     keep: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
 ) {
     let cancel = config.cancel.clone();
-    builder.filter_entry(move |entry| include_entry(entry, &cancel) && keep(entry));
+    let skipped = config.skipped.cloned();
+    let (scope, respect) = (scope.to_path_buf(), config.respect_gitignore);
+    // Read at the first entry: a second filter replaces an unused first.
+    let rules = LazyLock::new(move || Rules::new(&scope, respect));
+    builder.filter_entry(move |entry| {
+        if !(include_entry(entry, &cancel) && keep(entry)) {
+            return false;
+        }
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        let hidden = rules.hides(entry.path(), is_dir);
+        if let (Some(Hidden::Respected), Some(skipped)) = (hidden, &skipped) {
+            skipped.set();
+        }
+        hidden.is_none()
+    });
 }
 
-/// Whether a walk visits `entry`: none once `cancel` is set.
+/// Whether a walk visits `entry` as far as ignore files leave it: none once
+/// `cancel` is set.
 fn include_entry(entry: &ignore::DirEntry, cancel: &Cancel) -> bool {
     if cancel.is_set() {
         return false;
@@ -182,8 +208,7 @@ fn include_entry(entry: &ignore::DirEntry, cancel: &Cancel) -> bool {
     true
 }
 
-/// Build a parallel directory walker over `.tilthignore`-filtered files except
-/// known junk directories. Gitignore-style files are opt-in.
+/// Build a parallel directory walker by the policy of [`base_walk_builder`].
 /// A `walk.glob` applies a file-pattern filter (whitelist or negation).
 /// The glob only narrows the walk: it never brings back an entry that an
 /// ignore file or `SKIP_DIRS` hides.
@@ -334,7 +359,7 @@ pub fn walk_builder(walk: Walk<'_>) -> Result<WalkBuilder, TilthError> {
         })?;
         // A filter, not the builder's overrides: an override whitelist
         // outranks every ignore file and would bring ignored entries back.
-        narrow(&mut builder, walk.config, move |entry| {
+        narrow(&mut builder, walk.searched(), walk.config, move |entry| {
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
             !overrides.matched(entry.path(), is_dir).is_ignore()
         });

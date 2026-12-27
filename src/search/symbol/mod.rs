@@ -132,7 +132,10 @@ fn search_capped(
             UsagesAre::Name
         },
         facet_totals,
-        skipped: walked.skipped,
+        skipped: Skipped {
+            ignored: walk.config.has_skipped(),
+            ..walked.skipped
+        },
         past_line_bound: Vec::new(),
         held: vec![name.to_string()],
         other_owners,

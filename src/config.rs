@@ -18,8 +18,9 @@ use tilth_core::WalkConfig;
 pub struct Config {
     /// How walks run. `TILTH_THREADS` sets the worker threads, for walks and
     /// for the rayon pool; `0` lets each choose. `TILTH_RESPECT_GITIGNORE`
-    /// set to `1`, `true`, `yes` or `on` (in any case), or the
-    /// `--respect-gitignore` flag, makes walks honor gitignore-style files.
+    /// set to `0`, `false`, `no` or `off` (in any case), or the
+    /// `--no-gitignore` flag, makes walks pass over ignore files other than
+    /// `.tilthignore`.
     pub walk: WalkConfig<'static>,
     /// Files above this many bytes get an outline instead of their full text
     /// on a full read, so a multi-megabyte response cannot time out an MCP
@@ -65,10 +66,10 @@ impl Config {
             walk: WalkConfig {
                 threads: parse(env("TILTH_THREADS"))
                     .map_or(default.walk.threads, NonZeroUsize::new),
-                respect_gitignore: env("TILTH_RESPECT_GITIGNORE").is_some_and(|v| {
-                    matches!(
+                respect_gitignore: env("TILTH_RESPECT_GITIGNORE").is_none_or(|v| {
+                    !matches!(
                         v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
+                        "0" | "false" | "no" | "off"
                     )
                 }),
                 ..default.walk
@@ -141,7 +142,7 @@ mod tests {
     fn each_variable_sets_its_field() {
         let c = config(&[
             ("TILTH_THREADS", "3"),
-            ("TILTH_RESPECT_GITIGNORE", "1"),
+            ("TILTH_RESPECT_GITIGNORE", "0"),
             ("TILTH_FULL_SIZE_CAP", "100"),
             ("TILTH_TIMEOUT", "7"),
             ("TILTH_BATCH_TIMEOUT", "8"),
@@ -153,7 +154,7 @@ mod tests {
             Config {
                 walk: WalkConfig {
                     threads: NonZeroUsize::new(3),
-                    respect_gitignore: true,
+                    respect_gitignore: false,
                     ..WalkConfig::default()
                 },
                 full_size_cap: 100,
@@ -183,12 +184,12 @@ mod tests {
     }
 
     #[test]
-    fn gitignore_takes_the_usual_true_words_in_any_case() {
-        for on in ["1", "true", " YES ", "On"] {
+    fn gitignore_is_on_but_for_the_usual_false_words_in_any_case() {
+        for on in ["1", "true", " YES ", "On", "", "enabled"] {
             let c = config(&[("TILTH_RESPECT_GITIGNORE", on)]);
             assert!(c.walk.respect_gitignore, "{on:?}");
         }
-        for off in ["0", "false", "", "enabled"] {
+        for off in ["0", "false", " NO ", "Off"] {
             let c = config(&[("TILTH_RESPECT_GITIGNORE", off)]);
             assert!(!c.walk.respect_gitignore, "{off:?}");
         }
