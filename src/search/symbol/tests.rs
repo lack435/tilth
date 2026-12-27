@@ -27,7 +27,8 @@ fn ts_defs(
         owner,
     };
     let parsed = Parsed::new(code.to_owned(), lang).unwrap();
-    find_defs_treesitter(path, wanted, &parsed, file_lines, mtime).matches
+    let found = find_defs_treesitter(path, &[wanted], &parsed, file_lines, mtime);
+    found.into_iter().flat_map(|found| found.matches).collect()
 }
 
 #[test]
@@ -2473,4 +2474,117 @@ fn a_binary_file_has_no_definitions_or_usages() {
     )
     .unwrap();
     assert_eq!(symbol_hits(d.path(), "needle_delta"), []);
+}
+
+/// All of a result but the compiled pattern.
+fn everything(result: &SearchResult) -> String {
+    let SearchResult {
+        query,
+        scope,
+        searched,
+        matches,
+        places,
+        total_found,
+        definitions,
+        candidates,
+        usages,
+        usages_are,
+        facet_totals,
+        skipped,
+        past_line_bound,
+        held,
+        other_owners,
+        hits: _,
+    } = result;
+    format!(
+        "{:#?}",
+        (
+            (query, scope, searched, matches, places, total_found),
+            (definitions, candidates, usages, usages_are, facet_totals),
+            (skipped, past_line_bound, held, other_owners),
+        )
+    )
+}
+
+/// A list of names finds for each what a search for it alone does, in code,
+/// headings, conflicts and the files that are not searched, and parses a file
+/// that holds them all once.
+#[test]
+fn a_list_of_names_finds_for_each_what_a_search_for_it_alone_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = usize::try_from(tilth_core::program::source::MAX_FILE_SIZE).unwrap();
+    let all = "// a list parses this once\nstruct Batch { void Run(); };\nvoid Batch::Run() {}\n\
+               void Loose() { Batch b; b.Run(); }\n";
+    let sides = "<<<<<<< HEAD\nfn ours() {\n=======\nfn Loose() {\n>>>>>>> topic\n}\n";
+    for (name, text) in [
+        ("all.cpp", all.to_owned()),
+        ("one.cpp", "void f() { Loose(); }\n".repeat(30)),
+        ("none.cpp", "int x;\n".to_owned()),
+        // So the context is in a package, which the names ask about together.
+        ("Cargo.toml", String::new()),
+        ("sides.rs", sides.to_owned()),
+        ("notes.md", "# Batch\n\nLoose\n\n## Run Loose\n".to_owned()),
+        ("app.min.js", "function Loose(){}\n".to_owned()),
+        (
+            "big.cpp",
+            format!("{}void Run();\n", "// pad\n".repeat(limit / 7 + 1)),
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let walk = Walk::new(dir.path(), WalkConfig::default());
+    let context = dir.path().join("one.cpp");
+    let names = ["Loose", "Batch::Run", "Batch", "Other::Run", "absent"];
+    // The clock that ranks by age is each search's own, and here every file
+    // stays under an hour old.
+    let parsed = tilth_core::program::parses::of(all);
+    let together = search_each(&names, walk, Some(&context), false).unwrap();
+    assert_eq!(tilth_core::program::parses::of(all), parsed + 1);
+    assert_eq!(together.len(), names.len());
+    for (name, found) in names.iter().zip(&together) {
+        let alone = search(name, walk, Some(&context), false).unwrap();
+        assert_eq!(everything(found), everything(&alone), "{name}");
+    }
+    let [loose, run, ..] = &together[..] else {
+        panic!("{} answers", together.len());
+    };
+    assert!(loose.total_found > loose.matches.len());
+    assert_eq!(loose.skipped.minified.len(), 1);
+    assert_eq!(loose.skipped.unread_sides.len(), 1);
+    assert_eq!(run.skipped.too_large.len(), 1);
+}
+
+/// The few matches a search of a common name holds are the first of them all,
+/// whatever its threads find first, and the counts are of every one.
+#[test]
+fn a_common_name_lists_the_first_of_all_its_matches_on_any_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..60 {
+        let sub = dir.path().join(format!("d{}", i % 7));
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut text = "void f() { Common(); }\n".repeat(i % 5 + 1);
+        if i % 4 == 0 {
+            text.push_str("void Common() {}\n");
+        }
+        std::fs::write(sub.join(format!("f{i}.cpp")), text).unwrap();
+    }
+    let run = |threads, most| {
+        let config = WalkConfig {
+            threads: std::num::NonZeroUsize::new(threads),
+            ..WalkConfig::default()
+        };
+        search_capped("Common", Walk::new(dir.path(), config), None, most, most).unwrap()
+    };
+    let all = run(1, usize::MAX);
+    assert_eq!(all.matches.len(), all.total_found);
+    let shown = |r: &SearchResult| -> Vec<String> {
+        r.matches.iter().map(|hit| format!("{hit:?}")).collect()
+    };
+    // Fewer than the 15 definitions, and more.
+    for (threads, most) in [(1, 10), (2, 10), (8, 10), (8, 10), (8, 100)] {
+        let found = run(threads, most);
+        assert_eq!((found.definitions, found.usages), (15, 180));
+        assert_eq!(found.facet_totals, all.facet_totals);
+        assert_eq!(shown(&found), shown(&all)[..most], "{threads} threads");
+    }
 }

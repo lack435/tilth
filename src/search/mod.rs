@@ -558,10 +558,7 @@ fn several_symbols(
     } else {
         expand.max(names.len())
     };
-    let found = names
-        .iter()
-        .map(|name| symbol::search(name, walk, context, full))
-        .collect::<Result<Vec<_>, _>>()?;
+    let found = symbol::search_each(names, walk, context, full)?;
     let mut reader = enrich::Reader::new(slots, cache, bloom);
     let mut parts: Vec<_> = found.iter().map(|result| reader.several(result)).collect();
     locations::add(&mut parts);

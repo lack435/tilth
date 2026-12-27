@@ -8,7 +8,7 @@ use std::path::Path;
 use super::{file_metadata, match_cap};
 
 use crate::error::{Error, QueryFault};
-use crate::search::rank;
+use crate::search::rank::{Best, Near, Ranking};
 use crate::types::{FacetTotals, FileMatches, Hit, HitKind, SearchResult, Skipped, UsagesAre};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -91,39 +91,34 @@ fn search_capped(
     let as_written = matcher(Case::Exact)?;
     let matcher = matcher(case)?;
 
-    // One clock for the per-file bound and the final sort, so both rank by
-    // the same scores.
     let now = std::time::SystemTime::now();
+    let near = Near::to(context);
+    let ranking = Ranking::new(pattern, walk.scope, &near, now);
+    let best = Best::new(ranking, max_matches);
     // Each file offers only its own first `per_file_cap`. The first
     // `max_matches` of all are among them, since both follow one total
-    // order, so the bound changes nothing displayed. It bounds the hits held
-    // by files × cap, not by their number. It is decided inside one file, so
-    // it does not depend on thread timing, as a shared count would.
-    let keep_best = |hits: &mut Vec<Hit>| {
-        rank::retain_top_k(hits, pattern, walk.scope, context, now, per_file_cap);
-    };
+    // order, so the bound changes nothing displayed.
+    let keep_best = |hits: &mut Vec<Hit>| best.ranking().retain_top_k(hits, per_file_cap);
     let files = tilth_core::program::walk::walker(walk)?.collect(|| {
         let mut blocks = LineBlocks::new();
-        let (matcher, as_written, keep_best) = (&matcher, &as_written, &keep_best);
+        let (matcher, as_written, best) = (&matcher, &as_written, &best);
+        let keep_best = &keep_best;
         move |path: &Path| {
-            ControlFlow::Continue(hits_in_file(
-                path,
-                matcher,
-                as_written,
-                &mut blocks,
-                keep_best,
-            ))
+            let found = hits_in_file(path, matcher, as_written, &mut blocks, keep_best);
+            ControlFlow::Continue(found.map(|(hits, found)| {
+                best.offer(hits);
+                found
+            }))
         }
     });
 
-    let (mut matches, mut places) = (Vec::new(), Vec::new());
+    let mut places = Vec::new();
     let mut past_line_bound = Vec::new();
     for (file, found) in files {
         if found.is_past_line_bound {
             past_line_bound.push(file.path().to_path_buf());
         }
         if !found.lines.is_empty() {
-            matches.extend(found.best);
             places.push(FileMatches {
                 path: file.into_path(),
                 lines: found.lines,
@@ -131,14 +126,12 @@ fn search_capped(
         }
     }
     let total = FileMatches::total(&places);
-    rank::sort(&mut matches, pattern, walk.scope, context, now);
-    matches.truncate(max_matches);
 
     Ok(SearchResult {
         query: pattern.to_string(),
         scope: walk.scope.to_path_buf(),
         searched: walk.searched().to_path_buf(),
-        matches,
+        matches: best.into_hits(),
         places: places.into(),
         total_found: total,
         definitions: 0,
@@ -157,10 +150,8 @@ fn search_capped(
     })
 }
 
-/// What a text search finds in one file.
+/// What a text search counts in one file.
 struct FileHits {
-    /// The hits `keep_best` kept.
-    best: Vec<Hit>,
     /// The line of every hit.
     lines: Vec<u32>,
     /// See [`hit_past_bound`].
@@ -168,15 +159,15 @@ struct FileHits {
 }
 
 /// The hits of `matcher` in the file at `path`, read through `blocks`, if it
-/// has any. `as_written` matches the query in its own letter case.
-/// `keep_best` drops the hits not worth holding.
+/// has any: those that `keep_best` does not drop, and the count of all.
+/// `as_written` matches the query in its own letter case.
 fn hits_in_file(
     path: &Path,
     matcher: &RegexMatcher,
     as_written: &RegexMatcher,
     blocks: &mut LineBlocks,
     keep_best: impl Fn(&mut Vec<Hit>),
-) -> Option<FileHits> {
+) -> Option<(Vec<Hit>, FileHits)> {
     let mut file = OpenFile::open(path).ok()??;
     let reader = file.reader().ok()?;
     let (file_lines, mtime) = file_metadata(path);
@@ -217,11 +208,11 @@ fn hits_in_file(
         hit.cut &= blocks.cut_a_line();
     }
     let is_past_line_bound = blocks.cut_a_line() && hit_past_bound(path, matcher);
-    (is_past_line_bound || !lines.is_empty()).then_some(FileHits {
-        best,
+    let found = FileHits {
         lines,
         is_past_line_bound,
-    })
+    };
+    (is_past_line_bound || !found.lines.is_empty()).then_some((best, found))
 }
 
 /// Whether the file at `path` holds a hit of `hits` that ends more than
@@ -383,6 +374,40 @@ mod completeness_tests {
             one_per_file.total_found, 12,
             "and the count must still be exact"
         );
+    }
+
+    /// The few hits a search of a common word holds are the first of them all,
+    /// whatever its threads find first, and the total counts every one.
+    #[test]
+    fn a_common_word_lists_the_first_of_all_its_hits_on_any_threads() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..FILES {
+            let comment = "// needle_beta\n".repeat(i % 4);
+            let text = format!("{comment}needle_beta();\npub fn f{i}() {{ needle_beta(); }}\n");
+            let dir = d.path().join(format!("d{}", i % 7));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("f{i}.rs")), text).unwrap();
+        }
+        let run = |threads, most| {
+            let config = WalkConfig {
+                threads: std::num::NonZeroUsize::new(threads),
+                ..WalkConfig::default()
+            };
+            let walk = Walk::new(d.path(), config);
+            search_capped("needle_beta", walk, false, Case::Smart, None, most, most).unwrap()
+        };
+        let shown = |r: &SearchResult| -> Vec<_> {
+            let hits = r.matches.iter();
+            hits.map(|m| (m.path.clone(), m.line, m.text.clone()))
+                .collect()
+        };
+        let all = run(1, usize::MAX);
+        assert_eq!(all.matches.len(), all.total_found);
+        for (threads, most) in [(1, 10), (2, 10), (8, 10), (8, 10), (8, 100)] {
+            let found = run(threads, most);
+            assert_eq!(found.total_found, 2 * FILES + 90, "{threads} threads");
+            assert_eq!(shown(&found), shown(&all)[..most], "{threads} threads");
+        }
     }
 
     /// The matched lines of `pattern` under `dir`, as `(file, line, text)`.
