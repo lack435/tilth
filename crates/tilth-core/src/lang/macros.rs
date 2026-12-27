@@ -778,10 +778,14 @@ impl<'t> Scanner<'t> {
     }
 
     /// Where the class of a pointer to a member starts, if `token` is the `*`
-    /// of one with a name: `shop::Till<int>::* coin`.
+    /// of one with a name: `shop::Till<int>::* coin`. One with a comment or a
+    /// quote in it is left as it is, as no look back can tell where it starts.
     fn member_class(mut self, before: Option<Token>, token: Token) -> Option<usize> {
         let before = before.filter(|before| before.kind == Kind::Sign(b':'))?;
         if token.kind != Kind::Sign(b'*') || !matches!(self.next()?.kind, Kind::Word(_)) {
+            return None;
+        }
+        if !self.text[before.end..token.start].trim().is_empty() {
             return None;
         }
         let bytes = self.text.as_bytes();
@@ -813,7 +817,7 @@ impl<'t> Scanner<'t> {
                         b'(' => parentheses -= 1,
                         b'>' if parentheses == 0 => depth += 1,
                         b'<' if parentheses == 0 => depth -= 1,
-                        b';' | b'{' | b'}' => return None,
+                        b';' | b'{' | b'}' | b'/' | b'"' | b'\'' => return None,
                         _ => {}
                     }
                     if depth == 0 {
@@ -1865,6 +1869,9 @@ mod tests {
             "int a = shop::b * c;",
             "::*",
             "a>::*b",
+            "struct Box { int Till:: /* a */ * b; };",
+            "struct Box { int Till</* < */ int>::* a; };",
+            "struct Box { int Till<'<'>::* a; };",
             "struct Box { void run(int Till::* a, int (Till::*b)(int)); };",
             "void run() { int Till::* a; }",
         ] {
