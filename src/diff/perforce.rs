@@ -2,6 +2,7 @@
 //! workspace has.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use super::error::Unread;
 use super::overlay::{READ_AT_ONCE, Unlinked, compute_overlay};
 use super::parse::{self, DiffLine, DiffLineKind, FileDiff, FileStatus, Hunk};
 use super::sides::{Side, Sides, Texts, read_side};
-use crate::p4::{self, Opened, P4Error, Printed, Workspace};
+use crate::p4::{self, FILE_LIMIT, Opened, P4Error, Printed, Withheld, Workspace};
 
 /// Unchanged lines around each change, as many as git shows.
 const CONTEXT: usize = 3;
@@ -36,6 +37,13 @@ struct Change {
     is_binary: bool,
 }
 
+impl Change {
+    /// The old side to ask p4 for, if its text is to be read.
+    fn to_print(&self) -> Option<&str> {
+        self.old.as_deref().filter(|_| !self.is_binary)
+    }
+}
+
 /// The files opened in `workspace` that `keep` picks by their path and their
 /// path before a move. p4 is asked for the text of those alone.
 pub(super) fn opened(
@@ -44,15 +52,44 @@ pub(super) fn opened(
 ) -> Result<Vec<Unlinked>, P4Error> {
     let mut changes = changes(&workspace.opened()?, &workspace.root);
     changes.retain(|change| keep(&change.path, change.old_path.as_deref()));
-    let mut overlays = Vec::new();
-    for changes in changes.chunks(READ_AT_ONCE) {
-        let read = changes.iter().filter(|change| !change.is_binary);
-        let specs: Vec<&str> = read.filter_map(|change| change.old.as_deref()).collect();
-        let texts = workspace.texts(&specs)?;
-        let overlay = |change| overlay(change, &texts, &workspace.root);
-        overlays.par_extend(changes.par_iter().map(overlay));
+    let root = &workspace.root;
+    // The one it is compared with is not asked for then.
+    let (large, mut changes): (Vec<_>, Vec<_>) = changes
+        .into_iter()
+        .partition(|change| !change.is_binary && is_large(&root.join(&change.path)));
+    let mut overlays: Vec<Unlinked> = large
+        .iter()
+        .map(|change| unread(change, Unread::OverLimit))
+        .collect();
+    while !changes.is_empty() {
+        let mut batch: Vec<Change> = changes.drain(..changes.len().min(READ_AT_ONCE)).collect();
+        let specs: Vec<&str> = batch.iter().filter_map(Change::to_print).collect();
+        let mut texts = workspace.texts(&specs)?;
+        // Those with no entry were too much for this batch.
+        let is_settled = |change: &mut Change| {
+            change
+                .to_print()
+                .is_none_or(|spec| texts.contains_key(spec))
+        };
+        let settled: Vec<Change> = batch.extract_if(.., is_settled).collect();
+        changes.splice(..0, batch);
+        let read: Vec<(Change, Option<Printed>)> = settled
+            .into_iter()
+            .map(|change| {
+                let text = change.to_print().and_then(|spec| texts.remove(spec));
+                (change, text)
+            })
+            .collect();
+        let overlay = |(change, text): (Change, _)| overlay(&change, text, root);
+        overlays.par_extend(read.into_par_iter().map(overlay));
     }
+    overlays.sort_by(|a, b| a.overlay.path.cmp(&b.overlay.path));
     Ok(overlays)
+}
+
+/// Whether the file on disk at `path` is over the limit a text has.
+fn is_large(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|file| file.len() > FILE_LIMIT as u64)
 }
 
 /// What the `opened` files are to a diff, by path. The two ends of a move are
@@ -97,6 +134,12 @@ fn changes(opened: &[Opened], root: &Path) -> Vec<Change> {
     changes
 }
 
+/// The overlay of a `change` that says `why` it was not read.
+fn unread(change: &Change, why: Unread) -> Unlinked {
+    let Change { path, old_path, .. } = change;
+    FileOverlay::unread(path.clone(), old_path.clone(), change.status, why).into()
+}
+
 /// The revision the workspace has of `file`, as p4 takes it.
 fn spec(file: &Opened) -> Option<String> {
     let revision = file.revision?;
@@ -131,9 +174,9 @@ fn from_root(local: &Path, root: &Path) -> PathBuf {
         .unwrap_or(inside)
 }
 
-/// The overlay of `change`, its old side from `texts` and its new one from the
-/// disk.
-fn overlay(change: &Change, texts: &HashMap<String, Printed>, root: &Path) -> Unlinked {
+/// The overlay of `change`, whose old side p4 `printed` and whose new one is on
+/// the disk.
+fn overlay(change: &Change, printed: Option<Printed>, root: &Path) -> Unlinked {
     let mut file = FileDiff {
         path: change.path.clone(),
         old_path: change.old_path.clone(),
@@ -145,17 +188,13 @@ fn overlay(change: &Change, texts: &HashMap<String, Printed>, root: &Path) -> Un
     };
     let mut old = String::new();
     if !change.is_binary {
-        match both(change, texts, root) {
+        match both(change, printed, root) {
             Ok((before, after)) => {
                 file.hunks = hunks(&before, &after);
                 old = before;
             }
             Err(Unread::Binary { .. }) => file.is_binary = true,
-            Err(why) => {
-                let Change { path, status, .. } = change;
-                let old_path = change.old_path.clone();
-                return FileOverlay::unread(path.clone(), old_path, *status, why).into();
-            }
+            Err(why) => return unread(change, why),
         }
     }
     let sides = Sides {
@@ -169,7 +208,7 @@ fn overlay(change: &Change, texts: &HashMap<String, Printed>, root: &Path) -> Un
 /// The text of `change` before and after. A side that is not there is empty.
 fn both(
     change: &Change,
-    texts: &HashMap<String, Printed>,
+    printed: Option<Printed>,
     root: &Path,
 ) -> Result<(String, String), Unread> {
     let path = || change.old_path.as_ref().unwrap_or(&change.path).clone();
@@ -182,16 +221,11 @@ fn both(
         return Ok((String::new(), after));
     }
     // An empty text in its place would show the whole file as new.
-    let printed = change.old.as_ref().and_then(|spec| texts.get(spec));
     let before = match printed {
         None => return Err(Unread::NoRevision { path: path() }),
-        Some(Err(why)) => {
-            return Err(Unread::Perforce {
-                path: path(),
-                why: why.clone(),
-            });
-        }
-        Some(Ok(bytes)) => source::into_text(bytes.clone()),
+        Some(Err(Withheld::TooLarge)) => return Err(Unread::OverLimit),
+        Some(Err(why)) => return Err(Unread::Perforce { path: path(), why }),
+        Some(Ok(bytes)) => source::into_text(bytes),
     };
     let before = before.ok_or_else(|| Unread::Binary { path: path() })?;
     Ok((marked_as(before, &after), after))
@@ -331,19 +365,15 @@ mod tests {
             old: None,
             is_binary: false,
         };
-        let why = |change: &Change, texts: HashMap<_, _>| {
-            let file = overlay(change, &texts, dir.path()).overlay;
+        let why = |change: &Change, printed| {
+            let file = overlay(change, printed, dir.path()).overlay;
             assert!(file.symbol_changes.is_empty() && file.lines.is_none());
             file.read_error.map(|why| why.to_string()).unwrap()
         };
-        assert_eq!(
-            why(&change, HashMap::new()),
-            "the workspace has no revision of a.cpp"
-        );
+        assert_eq!(why(&change, None), "the workspace has no revision of a.cpp");
         change.old = Some("//d/a.cpp#1".to_owned());
-        let refused = [("//d/a.cpp#1".to_owned(), Err("access denied.".into()))];
         assert_eq!(
-            why(&change, refused.into()),
+            why(&change, Some(Err("access denied.".into()))),
             "Perforce gave no text of a.cpp: access denied."
         );
     }

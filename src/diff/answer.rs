@@ -48,6 +48,12 @@ pub(crate) enum Answer {
 #[derive(Debug)]
 pub(crate) enum Nothing {
     Changes,
+    /// No file is opened in the Perforce client, or none under the scope as the
+    /// caller wrote it.
+    Opened {
+        client: String,
+        scope: Option<String>,
+    },
     /// No change under the scope, as the caller wrote it.
     InScope(String),
     /// No change holds the search term.

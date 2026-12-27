@@ -8,7 +8,7 @@
 //! (`-x -`), so no path is read as an option or outgrows a command line.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use thiserror::Error;
 use tilth_core::program::{canonical, shown};
 
 use crate::exit::Exit;
-use crate::process;
+use crate::process::{self, Running};
 
 /// How long the questions that find a workspace may take. A server that a
 /// machine cannot reach often does not refuse, it says nothing.
@@ -25,6 +25,19 @@ const FIND_LIMIT: Duration = Duration::from_secs(15);
 
 /// How long one command on a workspace's files may take.
 const FILES_LIMIT: Duration = Duration::from_secs(60);
+
+/// How much one command may answer with, but for the texts of files: about a
+/// hundred thousand opened ones.
+const ANSWER_LIMIT: usize = 32_000_000;
+
+/// How large a file may be for its text to be read.
+pub(crate) const FILE_LIMIT: usize = 10_000_000;
+
+/// How much text is held at once, but for the end of the last file.
+const TEXTS_LIMIT: usize = 64_000_000;
+
+/// How much the names and numbers of a record may add to a text in it.
+const RECORD_ROOM: usize = 64 * 1024;
 
 /// Under test no p4 starts, so no test asks a server that the machine it runs
 /// on is set up for. `tests/perforce.rs` starts one of its own.
@@ -41,6 +54,13 @@ pub(crate) const FOLDS_CASE: bool = cfg!(any(windows, target_os = "macos"));
 const EMPTY: i64 = 17;
 /// Its number for a failure to reach the server.
 const COMMUNICATION: i64 = 38;
+/// Its number for a password that is wrong or not set, and also for a character
+/// set the server does not take and a client it cannot use.
+const CONFIGURATION: i64 = 36;
+/// Its number for a session that has ended, and also for other things that it
+/// does not let anybody do. What a user has no permission for has a number of
+/// its own.
+const ILLEGAL: i64 = 4;
 /// The severity of an error that ended a command. A warning's is lower.
 const FAILED: i64 = 3;
 
@@ -52,7 +72,7 @@ type Record = HashMap<String, Vec<u8>>;
 pub(crate) struct Workspace {
     /// The folder its files are in.
     pub root: PathBuf,
-    client: String,
+    pub client: String,
     charset: &'static str,
 }
 
@@ -75,29 +95,43 @@ pub(crate) struct Opened {
 /// What p4 has of a file, or why it gave nothing.
 pub(crate) type Printed = Result<Vec<u8>, Withheld>;
 
-/// Why p4 gave no text of a file, in its words.
+/// Why there is no text of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{0}")]
-pub struct Withheld(String);
+pub enum Withheld {
+    #[error("{0}")]
+    Refused(String),
+    /// The text is over [`FILE_LIMIT`].
+    #[error("larger than {} MB", FILE_LIMIT / 1_000_000)]
+    TooLarge,
+}
 
 #[cfg(test)]
 impl From<&str> for Withheld {
     fn from(said: &str) -> Self {
-        Self(said.to_owned())
+        Self::Refused(said.to_owned())
     }
 }
 
 /// The workspace that `dir` is in: of the user's clients for this host, the
 /// one whose root is nearest above it. `P4CLIENT` is not asked: unset, it names
-/// the machine, and set, it may name the client of another folder.
+/// the machine, and set, it may name the client of another folder. A client's
+/// further roots (`AltRoots`) count where `p4 clients` lists them. Where it
+/// does not, a client whose main root is above `dir` is found in place of one
+/// that has `dir` under such a root, so an answer names its client.
 pub(crate) fn workspace(dir: &Path) -> Result<Workspace, P4Error> {
     // A Unicode server wants to be told a character set, and any other refuses
     // to be told one.
     match workspace_by(dir, "utf8") {
-        Err(P4Error::Failed { command, said }) => {
-            workspace_by(dir, "none").map_err(|other| match other {
-                P4Error::Failed { .. } => P4Error::Failed { command, said },
-                other => other,
+        Err(first @ (P4Error::Failed { .. } | P4Error::Refused { .. })) => {
+            workspace_by(dir, "none").map_err(|second| {
+                // The word is the same in every language p4 speaks.
+                let is_charset = first.to_string().to_lowercase().contains("unicode");
+                let is_known = !matches!(second, P4Error::Failed { .. } | P4Error::Refused { .. });
+                if is_charset || is_known {
+                    second
+                } else {
+                    first
+                }
             })
         }
         found => found,
@@ -111,11 +145,11 @@ fn workspace_by(dir: &Path, charset: &'static str) -> Result<Workspace, P4Error>
         client: None,
         deadline: Instant::now() + FIND_LIMIT,
     };
-    let info = p4.run("info", &[], None)?;
+    let info = p4.run("info", &[])?;
     let of = |field| info.iter().find_map(|record| text(record, field));
     let host = of("clientHost").unwrap_or_default();
     let user = of("userName").unwrap_or_default();
-    let clients = p4.run("clients", &["-u", &user], None)?;
+    let clients = p4.run("clients", &["-u", &user])?;
     let (root, client) = nearest(&clients, dir, &host)?.ok_or_else(|| P4Error::NoWorkspace {
         dir: dir.to_path_buf(),
         user,
@@ -140,7 +174,12 @@ fn nearest(
         .filter(|client| {
             text(client, "Host").is_none_or(|own| own.is_empty() || own.eq_ignore_ascii_case(host))
         })
-        .filter_map(|client| Some((text(client, "Root")?.into(), text(client, "client")?)))
+        .flat_map(|client| {
+            let further = (0..).map_while(|n| text(client, &format!("AltRoots{n}")));
+            let roots = text(client, "Root").into_iter().chain(further);
+            let name = text(client, "client").unwrap_or_default();
+            roots.map(move |root| (root.into(), name.clone()))
+        })
         .filter(|(root, _): &(PathBuf, String)| root.is_absolute())
         .collect();
     let above = |is_above: &dyn Fn(&Path) -> bool| -> Vec<(PathBuf, String)> {
@@ -189,21 +228,26 @@ impl Workspace {
     pub(crate) fn opened(&self) -> Result<Vec<Opened>, P4Error> {
         const FIELDS: &str = "depotFile,clientFile,action,haveRev,workRev,movedFile,type,headType";
         let every = format!("//{}/...", self.client);
-        let records = self
-            .p4()
-            .run("fstat", &["-Ro", "-T", FIELDS, &every], None)?;
+        let records = self.p4().run("fstat", &["-Ro", "-T", FIELDS, &every])?;
         Ok(records.iter().filter_map(opened).collect())
     }
 
     /// The text of each of `specs`, `<depot path>#<revision>`, by its spec. One
-    /// p4 prints them all.
+    /// p4 prints them all, unless they are too much to hold at once: then some
+    /// have no entry, and are to be asked for again. At least one has.
     pub(crate) fn texts(&self, specs: &[&str]) -> Result<HashMap<String, Printed>, P4Error> {
         if specs.is_empty() {
             return Ok(HashMap::new());
         }
+        let command = "print";
         let input = specs.iter().flat_map(|spec| [*spec, "\n"]).collect();
-        let (records, failure) = self.p4().ask("print", &[], Some(input))?;
-        texts(specs, records, failure)
+        let mut p4 = self.p4().start(command, &[], Some(input))?;
+        let read = read_texts(&mut p4, specs, FILE_LIMIT, TEXTS_LIMIT);
+        let mut read = read.map_err(|broken| broken.of(command))?;
+        if !read.is_cut && read.failure.is_none() && read.by_spec.is_empty() {
+            read.failure = ended(command, p4)?;
+        }
+        read.settled(specs)
     }
 
     fn p4(&self) -> P4<'_> {
@@ -234,54 +278,106 @@ fn opened(record: &Record) -> Option<Opened> {
     })
 }
 
-/// What the `records` of `p4 print` hold of each of `specs`. `failure` is what
-/// ended the command: alone it is the answer, and else that of the files after
-/// it.
-fn texts(
-    specs: &[&str],
-    records: Vec<Record>,
+/// What was read of an answer of `p4 print`.
+#[derive(Default)]
+struct Texts {
+    by_spec: HashMap<String, Printed>,
+    /// What ended the command.
     failure: Option<P4Error>,
-) -> Result<HashMap<String, Printed>, P4Error> {
-    let mut texts: HashMap<String, Printed> = HashMap::new();
-    let mut current = None;
-    for mut record in records {
+    /// The answer was not read to its end, because of its size.
+    is_cut: bool,
+}
+
+/// Read the answer of `p4 print` for `specs`: up to the first text of more than
+/// `file` bytes, or to the file after which the texts have `all` bytes.
+fn read_texts(
+    from: &mut impl Read,
+    specs: &[&str],
+    file: usize,
+    all: usize,
+) -> Result<Texts, Broken> {
+    let mut read = Texts::default();
+    // The file whose text is being read, and the bytes of those before it.
+    let mut current: Option<String> = None;
+    let mut held = 0;
+    loop {
+        let mut room = file + RECORD_ROOM;
+        let mut record = match next_record(from, &mut room) {
+            Ok(Some(record)) => record,
+            Ok(None) => return Ok(read),
+            Err(Broken::TooLong) => {
+                let spec = current.ok_or(Broken::TooLong)?;
+                read.by_spec.insert(spec, Err(Withheld::TooLarge));
+                read.is_cut = true;
+                return Ok(read);
+            }
+            Err(broken) => return Err(broken),
+        };
         match text(&record, "code").as_deref() {
             Some("stat") => {
+                let before = current.and_then(|spec| read.by_spec.get(&spec));
+                held += before.map_or(0, |text| text.as_ref().map_or(0, Vec::len));
+                if held >= all {
+                    read.is_cut = true;
+                    return Ok(read);
+                }
                 let spec = text(&record, "depotFile").zip(text(&record, "rev"));
                 current = spec.map(|(depot, rev)| format!("{depot}#{rev}"));
                 if let Some(spec) = &current {
-                    texts.insert(spec.clone(), Ok(Vec::new()));
+                    read.by_spec.insert(spec.clone(), Ok(Vec::new()));
                 }
             }
             Some("error") => {
                 let said = said(&record);
                 let of = specs.iter().find(|spec| {
-                    let rest = said.strip_prefix(**spec);
+                    let rest = said.strip_prefix(&one_line(spec));
                     rest.is_some_and(|rest| rest.starts_with([' ', ':']))
                 });
                 if let Some(spec) = of {
-                    texts.insert((*spec).to_owned(), Err(Withheld(said)));
+                    let why = Withheld::Refused(said);
+                    read.by_spec.insert((*spec).to_owned(), Err(why));
+                } else if let Some(failure) = failed("print", &record) {
+                    read.failure = Some(failure);
                 }
             }
             _ => {
-                let into = current.as_ref().and_then(|spec| texts.get_mut(spec));
-                if let (Some(Ok(text)), Some(data)) = (into, record.remove("data")) {
+                let into = current.as_ref().and_then(|spec| read.by_spec.get_mut(spec));
+                if let (Some(entry), Some(data)) = (into, record.remove("data"))
+                    && let Ok(text) = entry
+                {
+                    if text.len() + data.len() > file {
+                        *entry = Err(Withheld::TooLarge);
+                        read.is_cut = true;
+                        return Ok(read);
+                    }
                     text.extend(data);
                 }
             }
         }
     }
-    let why = match failure {
-        Some(failure) if texts.values().all(Result::is_err) => return Err(failure),
-        Some(failure) => failure.to_string(),
-        None => "p4 print did not name it".to_owned(),
-    };
-    for spec in specs {
-        if !texts.contains_key(*spec) {
-            texts.insert((*spec).to_owned(), Err(Withheld(why.clone())));
+}
+
+impl Texts {
+    /// The texts of `specs`, with the reason for each that has none, unless it
+    /// is to be asked for again. A failure that gave nothing is the answer.
+    fn settled(mut self, specs: &[&str]) -> Result<HashMap<String, Printed>, P4Error> {
+        let has_some = specs.iter().any(|spec| self.by_spec.contains_key(*spec));
+        if self.is_cut && has_some {
+            return Ok(self.by_spec);
         }
+        let why = match self.failure {
+            Some(failure) if !has_some => return Err(failure),
+            Some(failure) => failure.to_string(),
+            None => "p4 print did not name it".to_owned(),
+        };
+        for spec in specs {
+            if !self.by_spec.contains_key(*spec) {
+                let why = Withheld::Refused(why.clone());
+                self.by_spec.insert((*spec).to_owned(), Err(why));
+            }
+        }
+        Ok(self.by_spec)
     }
-    Ok(texts)
 }
 
 /// How p4 is run: where, as which client, and until when.
@@ -295,60 +391,44 @@ struct P4<'a> {
 impl P4<'_> {
     /// The records `p4 <command> <args>` answers with. That it found nothing
     /// is an answer, of none.
-    fn run(
-        &self,
-        command: &'static str,
-        args: &[&str],
-        names: Option<String>,
-    ) -> Result<Vec<Record>, P4Error> {
-        let (mut records, failure) = self.ask(command, args, names)?;
-        if let Some(failure) = failure {
+    fn run(&self, command: &'static str, args: &[&str]) -> Result<Vec<Record>, P4Error> {
+        let mut p4 = self.start(command, args, None)?;
+        let mut room = ANSWER_LIMIT;
+        let mut records = Vec::new();
+        let mut is_silent = true;
+        while let Some(record) =
+            next_record(&mut p4, &mut room).map_err(|broken| broken.of(command))?
+        {
+            is_silent = false;
+            if let Some(failure) = failed(command, &record) {
+                return Err(failure);
+            }
+            if text(&record, "code").as_deref() == Some("stat") {
+                records.push(record);
+            }
+        }
+        if is_silent && let Some(failure) = ended(command, p4)? {
             return Err(failure);
         }
-        records.retain(|record| text(record, "code").as_deref() == Some("stat"));
         Ok(records)
     }
 
-    /// Every record of an answer, and why the command failed if it did.
-    /// `names` are further arguments, a line each.
-    fn ask(
+    /// Start `p4 <command> <args>`. `names` are further arguments, a line each.
+    fn start(
         &self,
         command: &'static str,
         args: &[&str],
         names: Option<String>,
-    ) -> Result<(Vec<Record>, Option<P4Error>), P4Error> {
+    ) -> Result<Running, P4Error> {
         // As in `Git::run`: no time left is no time to start.
         if Instant::now() >= self.deadline {
             return Err(P4Error::TimedOut { command });
         }
         let program = self.to_command(command, args, names.is_some());
-        let output = process::run(program, names, Some(self.deadline))
-            .map_err(|source| match source.kind() {
-                io::ErrorKind::NotFound => P4Error::Missing,
-                _ => P4Error::Io { command, source },
-            })?
-            .ok_or(P4Error::TimedOut { command })?;
-        let records = records(&output.stdout).ok_or(P4Error::Unreadable { command })?;
-        let failed = records.iter().find(|record| {
-            text(record, "code").as_deref() == Some("error")
-                && number(record, "severity").is_none_or(|severity| severity >= FAILED)
-                && number(record, "generic") != Some(EMPTY)
-        });
-        let failure = if let Some(record) = failed {
-            Some(failure(command, said(record), number(record, "generic")))
-        } else if !output.status.success() && records.is_empty() {
-            // What p4 says before it speaks to a server.
-            let said = one_line(&process::text(&output.stderr));
-            let said = if said.is_empty() {
-                output.status.to_string()
-            } else {
-                said
-            };
-            Some(failure(command, said, None))
-        } else {
-            None
-        };
-        Ok((records, failure))
+        process::start(program, names, self.deadline).map_err(|source| match source.kind() {
+            io::ErrorKind::NotFound => P4Error::Missing,
+            _ => P4Error::Io { command, source },
+        })
     }
 
     #[expect(
@@ -373,6 +453,31 @@ impl P4<'_> {
     }
 }
 
+/// The failure a `record` tells of, if it is one that ended the command.
+fn failed(command: &'static str, record: &Record) -> Option<P4Error> {
+    let generic = number(record, "generic");
+    let is_failure = text(record, "code").as_deref() == Some("error")
+        && number(record, "severity").is_none_or(|severity| severity >= FAILED)
+        && generic != Some(EMPTY);
+    is_failure.then(|| failure(command, said(record), generic))
+}
+
+/// Why a p4 that answered nothing failed, if it did. It says what goes wrong
+/// before it speaks to a server on stderr.
+fn ended(command: &'static str, p4: Running) -> Result<Option<P4Error>, P4Error> {
+    let (status, stderr) = p4.finish().map_err(|e| Broken::Io(e).of(command))?;
+    if status.success() {
+        return Ok(None);
+    }
+    let said = one_line(&process::text(&stderr));
+    let said = if said.is_empty() {
+        status.to_string()
+    } else {
+        said
+    };
+    Ok(Some(failure(command, said, None)))
+}
+
 /// What `said` means, by p4's `generic` number for it where there is one.
 fn failure(command: &'static str, said: String, generic: Option<i64>) -> P4Error {
     let has = |words: &[&str]| words.iter().any(|word| said.contains(word));
@@ -380,6 +485,8 @@ fn failure(command: &'static str, said: String, generic: Option<i64>) -> P4Error
         P4Error::Unreachable { said }
     } else if has(&["P4PASSWD", "login again", "p4 login"]) {
         P4Error::LoggedOut { said }
+    } else if matches!(generic, Some(CONFIGURATION | ILLEGAL)) {
+        P4Error::Refused { command, said }
     } else {
         P4Error::Failed { command, said }
     }
@@ -403,39 +510,71 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The records of `p4 -G`: Python dictionaries of strings and numbers, in
-/// Python's marshal format. `None` when `bytes` are anything else.
-fn records(mut bytes: &[u8]) -> Option<Vec<Record>> {
-    let mut records = Vec::new();
-    while !bytes.is_empty() {
-        let mut record = Record::new();
-        take(&mut bytes, 1).filter(|start| start == b"{")?;
-        // `0` ends a dictionary, where a key would start.
-        while !bytes.starts_with(b"0") {
-            let key = value(&mut bytes)?;
-            record.insert(process::text(&key), value(&mut bytes)?);
+/// Why no record could be read.
+#[derive(Debug)]
+enum Broken {
+    /// It is no record, or half of one.
+    Unreadable,
+    /// It has more bytes than there was room for.
+    TooLong,
+    Io(io::Error),
+}
+
+impl Broken {
+    fn of(self, command: &'static str) -> P4Error {
+        match self {
+            Self::Unreadable => P4Error::Unreadable { command },
+            Self::TooLong => P4Error::TooMuch { command },
+            Self::Io(e) if e.kind() == io::ErrorKind::TimedOut => P4Error::TimedOut { command },
+            Self::Io(source) => P4Error::Io { command, source },
         }
-        take(&mut bytes, 1)?;
-        records.push(record);
-    }
-    Some(records)
-}
-
-/// The next key or value, a number as its digits.
-fn value(bytes: &mut &[u8]) -> Option<Vec<u8>> {
-    let kind = take(bytes, 1)?;
-    let number = take(bytes, 4)?.try_into().ok()?;
-    match kind {
-        b"s" => take(bytes, u32::from_le_bytes(number) as usize).map(<[u8]>::to_vec),
-        b"i" => Some(i32::from_le_bytes(number).to_string().into_bytes()),
-        _ => None,
     }
 }
 
-fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
-    let (taken, rest) = bytes.split_at_checked(count)?;
-    *bytes = rest;
-    Some(taken)
+/// The next record of `p4 -G`, or `None` at the end: a Python dictionary of
+/// strings and numbers, in Python's marshal format. Its bytes are taken from
+/// `room`, and none is read that has no room.
+fn next_record(from: &mut impl Read, room: &mut usize) -> Result<Option<Record>, Broken> {
+    match take(from, 1, room)?.as_slice() {
+        [] => return Ok(None),
+        b"{" => {}
+        _ => return Err(Broken::Unreadable),
+    }
+    let mut record = Record::new();
+    // `0` ends a dictionary, where a key would start.
+    while let Some(key) = value(from, room)? {
+        let value = value(from, room)?.ok_or(Broken::Unreadable)?;
+        record.insert(process::text(&key), value);
+    }
+    Ok(Some(record))
+}
+
+/// The next key or value, a number as its digits, or `None` for a `0`.
+fn value(from: &mut impl Read, room: &mut usize) -> Result<Option<Vec<u8>>, Broken> {
+    let kind = take(from, 1, room)?;
+    if kind == b"0" {
+        return Ok(None);
+    }
+    let number = take(from, 4, room)?;
+    let number = number.try_into().map_err(|_| Broken::Unreadable)?;
+    match kind.as_slice() {
+        b"s" => {
+            let count = u32::from_le_bytes(number) as usize;
+            let bytes = take(from, count, room)?;
+            let is_whole = bytes.len() == count;
+            is_whole.then_some(Some(bytes)).ok_or(Broken::Unreadable)
+        }
+        b"i" => Ok(Some(i32::from_le_bytes(number).to_string().into_bytes())),
+        _ => Err(Broken::Unreadable),
+    }
+}
+
+/// The next `count` bytes, or fewer at the end.
+fn take(from: &mut impl Read, count: usize, room: &mut usize) -> Result<Vec<u8>, Broken> {
+    *room = room.checked_sub(count).ok_or(Broken::TooLong)?;
+    let mut bytes = Vec::new();
+    let read = from.take(count as u64).read_to_end(&mut bytes);
+    read.map(|_| bytes).map_err(Broken::Io)
 }
 
 /// Why p4 gave no answer.
@@ -455,6 +594,13 @@ pub enum P4Error {
     Unreachable { said: String },
     #[error("not logged in to Perforce, run `p4 login`: {said}")]
     LoggedOut { said: String },
+    /// p4 gives this one number to an ended session and to other refusals.
+    #[error(
+        "p4 {command} was refused; if you are not logged in to Perforce, run `p4 login`: {said}"
+    )]
+    Refused { command: &'static str, said: String },
+    #[error("p4 {command} answered with more than {} MB", ANSWER_LIMIT / 1_000_000)]
+    TooMuch { command: &'static str },
     /// `said` is what p4 said of any other failure.
     #[error("p4 {command} failed: {said}")]
     Failed { command: &'static str, said: String },
@@ -462,7 +608,9 @@ pub enum P4Error {
     Unreadable { command: &'static str },
     /// None of the clients of `user` for `host` has a root above `dir`.
     #[error(
-        "no Perforce client of user '{user}' on host '{host}' has {} under its root",
+        "no Perforce client of user '{user}' on host '{host}' has {} under its Root. \
+         AltRoots may not be seen, and P4CLIENT is not used: make this folder's root the \
+         client's Root",
         shown::path(dir)
     )]
     NoWorkspace {
@@ -483,6 +631,8 @@ impl P4Error {
             | Self::TimedOut { .. }
             | Self::Unreachable { .. }
             | Self::LoggedOut { .. }
+            | Self::Refused { .. }
+            | Self::TooMuch { .. }
             | Self::Failed { .. }
             | Self::Unreadable { .. }
             | Self::NoWorkspace { .. }
@@ -514,19 +664,40 @@ mod tests {
         ])
     }
 
+    /// Every record of `bytes`.
+    fn records(mut bytes: &[u8]) -> Result<Vec<Record>, Broken> {
+        let mut room = ANSWER_LIMIT;
+        std::iter::from_fn(|| next_record(&mut bytes, &mut room).transpose()).collect()
+    }
+
+    /// `records` as `p4 -G` writes them.
+    fn marshalled(records: &[Record]) -> Vec<u8> {
+        let string = |bytes: &[u8]| [b"s", &(bytes.len() as u32).to_le_bytes()[..], bytes].concat();
+        let field = |(key, value): (&String, &Vec<u8>)| [string(key.as_bytes()), string(value)];
+        let record = |record: &Record| {
+            let fields: Vec<u8> = record.iter().flat_map(field).flatten().collect();
+            [b"{", fields.as_slice(), b"0"].concat()
+        };
+        records.iter().flat_map(record).collect()
+    }
+
+    fn stat(depot: &str) -> Record {
+        record(&[("code", "stat"), ("depotFile", depot), ("rev", "3")])
+    }
+
+    fn data(data: &str) -> Record {
+        record(&[("code", "text"), ("data", data)])
+    }
+
     #[test]
     fn marshalled_records_hold_any_bytes() {
         let bytes = b"{s\x04\0\0\0codes\x04\0\0\0texts\x04\0\0\0datas\x04\0\0\0a\n{00{s\x01\0\0\0ni\xfe\xff\xff\xff0";
         let read = records(bytes).unwrap();
         assert_eq!(read[0], record(&[("code", "text"), ("data", "a\n{0")]));
         assert_eq!(read[1], record(&[("n", "-2")]));
-        assert_eq!(records(b""), Some(Vec::new()));
-        for broken in [
-            &bytes[..20],
-            b"Perforce client error:",
-            b"{s\xff\xff\xff\xff",
-        ] {
-            assert_eq!(records(broken), None);
+        assert_eq!(records(b"").unwrap().len(), 0);
+        for broken in [&bytes[..20], b"Perforce client error:", b"{s\xff\0\0\0a"] {
+            assert!(matches!(records(broken), Err(Broken::Unreadable)));
         }
     }
 
@@ -538,6 +709,11 @@ mod tests {
             client("sibling", "box", "ws/ga"),
             client("elsewhere", "other", "ws/game/src"),
             client("any_host", "", "free"),
+            Record::from_iter(
+                client("two_roots", "box", "main")
+                    .into_iter()
+                    .chain(record(&[("AltRoots0", folder("alt").to_str().unwrap())])),
+            ),
             record(&[("client", "no_root"), ("Host", ""), ("Root", "null")]),
         ];
         let found = |dir: &str| {
@@ -548,6 +724,7 @@ mod tests {
         assert_eq!(found("ws/game").as_deref(), Some("inner"));
         assert_eq!(found("ws/other").as_deref(), Some("outer"));
         assert_eq!(found("free/x").as_deref(), Some("any_host"));
+        assert_eq!(found("alt/x").as_deref(), Some("two_roots"));
         assert_eq!(found("nowhere"), None);
     }
 
@@ -590,7 +767,20 @@ mod tests {
         ] {
             assert!(words(said, None).contains("run `p4 login`"), "{said}");
         }
-        assert_eq!(words("Oops.", None), "p4 clients failed: Oops.");
+        // In another language only the number tells, and not for certain.
+        for generic in [CONFIGURATION, ILLEGAL] {
+            assert_eq!(
+                words("Sitzung abgelaufen.", Some(generic)),
+                "p4 clients was refused; if you are not logged in to Perforce, run `p4 login`: \
+                 Sitzung abgelaufen."
+            );
+        }
+        // No permission, which logging in does not give.
+        let denied = "You don't have permission for this operation.";
+        assert_eq!(
+            words(denied, Some(6)),
+            format!("p4 clients failed: {denied}")
+        );
     }
 
     /// A p4 that is missing, or has no time left, says so before anything else.
@@ -602,16 +792,14 @@ mod tests {
             client: None,
             deadline: Instant::now() + FIND_LIMIT,
         };
-        assert!(matches!(p4.run("info", &[], None), Err(P4Error::Missing)));
+        assert!(matches!(p4.run("info", &[]), Err(P4Error::Missing)));
         p4.deadline = Instant::now();
-        let late = p4.run("info", &[], None);
+        let late = p4.run("info", &[]);
         assert!(matches!(late, Err(P4Error::TimedOut { command: "info" })));
     }
 
     #[test]
     fn each_file_has_its_own_text_or_reason() {
-        let stat = |depot| record(&[("code", "stat"), ("depotFile", depot), ("rev", "3")]);
-        let data = |data| record(&[("code", "text"), ("data", data)]);
         let refused = "//d/b.cpp#3 - protected namespace - access denied.\n";
         let error = record(&[("code", "error"), ("data", refused), ("severity", "3")]);
         let specs = [
@@ -627,12 +815,55 @@ mod tests {
             error.clone(),
             stat("//d/c.cpp"),
         ];
-        let failed = || Some(failure("print", said(&error), None));
-        let given = texts(&specs, records, failed()).unwrap();
+        let read = |specs: &[&str], records: &[Record]| {
+            let bytes = marshalled(records);
+            let read = read_texts(&mut bytes.as_slice(), specs, 100, 1000);
+            read.unwrap().settled(specs)
+        };
+        let ended = record(&[("code", "error"), ("data", "Gone."), ("severity", "3")]);
+        let given = read(&specs, &[records, vec![ended.clone()]].concat()).unwrap();
         assert_eq!(given[specs[0]].as_deref(), Ok(&b"one\ntwo\n"[..]));
         assert_eq!(given[specs[1]], Err(refused.trim().into()));
         assert_eq!(given[specs[2]].as_deref(), Ok(&b""[..]));
-        assert!(given[specs[3]].is_err());
-        assert!(texts(&specs[1..2], vec![error.clone()], failed()).is_err());
+        assert_eq!(given[specs[3]], Err("p4 print failed: Gone.".into()));
+        // A file's own refusal is no failure of the command, even alone.
+        assert_eq!(read(&specs[1..2], &[error]).unwrap().len(), 1);
+        assert!(read(&specs[1..2], &[ended]).is_err());
+    }
+
+    /// Reading stops at a text over the limit, and before a file once enough
+    /// is held. What was not read is left to ask for again.
+    #[test]
+    fn no_more_text_is_held_than_the_limits_allow() {
+        let specs = ["//d/a#3", "//d/b#3", "//d/c#3"];
+        let read = |a: &[&str], b: &str| {
+            let mut records = vec![stat("//d/a")];
+            records.extend(a.iter().map(|text| data(text)));
+            records.extend([stat("//d/b"), data(b), stat("//d/c"), data("c")]);
+            let bytes = marshalled(&records);
+            let read = read_texts(&mut bytes.as_slice(), &specs, 10, 12).unwrap();
+            let texts = read.settled(&specs).unwrap();
+            specs.map(|spec| texts.get(spec).cloned())
+        };
+        let text = |text: &str| Some(Ok(text.as_bytes().to_vec()));
+        let too_large = Some(Err(Withheld::TooLarge));
+        assert_eq!(read(&["aa"], "b"), [text("aa"), text("b"), text("c")]);
+        assert_eq!(
+            read(&["aaaaaa", "aaaaa"], "b"),
+            [too_large.clone(), None, None]
+        );
+        let one_record = "a".repeat(RECORD_ROOM + 20);
+        assert_eq!(read(&[&one_record], "b"), [too_large.clone(), None, None]);
+        assert_eq!(read(&["aa"], "bbbbbbbbbbb"), [text("aa"), too_large, None]);
+        assert_eq!(
+            read(&["aaaaaa"], "bbbbbb"),
+            [text("aaaaaa"), text("bbbbbb"), None]
+        );
+        // A length that nothing follows is not made room for.
+        let mut lie = &b"{s\xff\xff\xff\xff"[..];
+        assert!(matches!(
+            next_record(&mut lie, &mut 100),
+            Err(Broken::TooLong)
+        ));
     }
 }

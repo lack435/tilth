@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     if let Some(answers) = std::env::var_os(ANSWERS) {
         return play_p4(Path::new(&answers));
     }
-    let checks: [(&str, fn()); 6] = [
+    let checks: [(&str, fn()); 7] = [
         (
             "opened files show what changed",
             opened_files_show_what_changed,
@@ -32,6 +32,10 @@ fn main() -> ExitCode {
         ("nothing opened is no change", nothing_opened_is_no_change),
         ("what needs git says so", what_needs_git_says_so),
         ("a failure says what to do", a_failure_says_what_to_do),
+        (
+            "a file over the limit is named and the rest compared",
+            a_file_over_the_limit_is_named_and_the_rest_compared,
+        ),
         (
             "a server without unicode is asked again",
             a_server_without_unicode_is_asked_again,
@@ -45,7 +49,8 @@ fn main() -> ExitCode {
 }
 
 /// Answers `p4 <options> <command>` with the file `<command>`, or
-/// `<command>.<charset>` where there is one, and notes the call in `calls`.
+/// `<command>.<charset>` where there is one, and notes the call in `calls`. The
+/// second `print` of a run has `print.again`, where there is one.
 fn play_p4(answers: &Path) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let after = |option: &str| {
@@ -56,6 +61,8 @@ fn play_p4(answers: &Path) -> ExitCode {
     if after("-x").is_some() {
         std::io::stdin().read_to_string(&mut asked).unwrap();
     }
+    let is_again =
+        std::fs::read_to_string(answers.join("calls")).is_ok_and(|calls| calls.contains("print\n"));
     let mut calls = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -67,6 +74,13 @@ fn play_p4(answers: &Path) -> ExitCode {
         .find(|command| args.iter().any(|arg| arg == command))
         .unwrap();
     let by_charset = answers.join(format!("{command}.{}", after("-C").unwrap()));
+    let again = answers.join(format!("{command}.again"));
+    if is_again && again.exists() {
+        std::io::stdout()
+            .write_all(&std::fs::read(again).unwrap())
+            .unwrap();
+        return ExitCode::SUCCESS;
+    }
     let answer = std::fs::read(by_charset).or_else(|_| std::fs::read(answers.join(command)));
     std::io::stdout().write_all(&answer.unwrap()).unwrap();
     ExitCode::SUCCESS
@@ -245,7 +259,7 @@ fn opened_files_show_what_changed() {
     let ws = workspace_with_opened_files();
     let out = ws.diff(&[]).unwrap();
     for line in [
-        "# Diff: uncommitted (p4) — 4 files; symbols: 2 changed and 1 new",
+        "# Diff: uncommitted (p4 client ann_box) — 4 files; symbols: 2 changed and 1 new",
         "## art/rock.uasset (binary, changed)",
         "## lib/moved.cpp (+1/−1, renamed from lib/start.cpp, 1 symbol)",
         "  [~:sig]  Stop",
@@ -306,7 +320,17 @@ fn nothing_opened_is_no_change() {
             ("generic", "17"),
         ]],
     );
-    assert_eq!(ws.diff(&[]).unwrap().trim(), "No changes.");
+    let said = ws.diff(&[]).unwrap();
+    assert_eq!(
+        said.trim(),
+        "No files opened in the Perforce client ann_box."
+    );
+    ws.write("src/a.cpp", OLD);
+    let said = ws.diff(&["--scope", "src"]).unwrap();
+    assert_eq!(
+        said.trim(),
+        "No files opened under src in the Perforce client ann_box."
+    );
 }
 
 fn what_needs_git_says_so() {
@@ -343,6 +367,8 @@ fn a_failure_says_what_to_do() {
         of_a_gone_file.contains("run `p4 login`"),
         "{of_a_gone_file}"
     );
+    let in_another_language = error("Sitzung abgelaufen.\n", "4");
+    assert!(in_another_language.contains("if you are not logged in to Perforce, run `p4 login`"));
     let unreachable = error("Connect to server failed; check $P4PORT.\n", "38");
     assert!(unreachable.contains("cannot reach the Perforce server: Connect"));
     ws.answer("clients", &[]);
@@ -350,12 +376,63 @@ fn a_failure_says_what_to_do() {
     assert!(no_client.contains("no Perforce client of user 'ann' on host 'box' has"));
 }
 
+fn a_file_over_the_limit_is_named_and_the_rest_compared() {
+    let ws = Workspace::new();
+    let large = "x".repeat(10_000_001);
+    for name in ["a.cpp", "c.cpp"] {
+        ws.write(name, &OLD.replace("return 1", "return 2"));
+    }
+    ws.write("b.cpp", &large);
+    let have: Fields = &[("haveRev", "1")];
+    ws.open(&[
+        ("//depot/a.cpp", "a.cpp", "edit", have),
+        ("//depot/b.cpp", "b.cpp", "edit", have),
+        ("//depot/c.cpp", "c.cpp", "edit", have),
+    ]);
+    let stat = |name| [("depotFile", name), ("rev", "1")];
+    let (half, text) = large.split_at(large.len() / 2);
+    // What p4 has of `a.cpp` is over the limit, and of `b.cpp` what is on disk.
+    ws.answer(
+        "print",
+        &[
+            &stat("//depot/a.cpp"),
+            &[("code", "text"), ("data", half)],
+            &[("code", "text"), ("data", text)],
+            &stat("//depot/c.cpp"),
+        ],
+    );
+    ws.answer(
+        "print.again",
+        &[&stat("//depot/c.cpp"), &[("code", "text"), ("data", OLD)]],
+    );
+    let out = ws.diff(&[]).unwrap();
+    let limit = "symbols unavailable: larger than the 10 MB a Perforce diff reads";
+    for line in [
+        &format!("## a.cpp ({limit})"),
+        &format!("## b.cpp ({limit})"),
+        "## c.cpp (+1/−1, 1 symbol)",
+    ] {
+        assert!(out.contains(line), "{line:?} is not in:\n{out}");
+    }
+    let calls = ws.calls();
+    assert!(
+        calls.contains("print\n//depot/a.cpp#1\n//depot/c.cpp#1\n\n"),
+        "{calls}"
+    );
+    assert!(calls.ends_with("print\n//depot/c.cpp#1\n\n"), "{calls}");
+}
+
 fn a_server_without_unicode_is_asked_again() {
     let ws = workspace_with_opened_files();
     let refusal = "Unicode clients require a unicode enabled server.\n";
     ws.answer(
         "info.utf8",
-        &[&[("code", "error"), ("data", refusal), ("severity", "3")]],
+        &[&[
+            ("code", "error"),
+            ("data", refusal),
+            ("severity", "3"),
+            ("generic", "36"),
+        ]],
     );
     let out = ws.diff(&["--scope", "src"]).unwrap();
     assert!(out.contains("2 files"), "{out}");

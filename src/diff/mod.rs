@@ -272,8 +272,20 @@ pub(crate) fn answer(request: &Request) -> Result<Answer, DiffError> {
         Some(Repository::Perforce(workspace)) => opened(from, workspace, scope.as_ref())?,
         _ => changes(from, repo, scope.as_ref())?,
     };
+    // Another client than the one meant may have been found, so it is named.
+    let client = match &found {
+        Some(Repository::Perforce(workspace)) => Some(&workspace.client),
+        _ => None,
+    };
+    let nothing = |scope: Option<String>| {
+        Answer::Nothing(match (client.cloned(), scope) {
+            (Some(client), scope) => Nothing::Opened { client, scope },
+            (None, Some(scope)) => Nothing::InScope(scope),
+            (None, None) => Nothing::Changes,
+        })
+    };
     if files.is_empty() && scope.is_none() {
-        return Ok(Answer::Nothing(Nothing::Changes));
+        return Ok(nothing(None));
     }
 
     // Moves were matched across every file first, so a symbol moved in from
@@ -281,7 +293,7 @@ pub(crate) fn answer(request: &Request) -> Result<Answer, DiffError> {
     let mut view = View::Overview;
     if let Some(spec) = &scope {
         let Some(selected) = spec.select(files)? else {
-            return Ok(Answer::Nothing(Nothing::InScope(spec.raw.clone())));
+            return Ok(nothing(Some(spec.raw.clone())));
         };
         (view, files) = selected;
     }
@@ -319,10 +331,10 @@ pub(crate) fn answer(request: &Request) -> Result<Answer, DiffError> {
     // Only an overview shows more than one file.
     Ok(match view {
         View::Overview => Answer::Overview {
-            label: match &found {
-                Some(Repository::Perforce(_)) => "uncommitted (p4)".to_owned(),
-                _ => source_label(from),
-            },
+            label: client.map_or_else(
+                || source_label(from),
+                |client| format!("uncommitted (p4 client {client})"),
+            ),
             expanded: expanded(&files, expand),
             files,
             warnings,

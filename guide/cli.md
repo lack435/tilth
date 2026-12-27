@@ -38,9 +38,9 @@ A search leaves out what Git or Perforce ignores, by `.gitignore`, `.p4ignore`, 
 
 ## Diffs in a Perforce workspace
 
-Outside a git repository, `tilth diff` and `tilth_diff` look for a Perforce workspace: of your clients for this machine, the one whose root is nearest above the folder. `P4CLIENT` is not used. `p4` must be on the `PATH` and logged in.
+Outside a git repository, `tilth diff` and `tilth_diff` look for a Perforce workspace: of your clients for this machine, the one whose root is nearest above the folder. The answer names the client. `P4CLIENT` is not used, and `AltRoots` only if your server lists them in `p4 clients`: if tilth finds no client or another one, make the folder's root the client's `Root`. `p4` must be on the `PATH` and logged in.
 
-A diff there compares every file opened in the workspace, or those under `--scope`, with the revision you have, and names paths from the workspace's root. A file you changed without opening it is not shown. `staged`, revisions and `--log` need git.
+A diff there compares every file opened in the workspace, or those under `--scope`, with the revision you have, and names paths from the workspace's root. A file you changed without opening it is not shown, and one over 10 MB is named and not compared. `staged`, revisions and `--log` need git.
 
 tilth runs `p4 info`, `clients`, `fstat` and `print`, which change nothing.
 

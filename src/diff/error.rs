@@ -9,7 +9,7 @@ use tilth_core::program::{shown, source};
 use crate::error::Error;
 use crate::exit::Exit;
 use crate::git::GitError;
-use crate::p4::{P4Error, Withheld};
+use crate::p4::{FILE_LIMIT, P4Error, Withheld};
 use crate::scope::ScopeError;
 
 /// Why a diff has no answer. A `scope` is its path as the caller wrote it.
@@ -128,6 +128,8 @@ pub(crate) enum Unread {
     NoRevision { path: PathBuf },
     #[error("Perforce gave no text of {}: {why}", shown::path(path))]
     Perforce { path: PathBuf, why: Withheld },
+    #[error("larger than the {} MB a Perforce diff reads", FILE_LIMIT / 1_000_000)]
+    OverLimit,
     /// A patch holds the lines around each change alone.
     #[error("a patch does not hold the whole file")]
     InPatchAlone,

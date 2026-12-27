@@ -46,6 +46,12 @@ pub(crate) fn print(answer: &Answer, budget: Option<u64>) -> String {
 fn nothing_line(nothing: &Nothing) -> String {
     match nothing {
         Nothing::Changes => "No changes.".to_string(),
+        Nothing::Opened { client, scope } => {
+            let under = scope
+                .as_ref()
+                .map_or_else(String::new, |scope| format!(" under {scope}"));
+            format!("No files opened{under} in the Perforce client {client}.")
+        }
         Nothing::InScope(scope) => format!("No changes in {scope}."),
         Nothing::Matching(term) => format!("No changes matching '{term}'."),
         Nothing::Commits => "No commits found.".to_string(),
