@@ -68,6 +68,18 @@ const AFTER_PARAMETERS: &[&str] = &[
     "const", "final", "noexcept", "override", "requires", "throw", "try", "volatile",
 ];
 
+/// What a parenthesis can follow at the start of a declaration, and that names
+/// no function.
+const NO_FUNCTIONS: &[&str] = &[
+    "__attribute__",
+    "__declspec",
+    "alignas",
+    "asm",
+    "decltype",
+    "explicit",
+    "static_assert",
+];
+
 /// Whether `word` names what a module of Unreal exports by: `CORE_API`.
 pub(crate) fn is_export(word: &str) -> bool {
     word.len() > "_API".len() && word.ends_with("_API") && is_macro_shaped(word)
@@ -139,7 +151,7 @@ pub(crate) fn misread(text: &str) -> Vec<Range<usize>> {
                 found.push(token.start..token.end);
             } else if token.start >= looked && scopes.holds_declarations() && is_macro_shaped(word)
             {
-                match scanner.statement_end(before, token, word) {
+                match scanner.statement_end(before, token, word, scopes.class()) {
                     Ok(end) => {
                         found.push(token.start..end);
                         scanner.at = end;
@@ -188,34 +200,68 @@ struct Token<'t> {
 
 /// The braces around a token.
 #[derive(Default)]
-struct Scopes {
-    /// Whether each open brace holds declarations: that of a class or a
-    /// namespace does, and that of an enum or a function does not.
-    open: Vec<bool>,
-    /// Whether the next brace to open will.
-    declares: bool,
+struct Scopes<'t> {
+    open: Vec<Scope<'t>>,
+    /// That of the next brace to open.
+    next: Scope<'t>,
+    /// Whether the words that come name the class of the next brace.
+    names: bool,
 }
 
-impl Scopes {
-    fn pass(&mut self, before: Option<Token>, token: Token) {
+#[derive(Clone, Copy, Default)]
+struct Scope<'t> {
+    /// Whether the brace holds declarations: that of a class or a namespace
+    /// does, and that of an enum or a function does not.
+    declares: bool,
+    class: Option<&'t str>,
+}
+
+impl<'t> Scopes<'t> {
+    fn pass(&mut self, before: Option<Token>, token: Token<'t>) {
+        let follows = |kind| before.is_some_and(|before| before.kind == kind);
         match token.kind {
-            Kind::Word("class" | "struct" | "union" | "namespace") => {
-                self.declares = before.map(|before| before.kind) != Some(Kind::Word("enum"));
+            Kind::Word(word @ ("class" | "struct" | "union" | "namespace")) => {
+                self.names = word != "namespace" && !follows(Kind::Word("enum"));
+                self.next = Scope {
+                    declares: !follows(Kind::Word("enum")),
+                    class: None,
+                };
             }
             // `extern "C" {`
-            Kind::Word("extern") => self.declares = true,
-            Kind::Word("enum") | Kind::Sign(b';' | b'(' | b'=') => self.declares = false,
-            Kind::Sign(b'{') => self.open.push(std::mem::take(&mut self.declares)),
+            Kind::Word("extern") => self.next.declares = true,
+            Kind::Word("final" | "sealed" | "abstract") => {}
+            Kind::Word("enum") | Kind::Sign(b';' | b'(' | b'=') => self.end(),
+            Kind::Word(word) if self.names => self.next.class = Some(word),
+            // The name goes on behind the second sign of `Till::Drawer`.
+            Kind::Sign(b':') => {
+                let is_second = before.is_some_and(|before| before.end == token.start);
+                self.names = self.next.class.is_some() && is_second && follows(Kind::Sign(b':'));
+            }
+            Kind::Sign(b'<') => self.names = false,
+            Kind::Sign(b'{') => {
+                self.open.push(self.next);
+                self.end();
+            }
             Kind::Sign(b'}') => {
                 self.open.pop();
-                self.declares = false;
+                self.end();
             }
             _ => {}
         }
     }
 
+    fn end(&mut self) {
+        self.next = Scope::default();
+        self.names = false;
+    }
+
     fn holds_declarations(&self) -> bool {
-        self.open.last().is_none_or(|declares| *declares)
+        self.open.last().is_none_or(|scope| scope.declares)
+    }
+
+    /// The name of the class whose members come.
+    fn class(&self) -> Option<&'t str> {
+        self.open.last().and_then(|scope| scope.class)
     }
 }
 
@@ -465,6 +511,7 @@ impl<'t> Scanner<'t> {
         before: Option<Token>,
         token: Token,
         word: &str,
+        class: Option<&str>,
     ) -> Result<usize, usize> {
         let starts = before.is_none_or(|before| {
             matches!(before.kind, Kind::Sign(b';' | b'{' | b'}' | b':'))
@@ -484,11 +531,11 @@ impl<'t> Scanner<'t> {
         let is_statement = match next.map(|next| next.kind) {
             None | Some(Kind::Sign(b'}')) => true,
             Some(_) if !gap.contains('\n') => false,
-            // `RESULT(int)` above `run() const;` and `OPEN(int a)` above
-            // `const {` are parts of a function.
+            // `RESULT(int)` above `run();` is the type of what it returns.
+            Some(Kind::Word(next)) if after.names_function(next, class) => false,
+            // `OPEN(int a)` above `const {` is the head of a function.
             Some(Kind::Word(next)) if takes_arguments => !AFTER_PARAMETERS.contains(&next),
-            // `COIN_TYPE` above `run();` is the type of what it returns. No
-            // type stands so far above.
+            // `COIN_TYPE` above `total;` is its type, unless it stands apart.
             Some(Kind::Word(next)) => {
                 DECLARES.contains(&next) || is_statement_shaped(next) || is_apart(gap)
             }
@@ -500,6 +547,38 @@ impl<'t> Scanner<'t> {
             Ok(end)
         } else {
             Err(after.at)
+        }
+    }
+
+    /// Whether `name`, just read, is that of a function whose type stands
+    /// before it, in `class` if any. A constructor and a conversion have none,
+    /// and `ITEM(` is as a rule another macro.
+    fn names_function<'a>(mut self, mut name: &'a str, mut class: Option<&'a str>) -> bool
+    where
+        't: 'a,
+    {
+        loop {
+            let next = self.next().map(|token| token.kind);
+            if name == "operator" {
+                return matches!(next, Some(Kind::Sign(_) | Kind::Word("new" | "delete")));
+            }
+            match next {
+                Some(Kind::Sign(b'(')) => {
+                    return class != Some(name)
+                        && !is_macro_shaped(name)
+                        && !NO_FUNCTIONS.contains(&name);
+                }
+                // `Till::run(`
+                Some(Kind::Sign(b':')) if self.scopes() => {
+                    self.at += 1;
+                    let Some(Kind::Word(member)) = self.next().map(|token| token.kind) else {
+                        return false;
+                    };
+                    class = Some(name);
+                    name = member;
+                }
+                _ => return false,
+            }
         }
     }
 
@@ -787,6 +866,25 @@ mod tests {
                 "class Till {\n\tTILL_BODY\npublic:\n\tint a;\n};",
                 &["TILL_BODY"],
             ),
+            // No type stands before a constructor, a conversion and what is
+            // no function.
+            (
+                "class Box::Till final : public Box {\n\tFIELD(a)\n\tTill();\n\tFIELD(b)\n\tTill(int c) { }\n\tFIELD(c)\n\t~Till();\n};",
+                &["FIELD(a)", "FIELD(b)", "FIELD(c)"],
+            ),
+            (
+                "template <> struct Till<int> : Box<Coin> {\n\tFIELD(a)\n\tTill();\n};",
+                &["FIELD(a)"],
+            ),
+            (
+                "class Till { class Coin { }; class Lid; Coin a;\n\tFIELD(a)\n\tTill(int b);\n};",
+                &["FIELD(a)"],
+            ),
+            ("FIELD(a)\nTill::Till()\n{\n}", &["FIELD(a)"]),
+            (
+                "struct Till {\n\tFIELD(a)\n\toperator int();\n\tFIELD(b)\n\texplicit(true) Till(int a);\n};",
+                &["FIELD(a)", "FIELD(b)"],
+            ),
             // Code after a type is not in it.
             (
                 "enum Side { L };\nvoid f() { }\nFIELD(a)\nint b;",
@@ -812,6 +910,11 @@ mod tests {
             "struct TILL {\n\tTILL(int a)\n\t\t: b(a) { }\n\tTILL()\n\t\tnoexcept;\n};",
             "class Till {\n\tARGS(Till)\n\t\t: a(1)\n\t{ }\n};",
             // It is the type of what follows, or may be.
+            "class Till : public Box {\n\tRESULT(int)\n\trun();\n\tRESULT(int)\n\tadd(int a) const;\n};",
+            "class Till {\n\tRESULT(int)\n\trun() {\n\t}\n\tRESULT(bool)\n\toperator==(int a);\n};",
+            "RESULT(int)\nrun(int a);\nRESULT(int)\nTill::run(int a)\n{\n}",
+            "class Till { struct Coin { }; RESULT(int)\nCoin(int a); };",
+            "END_ITEMS\n\nrun(int a);",
             "COIN_TYPE\nrun(int a) { }",
             "COIN_TYPE\n// why\nTill::run() { }",
             "BOOL\n\nrun();",
@@ -935,6 +1038,8 @@ mod tests {
             ":\nA_B(",
             ":\nA_B\n\n",
             ";\nA_B(a)\n",
+            ":\nA_B(a)\nx::",
+            "\nA_B\n\nx::A_B::",
             ";\nA_B\n",
             "{\nA_B(",
             "namespace a {\nA_B(:\n",
@@ -1009,6 +1114,15 @@ mod tests {
                     "function Coin:8",
                     "enum Side:10",
                     "field L:10",
+                ],
+            ),
+            (
+                "class Till : public Box\n{\n\tRESULT(int)\n\trun(int a) const;\n\tFIELD(int, b)\n\tTill(int c);\n\tint d;\n};\n",
+                &[
+                    "class Till:1",
+                    "function run:4",
+                    "function Till:6",
+                    "field d:7",
                 ],
             ),
             (
