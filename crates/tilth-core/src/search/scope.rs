@@ -139,6 +139,61 @@ pub(super) fn owner_name(node: tree_sitter::Node, lines: &[&str], lang: Lang) ->
     }
 }
 
+/// A function of a language that can declare one in a file and have its body in
+/// another, as C and C++ do.
+#[derive(Debug, Clone)]
+pub struct Linked {
+    /// The types and modules that hold it, the outermost first.
+    holders: Vec<String>,
+    has_body: bool,
+}
+
+impl Linked {
+    /// The function that `node` defines or declares, if it is one of these.
+    #[must_use]
+    pub fn of(
+        definition: &Definition,
+        node: tree_sitter::Node,
+        lines: &[&str],
+        lang: Lang,
+    ) -> Option<Self> {
+        spec(lang).imports.prototypes?;
+        let has_body = match definition.thing() {
+            Thing::Function | Thing::Constructor => true,
+            Thing::Signature => false,
+            _ => return None,
+        };
+        let around = std::iter::successors(node.parent(), tree_sitter::Node::parent);
+        let around = around.filter_map(|around| owner_name(around, lines, lang));
+        let mut around: Vec<String> = around.collect();
+        around.reverse();
+        around.extend(declarator_scopes(node, lines));
+        let holders = around.iter().flat_map(|name| name.split("::"));
+        Some(Self {
+            holders: holders.map(|name| name.trim().to_owned()).collect(),
+            has_body,
+        })
+    }
+
+    /// Whether it is the body, and no declaration alone.
+    #[must_use]
+    pub const fn has_body(&self) -> bool {
+        self.has_body
+    }
+
+    /// Whether this is the body of `declared`, which has its name: one that no
+    /// type or module holds is of one that none does, and else what holds them
+    /// agrees as far as both say it, since a `using` can leave some out.
+    #[must_use]
+    pub fn is_body_of(&self, declared: &Self) -> bool {
+        let (body, declared) = (&self.holders, &declared.holders);
+        let shared = body.len().min(declared.len());
+        self.has_body
+            && (shared > 0 || body.len() == declared.len())
+            && body[body.len() - shared..] == declared[declared.len() - shared..]
+    }
+}
+
 /// The names of the types and modules around `node`, the nearest first, among
 /// them the type a Go method or a C++ member defined outside its class names.
 pub(super) fn owners_around<'a>(
@@ -635,23 +690,28 @@ pub(super) fn object_set(assignment: tree_sitter::Node, lines: &[&str]) -> Optio
 /// The class a C or C++ function definition names in its declarator, as
 /// `B` in `int B::run()` or `int ns::B::run()`.
 fn declarator_scope(node: tree_sitter::Node, lines: &[&str]) -> Option<String> {
+    declarator_scopes(node, lines).pop()
+}
+
+/// All that such a definition names around it: `ns` and `B`.
+fn declarator_scopes(node: tree_sitter::Node, lines: &[&str]) -> Vec<String> {
+    let mut scopes = Vec::new();
     if node.kind() != "function_definition" {
-        return None;
+        return scopes;
     }
     let mut declarator = node.child_by_field_name("declarator");
     while let Some(d) = declarator {
         if d.kind() == "qualified_identifier" {
-            let mut qualified = d;
-            while let Some(inner) = qualified
-                .child_by_field_name("name")
-                .filter(|n| n.kind() == "qualified_identifier")
-            {
-                qualified = inner;
-            }
-            return base_type_name(qualified.child_by_field_name("scope")?, lines);
+            let qualified = std::iter::successors(Some(d), |d| {
+                d.child_by_field_name("name")
+                    .filter(|n| n.kind() == "qualified_identifier")
+            });
+            let named = qualified.filter_map(|d| d.child_by_field_name("scope"));
+            scopes.extend(named.filter_map(|scope| base_type_name(scope, lines)));
+            return scopes;
         }
         if !d.kind().ends_with("declarator") {
-            return None;
+            return scopes;
         }
         // A reference declarator (`const T& B::name()`) holds its inner
         // declarator as an unnamed child, not in a `declarator` field.
@@ -661,7 +721,7 @@ fn declarator_scope(node: tree_sitter::Node, lines: &[&str]) -> Option<String> {
                 .find(|c| c.kind().ends_with("declarator") || c.kind() == "qualified_identifier")
         });
     }
-    None
+    scopes
 }
 
 /// The bare name of a type node: `Wrap` for `Wrap<T>`, `Foo` for

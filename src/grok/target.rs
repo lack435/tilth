@@ -15,6 +15,7 @@ use tilth_core::{
 use super::answer::ResolvedTarget;
 use crate::config::Config;
 use crate::error::{Error, QueryFault, path_error};
+use crate::types::Hit;
 
 /// A target and the file it stands in, read and parsed once for the whole
 /// grok.
@@ -69,7 +70,8 @@ pub(super) fn resolve(spec: &str, walk: Walk<'_>, config: &Config) -> Result<Res
     }
 }
 
-/// Resolve a symbol target to its top-ranked definition. A qualified target
+/// Resolve a symbol target to its top-ranked definition, or to the body of the
+/// function that only declares, wherever the body ranks. A qualified target
 /// (`Type::method`, `Type.method`) resolves among the definitions its owner
 /// holds. When the owner holds none, the error lists the definitions of the
 /// name there are, so the next call can name one, and the files that hold
@@ -79,12 +81,16 @@ pub(super) fn resolve_by_name(
     walk: Walk<'_>,
     config: &Config,
 ) -> Result<Resolved, Error> {
-    // Only the top-ranked definition is used, so the short match list is
-    // enough; the count of the others comes from the exact total. Grok's own
-    // caps come from `GrokCaps`.
-    let result = crate::search::symbol::search(name, walk, None, false)?;
-    let mut definitions = result.matches.iter();
-    let Some((top, range)) = definitions.find_map(|m| Some((m, m.range()?))) else {
+    let result = crate::search::symbol::definitions(name, walk)?;
+    let top = result.matches.first().map(|top| {
+        let declared = top.linked().filter(|top| !top.has_body());
+        let body = declared.and_then(|declared| {
+            let is_body = |m: &&Hit| m.linked().is_some_and(|m| m.is_body_of(declared));
+            result.matches.iter().find(is_body)
+        });
+        body.unwrap_or(top)
+    });
+    let Some((top, range)) = top.and_then(|top| Some((top, top.range()?))) else {
         let suggestion = (!result.other_owners.is_empty())
             .then(|| crate::search::owner_candidates(name, &result.other_owners, walk.scope));
         return Err(if result.skipped.is_empty() && !result.skipped.ignored {
