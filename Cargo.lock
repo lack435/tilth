@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "tilth"
-version = "0.18.0-lack.2"
+version = "0.18.0-lack.3"
 dependencies = [
  "clap",
  "clap_complete",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "tilth-core"
-version = "0.18.0-lack.2"
+version = "0.18.0-lack.3"
 dependencies = [
  "aho-corasick",
  "dashmap",
