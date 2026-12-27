@@ -20,6 +20,7 @@ CHECKS = {
     "docs": ["cargo", "doc", "--workspace", "--no-deps", "--locked"],
     "size self-test": [sys.executable, "scripts/check/size.py", "--self-test"],
     "accuracy script tests": [sys.executable, "-m", "unittest", "discover", "-s", "benchmark", "-p", "test_*.py"],
+    "release script tests": [sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"],
     # Uses target/debug/tilth, which the build step brings up to date.
     "definition accuracy": [sys.executable, "benchmark/accuracy/accuracy.py", "fixture", "--check"],
 }

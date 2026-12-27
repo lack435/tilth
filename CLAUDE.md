@@ -28,7 +28,7 @@ A Cargo workspace of two crates. `crates/tilth-core` is the parsing substrate as
 | `npm/` | The npm wrapper: its postinstall downloads the binary, `run.js` starts it. |
 | `garden.json` | What tilth is to the tools that install it beside others. `tests/mcp/garden.rs` holds it to the code; the release archives carry it and `skills/SKILL.md`. |
 | `benchmark/accuracy/` | How often search and grok find a definition, on labelled files and on real trees. |
-| `tools/` | The local gate, and the cross-model review. |
+| `tools/` | The local gate, the steps of a release, and the cross-model review. |
 | `scripts/fixtures/` | `setup_repos.py` clones four real repositories at pinned commits, for the examples in the README and the checks below. |
 
 Every module opens with a `//!` heading that says what it is for, and that is the one place it is said. To see them all:
@@ -142,7 +142,9 @@ The toolchain is pinned in `rust-toolchain.toml`. Clippy's lints change between 
 
 ## Version bumps
 
-`tilth` and `tilth-core` share one version. Update it in `Cargo.toml` (the package version and both `tilth-core` dependency lines, which pin it exactly with `=`), `crates/tilth-core/Cargo.toml`, `npm/package.json` and `garden.json`, then both lockfiles (`cargo update --workspace`, and `cargo update -p tilth -p tilth-core --manifest-path fuzz/Cargo.toml`). The fork's versions are upstream's with a suffix, `0.18.0-lack.1`, and rise only at a release. Tag with `v<version>` on `main`. `release.yml` refuses a tag that any of these disagree with, and publishes `tilth-core` to crates.io before `tilth`, because the binary depends on it by version.
+`py -3 tools/release.py prepare VERSION` does all of this in the fork and opens the pull request. Once that is reviewed and merged and `main` is green, `publish VERSION` tags it, waits for the build and checks the Windows download. Whether to release is the user's decision, so ask before `prepare`.
+
+`tilth` and `tilth-core` share one version. It is in `Cargo.toml` (the package version and both `tilth-core` dependency lines, which pin it exactly with `=`), `crates/tilth-core/Cargo.toml`, `npm/package.json` and `garden.json`, and both lockfiles. The fork's versions are upstream's with a suffix, `0.18.0-lack.1`, and rise only at a release. Tag with `v<version>` on `main`. `release.yml` refuses a tag that any of these disagree with, and publishes `tilth-core` to crates.io before `tilth`, because the binary depends on it by version.
 
 Upstream's releases publish **two npm names** from the same `npm/` wrapper: the canonical unscoped `tilth` and the org anchor `@plotplot/tilth` (the `publish-npm` job renames the artifact and republishes with `--access public`). Both names have an OIDC trusted publisher on npmjs.com (`jahala/tilth` + `release.yml`), so releases need no token. `@plotplot/tilth` was bootstrapped with a one-time manual publish — npm cannot configure trusted publishing for a package that does not exist yet.
 
