@@ -560,7 +560,10 @@ impl<'t> Scanner<'t> {
         loop {
             let next = self.next().map(|token| token.kind);
             if name == "operator" {
-                return matches!(next, Some(Kind::Sign(_) | Kind::Word("new" | "delete")));
+                return matches!(
+                    next,
+                    Some(Kind::Sign(_) | Kind::Word("new" | "delete" | "co_await"))
+                );
             }
             match next {
                 Some(Kind::Sign(b'(')) => {
@@ -912,6 +915,7 @@ mod tests {
             // It is the type of what follows, or may be.
             "class Till : public Box {\n\tRESULT(int)\n\trun();\n\tRESULT(int)\n\tadd(int a) const;\n};",
             "class Till {\n\tRESULT(int)\n\trun() {\n\t}\n\tRESULT(bool)\n\toperator==(int a);\n};",
+            "class Till {\n\tRESULT(int)\n\toperator co_await() const;\n};",
             "RESULT(int)\nrun(int a);\nRESULT(int)\nTill::run(int a)\n{\n}",
             "class Till { struct Coin { }; RESULT(int)\nCoin(int a); };",
             "END_ITEMS\n\nrun(int a);",
