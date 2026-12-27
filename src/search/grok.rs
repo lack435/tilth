@@ -1625,7 +1625,7 @@ pub fn target() {
         let bloom = BloomFilterCache::default();
         let session = crate::session::Session::default();
         let result = grok("target", tmp.path(), &bloom, &session, GrokCaps::default()).unwrap();
-        let rendered = format_grok(&result);
+        let rendered = format_grok(&result).replace('\\', "/");
 
         assert!(
             rendered.starts_with("# grok: target [src/lib.rs:"),
@@ -1916,7 +1916,7 @@ pub fn caller_b() { target(); }
         let bloom = BloomFilterCache::default();
         let session = crate::session::Session::default();
         let result = grok("target", tmp.path(), &bloom, &session, GrokCaps::default()).unwrap();
-        let rendered = format_grok(&result);
+        let rendered = format_grok(&result).replace('\\', "/");
 
         // File header appears once, then per-site lines are indented.
         let callers_block = rendered
@@ -1962,7 +1962,7 @@ pub fn target_fn() {
             GrokCaps::default(),
         )
         .unwrap();
-        let rendered = format_grok(&result);
+        let rendered = format_grok(&result).replace('\\', "/");
 
         let callees_block = rendered
             .split("## callees")
