@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "cross-review": {
+      "type": "stdio",
+      "command": "cmd",
+      "args": [
+        "/c", "tools\\cross-review\\cross-review.exe",
+        "--reviewer", "codex",
+        "--level", "default:gpt-6-luna:xhigh",
+        "--codex-profile", "tilth",
+        "--codex-fast-mode",
+        "--review-preamble-file", "tools/cross-review/review-preamble.md",
+        "--timeout-seconds", "1800",
+        "--on-converged", "py",
+        "--on-converged-arg", "-3",
+        "--on-converged-arg", "tools/cross-review/post_status.py"
+      ],
+      "timeout": 2400000
+    }
+  }
+}
