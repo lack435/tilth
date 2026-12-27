@@ -527,19 +527,10 @@ fn has_cpp_syntax(src: &str) -> bool {
             "struct" | "enum" => {
                 let mut head = head_after(&toks[i + 1..]);
                 let mut after_name = head.by_ref().skip_while(|t| matches!(t, Ident(_)));
-                let mut last = None;
                 after_name.next() == Some(Punct(b':'))
                     && matches!(at(i + 1), Some(Ident(_)))
                     && matches!(after_name.next(), Some(Ident(_)))
-                    && match after_name.find(|t| {
-                        last = Some(*t);
-                        matches!(t, Punct(b'{' | b';'))
-                    }) {
-                        // `box<struct lid>`: the head stops at the inner word,
-                        // which C has behind neither sign.
-                        None => matches!(last, Some(Punct(b'<' | b','))),
-                        end => end == Some(Punct(b'{')),
-                    }
+                    && after_name.find(|t| matches!(t, Punct(b'{' | b';'))) == Some(Punct(b'{'))
             }
             "virtual" | "explicit" | "friend" => line_start && matches!(at(i + 1), Some(Ident(_))),
             "using" => {
@@ -581,7 +572,8 @@ fn has_cpp_syntax(src: &str) -> bool {
 }
 
 /// The tokens of `toks`, which follow the `struct` or the like of a type, up
-/// to the next such word.
+/// to the next such word. So `struct a : box<struct b> {` alone does not show
+/// C++; following it would read a malformed text again and again.
 fn head_after<'s>(toks: &[(Token<'s>, bool)]) -> impl Iterator<Item = Token<'s>> {
     let toks = toks.iter().map(|t| t.0);
     let read = toks.inspect(|_| work::add(1));
@@ -669,8 +661,6 @@ mod tests {
             "struct crate : box { };\n",
             "struct crate final\n  : public box\n{\n};\n",
             "struct CORE_API crate : ns::box<int> { };\n",
-            "struct crate : box<struct lid> { };\n",
-            "struct crate : ns::box<int, struct lid> { };\n",
             "enum class side { L, R };\n",
             "enum side : uint8 { L, R };\n",
             "struct crate {\n  virtual void open();\n};\n",
