@@ -2520,6 +2520,8 @@ fn a_list_of_names_finds_for_each_what_a_search_for_it_alone_does() {
         ("all.cpp", all.to_owned()),
         ("one.cpp", "void f() { Loose(); }\n".repeat(30)),
         ("none.cpp", "int x;\n".to_owned()),
+        // So the context is in a package, which the names ask about together.
+        ("Cargo.toml", String::new()),
         ("sides.rs", sides.to_owned()),
         ("notes.md", "# Batch\n\nLoose\n\n## Run Loose\n".to_owned()),
         ("app.min.js", "function Loose(){}\n".to_owned()),

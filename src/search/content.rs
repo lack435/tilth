@@ -8,7 +8,7 @@ use std::path::Path;
 use super::{file_metadata, match_cap};
 
 use crate::error::{Error, QueryFault};
-use crate::search::rank::{Best, Ranking};
+use crate::search::rank::{Best, Near, Ranking};
 use crate::types::{FacetTotals, FileMatches, Hit, HitKind, SearchResult, Skipped, UsagesAre};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -92,7 +92,8 @@ fn search_capped(
     let matcher = matcher(case)?;
 
     let now = std::time::SystemTime::now();
-    let ranking = Ranking::new(pattern, walk.scope, context, now);
+    let near = Near::to(context);
+    let ranking = Ranking::new(pattern, walk.scope, &near, now);
     let best = Best::new(ranking, max_matches);
     // Each file offers only its own first `per_file_cap`. The first
     // `max_matches` of all are among them, since both follow one total

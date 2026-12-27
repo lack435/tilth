@@ -93,6 +93,44 @@ impl Stratum {
 /// first.
 type Key = (Stratum, bool, Reverse<i32>);
 
+/// The file the caller works in: hits near it rank higher. The searches of one
+/// walk share it, and what it has learned of the tree.
+pub(crate) struct Near<'a> {
+    /// Its directory.
+    parent: Option<&'a Path>,
+    /// Its package root.
+    pkg_root: Option<PathBuf>,
+    /// Whether each directory asked for is in that package: it takes a walk up
+    /// the tree to say.
+    in_pkg: Mutex<HashMap<PathBuf, bool>>,
+}
+
+impl<'a> Near<'a> {
+    pub(crate) fn to(context: Option<&'a Path>) -> Self {
+        let pkg_root = context.and_then(tilth_core::program::lang::package_root);
+        Self {
+            parent: context.and_then(Path::parent),
+            pkg_root: pkg_root.map(Path::to_path_buf),
+            in_pkg: Mutex::default(),
+        }
+    }
+
+    /// Whether `dir` has the file's package root.
+    fn is_in_pkg(&self, dir: &Path) -> bool {
+        let Some(root) = &self.pkg_root else {
+            return false;
+        };
+        let known = || self.in_pkg.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&is_in) = known().get(dir) {
+            return is_in;
+        }
+        // Read without the lock: other threads rank meanwhile.
+        let is_in = tilth_core::program::lang::package_root(dir) == Some(root);
+        known().insert(dir.to_path_buf(), is_in);
+        is_in
+    }
+}
+
 /// The order of one search's hits: by [`Stratum`], those in the query's own
 /// letter case first, then by score (highest first), ties by path then line.
 /// It is total, so a hit among the first `k` of a search is among the first `k`
@@ -103,13 +141,7 @@ pub(crate) struct Ranking<'a> {
     query: &'a str,
     scope: &'a Path,
     tests_wanted: bool,
-    /// The directory of the file the caller works in: hits near it rank higher.
-    ctx_parent: Option<&'a Path>,
-    /// The package root of that file.
-    ctx_pkg_root: Option<PathBuf>,
-    /// Whether each directory asked for is in that package: it takes a walk up
-    /// the tree to say.
-    in_ctx_pkg: Mutex<HashMap<PathBuf, bool>>,
+    near: &'a Near<'a>,
     now: SystemTime,
 }
 
@@ -117,17 +149,14 @@ impl<'a> Ranking<'a> {
     pub(crate) fn new(
         query: &'a str,
         scope: &'a Path,
-        context: Option<&'a Path>,
+        near: &'a Near<'a>,
         now: SystemTime,
     ) -> Self {
-        let ctx_pkg_root = context.and_then(tilth_core::program::lang::package_root);
         Self {
             query,
             scope,
             tests_wanted: asks_for_tests(query),
-            ctx_parent: context.and_then(Path::parent),
-            ctx_pkg_root: ctx_pkg_root.map(Path::to_path_buf),
-            in_ctx_pkg: Mutex::default(),
+            near,
             now,
         }
     }
@@ -249,7 +278,7 @@ impl Ranking<'_> {
         let mut score = 0;
 
         // Same directory as context file
-        if let Some(cp) = self.ctx_parent {
+        if let Some(cp) = self.near.parent {
             let match_parent = match_path.parent().unwrap_or(match_path);
             let scope = self.scope;
             if match_parent == cp {
@@ -261,31 +290,12 @@ impl Ranking<'_> {
 
         if match_path
             .parent()
-            .is_some_and(|dir| self.is_in_ctx_pkg(dir))
+            .is_some_and(|dir| self.near.is_in_pkg(dir))
         {
             score += 75;
         }
 
         score
-    }
-
-    /// Whether `dir` has the package root of the context file.
-    fn is_in_ctx_pkg(&self, dir: &Path) -> bool {
-        let Some(root) = &self.ctx_pkg_root else {
-            return false;
-        };
-        let known = || {
-            self.in_ctx_pkg
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        if let Some(&is_in) = known().get(dir) {
-            return is_in;
-        }
-        // Read without the lock: other threads rank meanwhile.
-        let is_in = tilth_core::program::lang::package_root(dir) == Some(root);
-        known().insert(dir.to_path_buf(), is_in);
-        is_in
     }
 }
 
@@ -552,7 +562,7 @@ fn recency(mtime: SystemTime, now: SystemTime) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Best, Holds, Place, Ranking, asks_for_tests};
+    use super::{Best, Holds, Near, Place, Ranking, asks_for_tests};
     use crate::folders;
     use crate::types::{Hit, HitKind};
     use std::path::Path;
@@ -580,7 +590,7 @@ mod tests {
         context: Option<&Path>,
         now: SystemTime,
     ) {
-        Ranking::new(query, scope, context, now).sort(matches);
+        Ranking::new(query, scope, &Near::to(context), now).sort(matches);
     }
 
     #[test]
@@ -930,7 +940,7 @@ mod tests {
             let hit = make_match(&format!("{scope}/a.rs"), "run()", None);
             let now = SystemTime::now();
             let scope = Path::new(scope);
-            Ranking::new(query, scope, None, now).score(&hit)
+            Ranking::new(query, scope, &Near::to(None), now).score(&hit)
                 - Place::of(&hit.path, scope).penalty(false)
         };
         let mut changed = Vec::new();
@@ -1104,7 +1114,8 @@ mod tests {
         };
 
         let mut bounded = build();
-        let ranking = Ranking::new("handleAuth", &scope, None, SystemTime::now());
+        let near = Near::to(None);
+        let ranking = Ranking::new("handleAuth", &scope, &near, SystemTime::now());
         ranking.retain_top_k(&mut bounded, 4);
 
         let mut sorted = build();
@@ -1162,7 +1173,8 @@ mod tests {
             hits.map(|m| (m.path.clone(), m.line, m.text.clone()))
                 .collect()
         };
-        let ranking = || Ranking::new("handleAuth", &scope, None, now);
+        let near = Near::to(None);
+        let ranking = || Ranking::new("handleAuth", &scope, &near, now);
         let mut all: Vec<Hit> = (0..40).flat_map(file).collect();
         ranking().sort(&mut all);
         for most in [0, 1, 3, 10, 159, 160, 500, usize::MAX] {

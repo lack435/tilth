@@ -20,7 +20,7 @@ use tilth_core::{FileType, LineRange, UnreadSide, Walk};
 use self::definitions::{FileDefs, Wanted, definitions_in};
 use super::{file_metadata, match_cap};
 use crate::error::{Error, QueryFault};
-use crate::search::rank::{Best, Ranking};
+use crate::search::rank::{Best, Near, Ranking};
 use crate::types::{FileMatches, Hit, HitKind, OtherOwner, SearchResult, Skip, Skipped, UsagesAre};
 
 /// Symbol search: find definitions via tree-sitter and usages via ripgrep in
@@ -104,9 +104,10 @@ fn search_each_capped(
     keep: usize,
 ) -> Result<Vec<SearchResult>, Error> {
     let now = SystemTime::now();
+    let near = Near::to(context);
     let asked = queries.iter().map(|query| {
         let (owner, name) = split_qualified(query);
-        let ranking = Ranking::new(name, walk.scope, context, now);
+        let ranking = Ranking::new(name, walk.scope, &near, now);
         Ok(Asked {
             wanted: Wanted { query, name, owner },
             usage: word_matcher(query, query)?,
