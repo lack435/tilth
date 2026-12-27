@@ -47,6 +47,8 @@ pub(super) enum OtherReading {
         /// Where none has it, a file beside it with a close name.
         similar: Option<String>,
     },
+    /// Several patterns with commas between them, which are one pattern.
+    ListOfPatterns,
 }
 
 /// What a query may have meant.

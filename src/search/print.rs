@@ -122,6 +122,12 @@ fn other_reading(out: &mut String, other: &OtherReading, scope: &Path) {
             matches,
             door,
         } => (reading, query, *matches, door),
+        OtherReading::ListOfPatterns => {
+            out.push_str(
+                "\n\n> A comma is part of a regex. To find any of several, join them with `|`.",
+            );
+            return;
+        }
     };
     let (read, kind, meant) = match reading {
         Reading::Pattern => ("literal text", "regex", "a pattern"),

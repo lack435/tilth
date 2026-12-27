@@ -404,7 +404,8 @@ fn near(words: &[&str]) -> String {
 }
 
 /// Another way to read a query that `found` nothing: as a search that finds
-/// something, else as the path of a file that is not there.
+/// something, else as the path of a file that is not there, or as a list of
+/// patterns.
 fn other_reading(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading> {
     if found.total_found > 0 {
         return None;
@@ -419,6 +420,9 @@ fn other_reading(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading
                 named,
                 similar: similar.flatten(),
             })
+        }
+        Find::Regex(ref pattern) => {
+            shape::lists_patterns(pattern).then_some(OtherReading::ListOfPatterns)
         }
         _ => None,
     })
