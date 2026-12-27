@@ -89,9 +89,18 @@ fn search_definition() -> Value {
                     "type": "string",
                     "description": "Absolute project root; anchors relative paths and scopes. Required with any relative path/scope."
                 },
+                "ref": ref_property(),
                 "gitignore": gitignore_property()
             }
         }
+    })
+}
+
+/// `ref`, for the tools that read a commit.
+fn ref_property() -> Value {
+    serde_json::json!({
+        "type": "string",
+        "description": "Answer from this git branch, tag or commit, not the files on disk."
     })
 }
 
@@ -155,7 +164,8 @@ fn read_definition(edit_mode: bool) -> Value {
                 "root": {
                     "type": "string",
                     "description": "Absolute project root; anchors relative paths and scopes. Required with any relative path/scope."
-                }
+                },
+                "ref": ref_property()
             }
         }
     })
@@ -193,6 +203,7 @@ fn list_definition() -> Value {
                     "type": "string",
                     "description": "Absolute project root; anchors relative paths and scopes. Required with any relative path/scope."
                 },
+                "ref": ref_property(),
                 "gitignore": gitignore_property()
             }
         }

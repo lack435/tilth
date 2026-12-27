@@ -13,7 +13,7 @@ use tilth_core::{FileType, LineRange, Unit};
 /// What a read found, before it is printed, with the budget it is cut to.
 pub(crate) enum Answer<'r> {
     One {
-        file: FileAnswer,
+        file: Box<FileAnswer>,
         /// The local imports the "Related:" hint names, in import order;
         /// none where the read asks for no hint, or the budget leaves it no
         /// room.
@@ -54,6 +54,9 @@ pub(super) struct Head {
     pub bytes: u64,
     pub lines: u32,
     pub lossy: bool,
+    /// The commit the file is of, `ref main @ 1a2b3c4d`; `None` for a file on
+    /// disk.
+    pub commit: Option<Box<str>>,
 }
 
 /// What a read holds of one file, so it can print without reading it again.
@@ -157,6 +160,7 @@ pub(super) fn answered(path: &Path, bytes: u64, lines: u32, body: Body) -> FileA
         bytes,
         lines,
         lossy: false,
+        commit: None,
     };
     FileAnswer { head, body }
 }

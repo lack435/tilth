@@ -188,7 +188,7 @@ fn wait_until(mut child: Child, deadline: Instant) -> io::Result<Option<Output>>
 
 /// Kill `child` and reap it. Kill fails only if it exited in the meantime,
 /// and the wait then just reaps it, so neither result changes the outcome.
-fn stop(child: &mut Child) {
+pub(crate) fn stop(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }

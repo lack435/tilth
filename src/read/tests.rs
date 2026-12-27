@@ -24,7 +24,11 @@ pub(crate) fn read_whole(
         related: Related::Off,
     };
     let path = path.to_path_buf();
-    read(&Request::One { path, show, budget }, cache)
+    read(
+        &Request::One { path, show, budget },
+        crate::files::Store::Disk,
+        cache,
+    )
 }
 
 /// `answer`, made for a budget that cuts it, as it prints in `limit`.
@@ -53,6 +57,7 @@ pub(super) fn read_section(
             show,
             budget: None,
         },
+        crate::files::Store::Disk,
         cache,
     )
 }
@@ -75,7 +80,11 @@ pub(super) fn read_ranges_with_budget(
     };
     let path = path.to_path_buf();
     let budget = Some(budget);
-    read(&Request::One { path, show, budget }, &OutlineCache::new())
+    read(
+        &Request::One { path, show, budget },
+        crate::files::Store::Disk,
+        &OutlineCache::new(),
+    )
 }
 
 /// The full-read cap a run gets by default.
@@ -96,7 +105,7 @@ fn a_batch_past_its_deadline_names_the_files_left() {
         deadline: Instant::now().checked_sub(std::time::Duration::from_secs(1)),
     };
     assert_eq!(
-        read(&request, &OutlineCache::new()).unwrap(),
+        read(&request, crate::files::Store::Disk, &OutlineCache::new()).unwrap(),
         format!(
             "... truncated: 2 files left out. The time for one batch (TILTH_BATCH_TIMEOUT) ran \
              out; read on with paths [\"{0}\", \"{0}\"].",
@@ -120,7 +129,7 @@ fn a_stopped_batch_names_the_files_left_in_any_budget() {
         budget: Some(1),
         deadline: None,
     };
-    let mut answer = answer(&request, &OutlineCache::new()).unwrap();
+    let mut answer = answer(&request, crate::files::Store::Disk, &OutlineCache::new()).unwrap();
     if let Answer::Batch { batch, .. } = &mut answer {
         batch.unread = ["c.rs", "d.rs"].map(PathBuf::from).into();
     }
@@ -527,7 +536,7 @@ fn a_file_without_an_outline_is_shown_whole_or_as_its_start() {
         budget,
         deadline: None,
     };
-    let batch = read(&batch, &cache).unwrap();
+    let batch = read(&batch, crate::files::Store::Disk, &cache).unwrap();
     let of = format!(
         " lines of {} left out",
         tilth_core::program::shown::path(&path)
@@ -775,7 +784,7 @@ fn at_every_budget_an_outline_ends_with_its_closing_line() {
         let show = Show::View { view, related };
         let budget = Some(1);
         let request = Request::One { path, show, budget };
-        let mut answer = answer(&request, &cache).unwrap();
+        let mut answer = answer(&request, crate::files::Store::Disk, &cache).unwrap();
         let whole = print_within(&mut answer, None);
         let head = 1 + usize::from(whole.contains("> **full read skipped**"));
         let mut before = Vec::new();

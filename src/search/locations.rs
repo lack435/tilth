@@ -130,6 +130,7 @@ mod tests {
     fn searched(find: Find<'_>, budget: u64) -> String {
         let dir = tree();
         let query = Query {
+            files: crate::files::Store::Disk,
             find,
             door: crate::search::Door::Mcp,
             walk: Walk::new(dir.path(), WalkConfig::default()),

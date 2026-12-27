@@ -18,6 +18,8 @@ use rayon::prelude::*;
 
 use self::names::Defines;
 use crate::error::Error;
+use crate::files::{Place, Store};
+use crate::revision::{Snapshot, within};
 use tilth_core::Walk;
 use tilth_core::program::walk::{ParallelWalk, walk_builder};
 
@@ -33,6 +35,8 @@ pub(crate) struct Request<'a> {
     pub ask: Ask<'a>,
     /// The scope to list, as the door resolved it.
     pub walk: Walk<'a>,
+    /// Where the files are. Only a tree lists those of a commit.
+    pub files: Store<'a>,
 }
 
 /// What a request lists, and how it is shown.
@@ -61,6 +65,8 @@ pub(crate) enum Ask<'a> {
 /// The tree's answer: every matched file, and every folder on the way to
 /// one.
 struct Tree {
+    /// The lines the answer opens with.
+    head: String,
     /// The scope.
     root: Folder,
     /// What lies one step below the root, then two, and so on.
@@ -130,14 +136,17 @@ struct Preview {
 
 /// The text that answers `request`.
 pub(crate) fn list(request: Request<'_>) -> Result<String, Error> {
+    let place = Place {
+        walk: request.walk,
+        files: request.files,
+    };
     match request.ask {
         Ask::Tree {
             patterns,
             depth,
             budget,
         } => {
-            let (mut tree, unopened) =
-                tree(request.walk, depth, Some(&patterns), |_| Defines::default())?;
+            let (mut tree, unopened) = tree(place, depth, Some(&patterns), |_| Defines::default())?;
             tree.cut = depth.filter(|_| unopened > 0).map(|depth| Cut {
                 depth,
                 folders: unopened,
@@ -145,7 +154,7 @@ pub(crate) fn list(request: Request<'_>) -> Result<String, Error> {
             Ok(fit::tree(&tree, budget))
         }
         Ask::Map { budget } => {
-            let (tree, _) = tree(request.walk, Some(MAP_DEPTH), None, names::read)?;
+            let (tree, _) = tree(place, Some(MAP_DEPTH), None, names::read)?;
             Ok(fit::tree(&tree, budget))
         }
         Ask::Files {
@@ -165,26 +174,35 @@ pub(crate) fn list(request: Request<'_>) -> Result<String, Error> {
 /// The tree of what [`found`] finds, each file with what `defines` says of
 /// it, and how many folders `depth` kept the walk out of.
 fn tree(
-    walk: Walk<'_>,
+    place: Place<'_>,
     depth: Option<usize>,
     patterns: Option<&[GlobMatcher]>,
     defines: impl Fn(&Path) -> Defines + Sync,
 ) -> Result<(Tree, usize), Error> {
+    let walk = place.walk;
     let unopened = AtomicUsize::new(0);
-    let (matched, extensions) = found(walk, depth, patterns, &unopened)?;
+    let (matched, extensions) = match place.files {
+        Store::Disk => {
+            let (matched, extensions) = found(walk, depth, patterns, &unopened)?;
+            let sized = matched.into_par_iter().map(|entry| {
+                let bytes = entry.metadata().map_or(0, |m| m.len());
+                (entry.into_path(), bytes)
+            });
+            (sized.collect(), extensions)
+        }
+        Store::At(snapshot) => found_at(snapshot, walk, depth, patterns, &unopened)?,
+    };
     let files: Vec<_> = matched
         .par_iter()
-        .map(|entry| {
-            let path = entry.path();
-            Listed {
-                path: path.strip_prefix(walk.scope).unwrap_or(path),
-                bytes: entry.metadata().map_or(0, |m| m.len()),
-                defines: defines(path),
-            }
+        .map(|(path, bytes)| Listed {
+            path: path.strip_prefix(walk.scope).unwrap_or(path),
+            bytes: *bytes,
+            defines: defines(path),
         })
         .collect();
     let name = walk.scope.file_name().unwrap_or_else(|| OsStr::new("."));
     let tree = Tree {
+        head: place.files.head(),
         ignored: walk.config.has_skipped(),
         ..Tree::new(name, &files, extensions)
     };
@@ -215,6 +233,7 @@ impl Tree {
             levels.push(Level { folders, files });
         }
         Self {
+            head: String::new(),
             root,
             levels,
             extensions,
@@ -313,12 +332,8 @@ fn found(
         let mut extensions = HashSet::new();
         move |path: &Path| {
             let extension = path.extension().and_then(OsStr::to_str);
-            let name = path.file_name().and_then(OsStr::to_str).unwrap_or("");
-            let rel = path.strip_prefix(walk.scope).unwrap_or(path);
             let seen = Seen {
-                is_match: patterns.is_none_or(|patterns| {
-                    patterns.iter().any(|p| p.is_match(name) || p.is_match(rel))
-                }),
+                is_match: is_match(path, walk.scope, patterns),
                 // Each thread names an extension once.
                 new_extension: extension
                     .filter(|&ext| !extensions.contains(ext))
@@ -338,6 +353,42 @@ fn found(
         }
     }
     Ok((matched, extensions.into_iter().collect()))
+}
+
+/// Whether the name of the file at `path`, or its path below `scope`, matches
+/// one of `patterns`, or there are none to match.
+fn is_match(path: &Path, scope: &Path, patterns: Option<&[GlobMatcher]>) -> bool {
+    let name = path.file_name().and_then(OsStr::to_str).unwrap_or("");
+    let rel = path.strip_prefix(scope).unwrap_or(path);
+    patterns.is_none_or(|patterns| patterns.iter().any(|p| p.is_match(name) || p.is_match(rel)))
+}
+
+/// Files, each with its size.
+type Sized = Vec<(PathBuf, u64)>;
+
+/// [`found`] for the files of a commit, each with its size.
+fn found_at(
+    snapshot: &Snapshot,
+    walk: Walk<'_>,
+    depth: Option<usize>,
+    patterns: Option<&[GlobMatcher]>,
+    unopened: &AtomicUsize,
+) -> Result<(Sized, Vec<String>), Error> {
+    let (files, folders) = within(snapshot.files(), walk.scope, depth);
+    unopened.store(folders, Relaxed);
+    let extensions: BTreeSet<&str> = files
+        .iter()
+        .filter_map(|file| file.path.extension().and_then(OsStr::to_str))
+        .collect();
+    let extensions = extensions.into_iter().map(str::to_owned).collect();
+    let mut matched = files;
+    matched.retain(|file| is_match(&file.path, walk.scope, patterns));
+    let sizes = snapshot.sizes(&matched)?;
+    let sized = matched.into_iter().map(|file| {
+        let bytes = sizes.get(&file.id).copied().unwrap_or(0);
+        (file.path.clone(), bytes)
+    });
+    Ok((sized.collect(), extensions))
 }
 
 /// What the walk sees of one file.
@@ -382,6 +433,7 @@ pub(super) mod tests {
 
     fn flat(scope: &Path, pattern: &str) -> String {
         let request = Request {
+            files: crate::files::Store::Disk,
             ask: Ask::Files {
                 pattern: matcher(pattern),
                 budget: DEFAULT_BUDGET,
@@ -422,6 +474,7 @@ pub(super) mod tests {
     fn a_cut_tree_names_every_folder_before_it_opens_one() {
         let tmp = three_folders();
         let request = Request {
+            files: crate::files::Store::Disk,
             ask: Ask::Tree {
                 patterns: vec![matcher("*.rs")],
                 depth: None,
@@ -446,6 +499,7 @@ pub(super) mod tests {
     fn a_cut_flat_list_counts_the_files_it_shows_and_the_rest() {
         let tmp = three_folders();
         let request = Request {
+            files: crate::files::Store::Disk,
             ask: Ask::Files {
                 pattern: matcher("*.rs"),
                 budget: 120,
@@ -555,7 +609,7 @@ pub(super) mod tests {
         let walk = Walk::new(&root, WalkConfig::default());
         let all = matcher("*");
 
-        let (tree, _) = tree(walk, None, None, names::read).unwrap();
+        let (tree, _) = tree(walk.into(), None, None, names::read).unwrap();
         let files = files(walk, &all).unwrap();
         let printed = || {
             (
@@ -580,7 +634,12 @@ pub(super) mod tests {
             budget: DEFAULT_BUDGET,
         };
         let walk = Walk::new(tmp.path(), WalkConfig::default());
-        let out = list(Request { ask, walk }).unwrap();
+        let out = list(Request {
+            files: crate::files::Store::Disk,
+            ask,
+            walk,
+        })
+        .unwrap();
         let line = "   shared, ours   \
                     (1 side of a merge conflict holds more names and was not read: 7-8)\n";
         assert!(out.contains(line), "{out}");

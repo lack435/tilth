@@ -111,7 +111,12 @@ impl File {
     fn read(&self, show: Show, budget: u64) -> String {
         let path = self.path.clone();
         let budget = Some(budget);
-        read(&Request::One { path, show, budget }, &self.cache).unwrap()
+        read(
+            &Request::One { path, show, budget },
+            crate::files::Store::Disk,
+            &self.cache,
+        )
+        .unwrap()
     }
 
     /// The lines of the file that `ask` asks for, in order.
@@ -383,7 +388,7 @@ fn a_hint_never_takes_the_room_of_a_line() {
         let path = path.clone();
         let show = Show::View { view, related };
         let request = Request::One { path, show, budget };
-        let answer = answer(&request, &OutlineCache::new()).unwrap();
+        let answer = answer(&request, crate::files::Store::Disk, &OutlineCache::new()).unwrap();
         let Answer::One { units, .. } = &answer else {
             unreachable!("one file was asked for");
         };
@@ -479,7 +484,8 @@ fn at_every_budget_a_batch_shows_or_names_every_file() {
         for count in [2, 5, 20] {
             let files: Vec<&File> = files[..count].iter().collect();
             let request = batch(&files, view, Some(1));
-            let mut answer = answer(&request, &OutlineCache::new()).unwrap();
+            let mut answer =
+                answer(&request, crate::files::Store::Disk, &OutlineCache::new()).unwrap();
             let whole = print_within(&mut answer, None);
             let mut before = vec![Vec::new()];
             // Every budget takes seconds for the 20, so some of them, and
@@ -527,7 +533,7 @@ fn reading_what_a_batch_names_reads_every_line_of_every_file_once() {
             let mut rest: Vec<&File> = files.iter().collect();
             while !rest.is_empty() {
                 let request = batch(&rest, view.view(), Some(budget));
-                let out = read(&request, &OutlineCache::new()).unwrap();
+                let out = read(&request, crate::files::Store::Disk, &OutlineCache::new()).unwrap();
                 let (parts, named) = parts(&out, &rest);
                 assert_eq!(parts.len() + named, rest.len(), "{budget}:\n{out}");
                 let read: Vec<&File> = rest.drain(..parts.len()).collect();
@@ -556,7 +562,7 @@ fn a_batch_shares_its_budget_evenly_among_the_files_it_cuts() {
     for view in Shown::ALL {
         for budget in (500..1_500).step_by(3) {
             let request = batch(&files, view.view(), Some(budget));
-            let out = read(&request, &OutlineCache::new()).unwrap();
+            let out = read(&request, crate::files::Store::Disk, &OutlineCache::new()).unwrap();
             let left_out = format!(" left out (budget: {budget}). ");
             let is_cut = |part: &str| part.lines().last().is_some_and(|l| l.contains(&left_out));
             let (parts, _) = parts(&out, &files);
@@ -600,7 +606,9 @@ fn a_hint_never_takes_the_room_of_an_entry() {
         let show = Show::View { view, related };
         Request::One { path, show, budget }
     };
-    let text = |related, budget| read(&request(related, budget), &cache).unwrap();
+    let text = |related, budget| {
+        read(&request(related, budget), crate::files::Store::Disk, &cache).unwrap()
+    };
     for relative in [false, true] {
         let hint = || {
             if relative {

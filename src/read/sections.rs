@@ -9,13 +9,19 @@ use super::headings::{closest, section_of};
 use super::open::{open_file, without_lines};
 use super::stream::{LineCounter, stream};
 use crate::error::{Error, SectionFault, path_error};
+use crate::files::Store;
 use tilth_core::LineRange;
 use tilth_core::program::markdown::Markdown;
 
 /// One line range or heading of `path`: a directory lists, and an empty
 /// file shows as empty, before the range is looked at.
-pub(super) fn answer_section(path: &Path, range: &str, anchors: bool) -> Result<FileAnswer, Error> {
-    without_lines(path)?.map_or_else(|| answer_ranges(path, &[range], anchors), Ok)
+pub(super) fn answer_section(
+    path: &Path,
+    range: &str,
+    anchors: bool,
+    files: Store<'_>,
+) -> Result<FileAnswer, Error> {
+    without_lines(path, files)?.map_or_else(|| answer_ranges(path, &[range], anchors, files), Ok)
 }
 
 /// The line ranges or headings `ranges` of `path`. An empty file, and a pipe,
@@ -24,6 +30,7 @@ pub(super) fn answer_ranges(
     path: &Path,
     ranges: &[&str],
     anchors: bool,
+    files: Store<'_>,
 ) -> Result<FileAnswer, Error> {
     if ranges.is_empty() {
         return Err(Error::InvalidSection {
@@ -31,7 +38,7 @@ pub(super) fn answer_ranges(
             reason: SectionFault::Missing,
         });
     }
-    let Some(mut file) = open_file(path)? else {
+    let Some(mut file) = open_file(path, files)? else {
         // Nothing to select from, but a malformed range fails here as it does
         // on any file.
         for range in ranges.iter().filter(|range| !is_heading(range)) {

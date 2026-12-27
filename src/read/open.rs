@@ -6,14 +6,22 @@ use std::path::Path;
 
 use super::answer::{Body, FileAnswer, answered, empty};
 use crate::error::{Error, path_error};
+use crate::files::Store;
 use crate::format;
+use crate::revision::{Entry, EntryKind};
 use crate::types::estimate_tokens;
 use tilth_core::program::shown;
 use tilth_core::program::source::OpenFile;
 
 /// The answer of a directory, an empty file, or a pipe, socket or device,
 /// none of which has lines to show; `None` for a file that has.
-pub(super) fn without_lines(path: &Path) -> Result<Option<FileAnswer>, Error> {
+pub(super) fn without_lines(path: &Path, files: Store<'_>) -> Result<Option<FileAnswer>, Error> {
+    if let Store::At(snapshot) = files {
+        // An empty file shows as empty once it is opened.
+        let entries = snapshot.folder(path)?;
+        let entries = entries.map(|entries| entries.iter().map(entry_line).collect());
+        return Ok(entries.map(|entries| answered(path, 0, 0, Body::Listing(entries))));
+    }
     let meta = fs::metadata(path).map_err(|e| path_error(path, e))?;
     if meta.is_dir() {
         let entries = list_directory(path)?;
@@ -26,6 +34,22 @@ pub(super) fn without_lines(path: &Path) -> Result<Option<FileAnswer>, Error> {
         return Ok(Some(empty(path)));
     }
     Ok(None)
+}
+
+/// How the line of a commit's `entry` shows it, as [`list_directory`] shows one
+/// on disk.
+fn entry_line(entry: &Entry) -> String {
+    let suffix = match entry.kind {
+        EntryKind::Folder => "/".to_owned(),
+        EntryKind::Link => " →".to_owned(),
+        EntryKind::File(size) => size.map_or_else(String::new, size_label),
+    };
+    format!("  {}{suffix}", shown::path(&entry.name))
+}
+
+fn size_label(bytes: u64) -> String {
+    let tokens = estimate_tokens(bytes);
+    format!("  ({tokens} {})", format::noun(tokens, "token", "tokens"))
 }
 
 /// A directory's entries, sorted by name, each as its line shows it.
@@ -44,10 +68,7 @@ fn list_directory(path: &Path) -> Result<Vec<String>, Error> {
         let suffix = match ft {
             Some(t) if t.is_dir() => "/".to_string(),
             Some(t) if t.is_symlink() => " →".to_string(),
-            _ => meta.map_or_else(String::new, |m| {
-                let tokens = estimate_tokens(m.len());
-                format!("  ({tokens} {})", format::noun(tokens, "token", "tokens"))
-            }),
+            _ => meta.map_or_else(String::new, |m| size_label(m.len())),
         };
         entries.push(format!("  {}{suffix}", shown::path(&name)));
     }
@@ -57,8 +78,11 @@ fn list_directory(path: &Path) -> Result<Vec<String>, Error> {
 /// The file at `path`, for every read of its bytes. `None` for one with none
 /// to read: an empty file, or a pipe, socket or device, which has no fixed
 /// contents.
-pub(super) fn open_file(path: &Path) -> Result<Option<OpenFile>, Error> {
-    let file = OpenFile::open(path).map_err(|e| path_error(path, e))?;
+pub(super) fn open_file(path: &Path, files: Store<'_>) -> Result<Option<OpenFile>, Error> {
+    let file = match files {
+        Store::Disk => OpenFile::open(path).map_err(|e| path_error(path, e))?,
+        Store::At(snapshot) => Some(snapshot.open(path)?),
+    };
     Ok(file.filter(|file| !file.is_empty()))
 }
 
@@ -99,7 +123,7 @@ mod tests {
         }
         // The open itself does not block, so nothing can swap a pipe in
         // between a look at the path and the open.
-        let opened = unless_blocked_on(&pipe, || open_file(&pipe).unwrap().is_none());
+        let opened = unless_blocked_on(&pipe, || open_file(&pipe, Store::Disk).unwrap().is_none());
         assert_eq!(opened, Some(true));
     }
 }

@@ -424,7 +424,7 @@ fn imports_one_of(
     if !resolvable {
         return None;
     }
-    let Whole::Read(bytes, _) = read_whole(file).ok()?? else {
+    let Whole::Read(bytes) = read_whole(file).ok()?? else {
         let modules = wanted.iter().filter_map(|w| w.module_name.as_deref());
         let modules: Vec<&str> = modules.collect();
         return crate::source::file_mentions(file, &modules).then_some(Scan::TooLarge);

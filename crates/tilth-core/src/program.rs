@@ -33,8 +33,8 @@ pub mod detection {
 }
 pub mod lang {
     pub use crate::lang::{
-        Whole, is_generated, is_too_large, outline_language, package_root, read_whole, refine_lang,
-        test_convention, test_dir,
+        Whole, is_generated, is_open_too_large, is_too_large, outline_language, package_root,
+        read_open_whole, refine_lang, test_convention, test_dir,
     };
 }
 pub mod lines {
@@ -65,8 +65,8 @@ pub mod siblings {
 pub mod source {
     pub use crate::source::{
         BINARY_WINDOW, LineBlocks, MAX_DATA_SIZE, MAX_FILE_SIZE, MAX_LINE_LEN, OpenFile,
-        STREAM_CHUNK, file_holds, file_mentions, into_text, is_binary, line_limit_label, read,
-        read_chunks, read_source, read_to_string, strip_bom, strip_bom_bytes,
+        STREAM_CHUNK, file_mentions, into_text, is_binary, line_limit_label, read, read_chunks,
+        read_source, read_to_string, strip_bom, strip_bom_bytes,
     };
 }
 pub mod spec {
@@ -84,7 +84,9 @@ pub mod types {
     pub use crate::types::truncate_str;
 }
 pub mod walk {
-    pub use crate::search::walk::{ParallelWalk, base_walk_builder, narrow, walk_builder, walker};
+    pub use crate::search::walk::{
+        Kept, ParallelWalk, base_walk_builder, narrow, walk_builder, walker,
+    };
 }
 
 /// Source and readers the tests of both crates share.

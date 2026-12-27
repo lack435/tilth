@@ -36,6 +36,12 @@ A search leaves out what Git or Perforce ignores, by `.gitignore`, `.p4ignore`, 
 - `--no-gitignore`, or `TILTH_RESPECT_GITIGNORE=0` in the environment, searches ignored files too. The MCP tools take `gitignore: false` for one call.
 - A `.tilthignore` file, written like a `.gitignore`, leaves out files for tilth alone, and with `!` brings back ones that the other files ignore.
 
+## A branch or commit you have not checked out
+
+The MCP tools `tilth_read`, `tilth_search` and `tilth_list` take `ref`: a branch, `origin/main`, a tag or a commit. They then answer from that commit and not from your files. The answer names the commit it read. `tilth_diff` compares two of them.
+
+This only reads what your clone holds. tilth fetches nothing, checks nothing out, and says how many files it left out because Git LFS keeps them or a partial clone does not hold them. `kind: callers`, `tilth_grok` and `tilth_deps` do not take `ref`. `.gitignore` plays no part, and `.tilthignore` is the one on disk.
+
 ## Diffs in a Perforce workspace
 
 Outside a git repository, `tilth diff` and `tilth_diff` look for a Perforce workspace: of your clients for this machine, the one whose root is nearest above the folder. The answer names the client. `P4CLIENT` is not used, and `AltRoots` only if your server lists them in `p4 clients`: if tilth finds no client or another one, make the folder's root the client's `Root`. `p4` must be on the `PATH` and logged in.

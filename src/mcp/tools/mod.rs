@@ -25,7 +25,8 @@ use std::path::PathBuf;
 
 use tilth_core::WalkConfig;
 
-use crate::scope::anchor_path;
+use crate::revision::{RevisionError, Snapshot};
+use crate::scope::{ScopeError, anchor_path};
 
 /// The walk settings for one call: the server's `walk`, with the call's
 /// `gitignore` argument, when it has one, deciding for this call alone.
@@ -37,6 +38,22 @@ const fn walk_for_call(gitignore: Option<bool>, walk: WalkConfig) -> WalkConfig 
         },
         None => walk,
     }
+}
+
+/// The files under `scope` in the commit that a call's `revision` names, or
+/// `None` for a call that names none.
+fn snapshot_for(
+    revision: Option<&str>,
+    scope: impl FnOnce() -> Result<PathBuf, ScopeError>,
+    glob: Option<&str>,
+    gitignore: Option<bool>,
+    walk: WalkConfig,
+) -> Result<Option<Snapshot>, RevisionError> {
+    let Some(revision) = revision else {
+        return Ok(None);
+    };
+    let snapshot = Snapshot::under(revision, &scope()?, glob, walk)?;
+    Ok(Some(snapshot.told_gitignore(gitignore.is_some())))
 }
 
 /// The file `path` names, placed under `root` when it is relative

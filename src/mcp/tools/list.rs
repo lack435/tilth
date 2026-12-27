@@ -7,7 +7,8 @@ use serde_json::Value;
 use tilth_core::WalkConfig;
 
 use super::args::{Args, refusal};
-use super::walk_for_call;
+use super::{snapshot_for, walk_for_call};
+use crate::files::Store;
 use crate::fit::DEFAULT_BUDGET;
 use crate::list;
 use crate::scope::{self, ServerRoot};
@@ -23,6 +24,8 @@ pub(super) struct Request<'a> {
     root: Option<&'a Path>,
     budget: Option<u64>,
     gitignore: Option<bool>,
+    /// The commit to list in place of the working tree.
+    revision: Option<&'a str>,
 }
 
 impl<'a> Request<'a> {
@@ -38,6 +41,7 @@ impl<'a> Request<'a> {
             root: args.root()?,
             budget: args.whole_number("budget", 1)?,
             gitignore: args.boolean("gitignore")?,
+            revision: args.string("ref")?,
         })
     }
 }
@@ -50,8 +54,6 @@ pub(in crate::mcp) fn tool_list(
     use globset::Glob;
     let request = Request::parse(&Args::new(args)?)?;
     let walk = walk_for_call(request.gitignore, walk);
-    let scope =
-        scope::mcp(request.scope, request.root, server_root, walk).map_err(|e| e.to_string())?;
     if request.patterns.len() > MAX_PATTERNS {
         return Err(format!(
             "patterns limited to {MAX_PATTERNS} per call (got {})",
@@ -73,6 +75,23 @@ pub(in crate::mcp) fn tool_list(
         })
         .collect::<Result<_, _>>()?;
 
+    let snapshot = snapshot_for(
+        request.revision,
+        || scope::mcp_path(request.scope, request.root, server_root),
+        None,
+        request.gitignore,
+        walk,
+    )
+    .map_err(|e| e.to_string())?;
+    let on_disk;
+    let (scope, files) = if let Some(snapshot) = &snapshot {
+        (snapshot.scope(), Store::At(snapshot))
+    } else {
+        on_disk = scope::mcp(request.scope, request.root, server_root, walk)
+            .map_err(|e| e.to_string())?;
+        (&on_disk, Store::Disk)
+    };
+
     // `depth` bounds the walk itself: the scope is level 0, so `depth: 1`
     // keeps its own files. A file scope walks that file alone.
     list::list(list::Request {
@@ -82,6 +101,7 @@ pub(in crate::mcp) fn tool_list(
             budget: request.budget.unwrap_or(DEFAULT_BUDGET),
         },
         walk: scope.walk_all(walk),
+        files,
     })
     .map_err(|e| e.to_string())
 }

@@ -25,6 +25,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek};
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
+use std::time::SystemTime;
 
 const BOM: &str = "\u{feff}";
 
@@ -207,9 +208,27 @@ pub fn read_to_string(path: &Path) -> io::Result<String> {
 /// This is the one way tilth opens a file to read it. A pipe, socket or
 /// device has no fixed contents, so tilth treats it as empty and never
 /// reads it: [`OpenFile::open`] gives `None` for one.
+///
+/// [`OpenFile::holding`] is the one that is no file on disk: bytes from
+/// elsewhere, such as a file of a commit, read by the same rules.
 pub struct OpenFile {
-    file: File,
-    meta: Metadata,
+    contents: Contents,
+    len: u64,
+}
+
+/// Where an [`OpenFile`] reads from.
+enum Contents {
+    Disk(File, Metadata),
+    Held(io::Cursor<Vec<u8>>),
+}
+
+impl Read for Contents {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Disk(file, _) => file.read(buf),
+            Self::Held(bytes) => bytes.read(buf),
+        }
+    }
 }
 
 impl OpenFile {
@@ -226,21 +245,33 @@ impl OpenFile {
     pub fn open(path: &Path) -> io::Result<Option<Self>> {
         let file = open_for_reading(path)?;
         let meta = file.metadata()?;
+        let len = meta.len();
         if meta.is_dir() {
-            return Ok(Some(Self { file, meta }));
+            let contents = Contents::Disk(file, meta);
+            return Ok(Some(Self { contents, len }));
         }
         if !meta.is_file() {
             return Ok(None);
         }
         #[cfg(unix)]
         clear_nonblocking(&file)?;
-        Ok(Some(Self { file, meta }))
+        let contents = Contents::Disk(file, meta);
+        Ok(Some(Self { contents, len }))
+    }
+
+    /// A file that holds `bytes`, which are on no disk.
+    #[must_use]
+    pub fn holding(bytes: Vec<u8>) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            contents: Contents::Held(io::Cursor::new(bytes)),
+        }
     }
 
     /// The file's length when it was opened.
     #[must_use]
     pub fn len(&self) -> u64 {
-        self.meta.len()
+        self.len
     }
 
     /// Whether the file was empty when it was opened.
@@ -249,10 +280,14 @@ impl OpenFile {
         self.len() == 0
     }
 
-    /// The metadata of the open handle.
+    /// When the file was last changed, by the open handle's metadata. `None`
+    /// where the system does not say, and for one that is on no disk.
     #[must_use]
-    pub fn metadata(&self) -> &Metadata {
-        &self.meta
+    pub fn modified(&self) -> Option<SystemTime> {
+        match &self.contents {
+            Contents::Disk(_, meta) => meta.modified().ok(),
+            Contents::Held(_) => None,
+        }
     }
 
     /// The file from its start, up to its length at open.
@@ -260,9 +295,12 @@ impl OpenFile {
     /// # Errors
     ///
     /// Returns the seek's I/O error.
-    pub fn reader(&mut self) -> io::Result<io::Take<&mut File>> {
-        self.file.rewind()?;
-        Ok((&mut self.file).take(self.meta.len()))
+    pub fn reader(&mut self) -> io::Result<impl Read + '_> {
+        match &mut self.contents {
+            Contents::Disk(file, _) => file.rewind()?,
+            Contents::Held(bytes) => bytes.set_position(0),
+        }
+        Ok((&mut self.contents).take(self.len))
     }
 
     /// All of the file, up to its length at open.
@@ -274,6 +312,29 @@ impl OpenFile {
         let mut bytes = Vec::with_capacity(self.capacity());
         self.reader()?.read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Whether the file mentions one of `words`: see [`file_mentions`].
+    #[must_use]
+    pub fn mentions(&mut self, words: &[&str]) -> bool {
+        let longest = words.iter().map(|w| w.len()).max().unwrap_or(0);
+        self.holds(longest, |window, from, _| {
+            words
+                .iter()
+                .filter_map(|w| find_mention(window, from, w.as_bytes()))
+                .min_by_key(|hit| (hit.start, hit.end))
+        })
+    }
+
+    /// Whether the file holds a hit of `find`: see `holds`.
+    pub fn holds(
+        &mut self,
+        overlap: usize,
+        find: impl FnMut(&[u8], usize, usize) -> Option<Range<usize>>,
+    ) -> bool {
+        self.reader()
+            .and_then(|reader| holds(reader, overlap, find))
+            .unwrap_or(false)
     }
 
     fn capacity(&self) -> usize {
@@ -497,33 +558,12 @@ pub(crate) fn mentions(text: &[u8], word: &str) -> bool {
 /// it? It is how search, callers, grok and deps tell whether a file they
 /// skip for size holds what they look for, and how a caller search with no
 /// call tells a typo from a name in use. It streams the file
-/// through [`file_holds`], so a file of any size costs a few chunks of
+/// through [`OpenFile`], so a file of any size costs a few chunks of
 /// memory.
 #[must_use]
 pub fn file_mentions(path: &Path, words: &[&str]) -> bool {
-    let longest = words.iter().map(|w| w.len()).max().unwrap_or(0);
-    file_holds(path, longest, |window, from, _| {
-        words
-            .iter()
-            .filter_map(|w| find_mention(window, from, w.as_bytes()))
-            .min_by_key(|hit| (hit.start, hit.end))
-    })
-}
-
-/// Does the file at `path` hold a hit of `find`? The file is opened
-/// through [`OpenFile`] and streamed in bounded windows; see `holds` for
-/// what `find` and `overlap` mean. A file that cannot be read holds nothing.
-pub fn file_holds(
-    path: &Path,
-    overlap: usize,
-    find: impl FnMut(&[u8], usize, usize) -> Option<Range<usize>>,
-) -> bool {
-    let Ok(Some(mut file)) = OpenFile::open(path) else {
-        return false;
-    };
-    file.reader()
-        .and_then(|reader| holds(reader, overlap, find))
-        .unwrap_or(false)
+    let file = OpenFile::open(path).ok().flatten();
+    file.is_some_and(|mut file| file.mentions(words))
 }
 
 /// Bytes of context a finder may look at on each side of a hit: one UTF-8

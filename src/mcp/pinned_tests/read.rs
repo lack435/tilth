@@ -274,7 +274,7 @@ fn a_read_answer_prints_the_same_after_its_tree_is_gone() {
     let cache = OutlineCache::new();
     let answers: Vec<read::Answer> = requests
         .iter()
-        .map(|request| read::answer(request, &cache).unwrap())
+        .map(|request| read::answer(request, crate::files::Store::Disk, &cache).unwrap())
         .collect();
     let before: Vec<String> = answers.iter().map(read::print).collect();
     for shown in [

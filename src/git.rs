@@ -12,6 +12,8 @@
 //! reads meaning out of git's stderr, because git translates it; the variants
 //! come from what was asked and how git exited.
 
+mod objects;
+
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -22,6 +24,8 @@ use thiserror::Error;
 
 use crate::exit::Exit;
 use crate::process;
+
+pub(crate) use objects::{Hold, MAX_BLOB, MOST_ASKED, Object, Objects, sizes};
 
 /// Settings pinned on every command, most to git's own default, so the
 /// reader's config never changes an answer: which lines a patch holds, which
@@ -61,6 +65,7 @@ pub(crate) struct Git<'a> {
     input: Option<String>,
     also_success: Option<i32>,
     deadline: Option<Instant>,
+    offline: bool,
 }
 
 impl<'a> Git<'a> {
@@ -76,6 +81,7 @@ impl<'a> Git<'a> {
             input: None,
             also_success: None,
             deadline: None,
+            offline: false,
         }
     }
 
@@ -127,12 +133,21 @@ impl<'a> Git<'a> {
         self
     }
 
+    /// Read only what the repository holds. In a partial clone git otherwise
+    /// fetches an object it lacks from the remote. A path is then no pattern
+    /// either.
+    pub(crate) fn offline(mut self) -> Self {
+        self.offline = true;
+        self
+    }
+
     /// Run git and return what it printed on stdout.
     pub(crate) fn run(&self) -> Result<String, GitError> {
         self.run_for_bytes().map(|printed| process::text(&printed))
     }
 
-    fn run_for_bytes(&self) -> Result<Vec<u8>, GitError> {
+    /// [`run`](Self::run), its output as it was printed.
+    pub(crate) fn run_for_bytes(&self) -> Result<Vec<u8>, GitError> {
         let command = self.command;
         // A deadline already past leaves no time to run anything, however
         // fast git would be: deciding before the spawn keeps the outcome
@@ -176,6 +191,13 @@ impl<'a> Git<'a> {
             .args(PINNED.iter().flat_map(|setting| ["-c", setting]))
             .arg(self.command)
             .args(&self.args);
+        if self.offline {
+            cmd.env("GIT_NO_LAZY_FETCH", "1")
+                // A git older than 2.44 does not know the first. This allows
+                // no protocol, as none has the name.
+                .env("GIT_ALLOW_PROTOCOL", "none")
+                .env("GIT_LITERAL_PATHSPECS", "1");
+        }
         if !self.revisions.is_empty() {
             cmd.arg("--end-of-options").args(&self.revisions);
         }
@@ -255,7 +277,7 @@ fn refused_range(dir: &Path, range: &str) -> Option<GitError> {
 /// Whether `end` names nothing in the repository at `dir`. Git exits 128 for
 /// any fatal error, so a command that failed does not tell;
 /// `rev-parse --verify --quiet` exits 1 for this alone.
-fn is_unknown(dir: &Path, end: &str) -> bool {
+pub(crate) fn is_unknown(dir: &Path, end: &str) -> bool {
     let named = |end: &str| {
         // Git takes any full hash for a revision until it needs the object. A
         // `<rev>:<path>` takes no suffix, which would be part of the path.

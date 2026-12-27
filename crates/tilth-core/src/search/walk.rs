@@ -1,13 +1,15 @@
 //! The shared directory walker: one policy for which files every search,
 //! callers walk and map visits.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, mpsc};
 
+use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
 use super::ignored::{Hidden, Rules};
@@ -329,26 +331,85 @@ pub(super) fn read_each<T: Send>(
         .collect()
 }
 
+/// The pattern of `walk.glob`, or `None` where it narrows nothing.
+fn overrides(walk: Walk<'_>) -> Result<Option<Override>, TilthError> {
+    let Some(pattern) = walk.glob.filter(|pattern| !pattern.is_empty()) else {
+        return Ok(None);
+    };
+    let invalid = |e| TilthError::InvalidQuery {
+        query: pattern.to_string(),
+        reason: format!("invalid glob: {e}"),
+    };
+    let mut overrides = OverrideBuilder::new(walk.scope);
+    overrides.add(pattern).map_err(invalid)?;
+    overrides.build().map(Some).map_err(invalid)
+}
+
+/// Which files a walk would visit, for a list of files that is not read off
+/// the disk, such as the files of a commit. The policy is that of
+/// [`walk_builder`]: no directory of `SKIP_DIRS`, nothing `.tilthignore`
+/// hides, and only what `walk.glob` leaves. `.gitignore` and the others like
+/// it say what is no part of a commit, so they hide nothing from one.
+pub struct Kept {
+    scope: PathBuf,
+    /// The one file the walk visits, whatever hides it.
+    file: Option<PathBuf>,
+    overrides: Option<Override>,
+    rules: Rules,
+    /// Whether the walk enters each directory asked about so far.
+    entered: HashMap<PathBuf, bool>,
+}
+
+impl Kept {
+    /// # Errors
+    ///
+    /// Returns [`TilthError::InvalidQuery`] for a glob that is none.
+    pub fn new(walk: Walk<'_>) -> Result<Self, TilthError> {
+        Ok(Self {
+            scope: walk.scope.to_path_buf(),
+            file: walk.file.map(Path::to_path_buf),
+            overrides: overrides(walk)?,
+            rules: Rules::new(walk.scope, false),
+            entered: HashMap::new(),
+        })
+    }
+
+    /// Whether the walk visits the file at `path`, which is below its scope.
+    pub fn keeps(&mut self, path: &Path) -> bool {
+        if let Some(file) = &self.file {
+            return file == path;
+        }
+        path.parent().is_some_and(|dir| self.enters(dir)) && self.passes(path, false)
+    }
+
+    fn enters(&mut self, dir: &Path) -> bool {
+        if dir == self.scope {
+            return true;
+        }
+        if let Some(&entered) = self.entered.get(dir) {
+            return entered;
+        }
+        let name = dir.file_name().and_then(OsStr::to_str);
+        let entered = !name.is_some_and(|name| SKIP_DIRS.contains(&name))
+            && dir.parent().is_some_and(|above| self.enters(above))
+            && self.passes(dir, true);
+        self.entered.insert(dir.to_path_buf(), entered);
+        entered
+    }
+
+    fn passes(&self, path: &Path, is_dir: bool) -> bool {
+        let is_left = |overrides: &Override| !overrides.matched(path, is_dir).is_ignore();
+        self.overrides.as_ref().is_none_or(is_left) && self.rules.hides(path, is_dir).is_none()
+    }
+}
+
 /// The builder [`walker`] runs, for a caller that needs a sequential walk
 /// or its own `.max_depth()` ([`ParallelWalk::new`] runs it in parallel):
 /// [`base_walk_builder`] rooted at `walk.file`, else at `walk.scope`, and
 /// narrowed by `walk.glob`.
 pub fn walk_builder(walk: Walk<'_>) -> Result<WalkBuilder, TilthError> {
     let mut builder = base_walk_builder(walk.searched(), walk.config);
-    if let Some(pattern) = walk.glob
-        && !pattern.is_empty()
-    {
-        let mut overrides = ignore::overrides::OverrideBuilder::new(walk.scope);
-        overrides
-            .add(pattern)
-            .map_err(|e| TilthError::InvalidQuery {
-                query: pattern.to_string(),
-                reason: format!("invalid glob: {e}"),
-            })?;
-        let overrides = overrides.build().map_err(|e| TilthError::InvalidQuery {
-            query: pattern.to_string(),
-            reason: format!("invalid glob: {e}"),
-        })?;
+    if let Some(overrides) = overrides(walk)? {
         // A filter, not the builder's overrides: an override whitelist
         // outranks every ignore file and would bring ignored entries back.
         narrow(&mut builder, walk.searched(), walk.config, move |entry| {

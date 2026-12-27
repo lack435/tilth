@@ -392,6 +392,9 @@ fn every_tool_refuses_an_argument_its_schema_does_not_list() {
             .keys()
             .collect();
         for sent in ["zzz", "file", "ref", "type", "dir", "offset", "q"] {
+            if takes.iter().any(|name| *name == sent) {
+                continue;
+            }
             let arguments = json!({ sent: "x" });
             let (text, is_error) = call_tool(&services, name, &arguments);
             assert!(is_error, "{name} {arguments}: {text}");
@@ -459,7 +462,7 @@ fn every_unknown_argument_is_refused_in_one_answer() {
         "unknown argument \"path\"; tilth_search takes \"glob\"\n\
          unknown argument \"type\"; tilth_search takes \"kind\"\n\
          unknown argument \"zzz\"; tilth_search takes \"budget\", \"context\", \
-         \"expand\", \"full\", \"gitignore\", \"glob\", \"ignore_case\", \"kind\", \"query\", \"root\", \"scope\""
+         \"expand\", \"full\", \"gitignore\", \"glob\", \"ignore_case\", \"kind\", \"query\", \"ref\", \"root\", \"scope\""
     );
 }
 

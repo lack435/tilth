@@ -828,7 +828,7 @@ fn p9_labels(answer: &str, scope: &Path) -> Vec<String> {
             continue;
         };
         let runs = entry.lines.iter().filter_map(|run| span_of(run));
-        let parsed = enrich::parsed(&scope.join(entry.path), &cache);
+        let parsed = enrich::parsed(&scope.join(entry.path), crate::files::Store::Disk, &cache);
         let scopes: Vec<_> = runs
             .flat_map(LineRange::numbers)
             .map(|n| enclosing_definition_at(parsed.as_ref()?, n))

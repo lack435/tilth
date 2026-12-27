@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::error::Error;
+use crate::files::Store;
 pub(crate) use answer::{Answer, Related};
 use answer::{Batch, Body, FileAnswer};
 use file::answer_file;
@@ -50,6 +51,16 @@ pub(crate) enum Request {
         /// When to stop reading further files, read from the clock by the door.
         deadline: Option<Instant>,
     },
+}
+
+impl Request {
+    /// The files it names.
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        match self {
+            Self::One { path, .. } => std::slice::from_ref(path),
+            Self::Batch { paths, .. } => paths,
+        }
+    }
 }
 
 /// What a read of one file shows.
@@ -80,24 +91,32 @@ pub(crate) enum View {
     Stripped,
 }
 
-/// The text that answers `request`, cut to its budget: [`answer`], then
-/// [`print`].
-pub(crate) fn read(request: &Request, cache: &OutlineCache) -> Result<String, Error> {
-    answer(request, cache).map(|answer| print(&answer))
+/// The text that answers `request` from `files`, cut to its budget:
+/// [`answer`], then [`print`].
+pub(crate) fn read(
+    request: &Request,
+    files: Store<'_>,
+    cache: &OutlineCache,
+) -> Result<String, Error> {
+    answer(request, files, cache).map(|answer| print(&answer))
 }
 
-/// Answer `request`. Every read of the disk happens here; none happens in
-/// [`print`].
-pub(crate) fn answer<'r>(request: &'r Request, cache: &OutlineCache) -> Result<Answer<'r>, Error> {
+/// Answer `request` from `files`. Every read of them happens here; none
+/// happens in [`print`].
+pub(crate) fn answer<'r>(
+    request: &'r Request,
+    files: Store<'_>,
+    cache: &OutlineCache,
+) -> Result<Answer<'r>, Error> {
     match request {
-        Request::One { path, show, budget } => answer_one(path, show, *budget, cache),
+        Request::One { path, show, budget } => answer_one(path, show, *budget, files, cache),
         Request::Batch {
             paths,
             view,
             budget,
             deadline,
         } => Ok(Answer::Batch {
-            batch: answer_batch(paths, *view, *budget, *deadline, cache),
+            batch: answer_batch(paths, *view, *budget, *deadline, files, cache),
             budget: *budget,
         }),
     }
@@ -121,17 +140,18 @@ fn answer_one<'r>(
     path: &Path,
     show: &'r Show,
     budget: Option<u64>,
+    files: Store<'_>,
     cache: &OutlineCache,
 ) -> Result<Answer<'r>, Error> {
-    let lines = |file| Answer::One {
-        file,
+    let lines = |file: FileAnswer| Answer::One {
+        file: Box::new(file.of(files)),
         units: Vec::new(),
         related: &Related::Off,
         budget,
     };
     match show {
         Show::View { view, related } => {
-            let mut file = answer_view(path, *view, cache)?;
+            let mut file = answer_view(path, *view, files, cache)?;
             let over = |budget| !print::fits(&file, budget);
             if file.is_small(*view) && budget.is_some_and(over) {
                 file.add_outline(cache);
@@ -143,16 +163,16 @@ fn answer_one<'r>(
                 Vec::new()
             };
             Ok(Answer::One {
-                file,
+                file: Box::new(file),
                 units,
                 related,
                 budget,
             })
         }
-        Show::Section { range, anchors } => answer_section(path, range, *anchors).map(lines),
+        Show::Section { range, anchors } => answer_section(path, range, *anchors, files).map(lines),
         Show::Sections { ranges, anchors } => {
             let ranges: Vec<&str> = ranges.iter().map(String::as_str).collect();
-            answer_ranges(path, &ranges, *anchors).map(lines)
+            answer_ranges(path, &ranges, *anchors, files).map(lines)
         }
     }
 }
@@ -164,8 +184,10 @@ fn answer_batch(
     view: View,
     budget: Option<u64>,
     deadline: Option<Instant>,
+    files: Store<'_>,
     cache: &OutlineCache,
 ) -> Batch {
+    let from = files;
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
         // The deadline is checked between files, so a single massive file can
@@ -174,7 +196,7 @@ fn answer_batch(
         if deadline.is_some_and(|end| Instant::now() > end) {
             break;
         }
-        files.push(answer_view(path, view, cache).map_err(|e| (path.clone(), e)));
+        files.push(answer_view(path, view, from, cache).map_err(|e| (path.clone(), e)));
     }
     let unread = paths[files.len()..].to_vec();
     let mut batch = Batch { files, unread };
@@ -189,16 +211,30 @@ fn answer_batch(
 }
 
 /// Read `path` once, into what `view` prints.
-fn answer_view(path: &Path, view: View, cache: &OutlineCache) -> Result<FileAnswer, Error> {
-    match view {
-        View::Auto { anchors } => answer_file(path, None, anchors, cache),
-        View::Full { cap, anchors } => answer_file(path, Some(cap), anchors, cache),
-        View::Signature => views::signature(path, cache),
-        View::Stripped => views::stripped(path, cache),
-    }
+fn answer_view(
+    path: &Path,
+    view: View,
+    files: Store<'_>,
+    cache: &OutlineCache,
+) -> Result<FileAnswer, Error> {
+    let answer = match view {
+        View::Auto { anchors } => answer_file(path, None, anchors, files, cache),
+        View::Full { cap, anchors } => answer_file(path, Some(cap), anchors, files, cache),
+        View::Signature => views::signature(path, files, cache),
+        View::Stripped => views::stripped(path, files, cache),
+    };
+    answer.map(|answer| answer.of(files))
 }
 
 impl FileAnswer {
+    /// The answer with the commit in its header that the file is of.
+    fn of(mut self, files: Store<'_>) -> Self {
+        if let Store::At(snapshot) = files {
+            self.head.commit = Some(snapshot.label().into());
+        }
+        self
+    }
+
     /// Whether the file shows whole in `view` for being small, so may need
     /// an outline to show where it does not fit. Only a smart view chooses.
     fn is_small(&self, view: View) -> bool {

@@ -341,11 +341,18 @@ fn view(answer: &FileAnswer) -> Printed<'_> {
     match &answer.body {
         Body::Listing(entries) => {
             let items = format::noun(entries.len(), "item", "items");
-            let head = format!("# {} ({} {items})", shown::path(path), entries.len());
+            let commit = head.commit();
+            let head = format!(
+                "# {} ({} {items}){commit}",
+                shown::path(path),
+                entries.len()
+            );
             Printed::Listing(head, entries)
         }
-        Body::Empty => Printed::Fixed(empty_view(path)),
-        Body::Binary { mime } => Printed::Fixed(format::binary_header(path, head.bytes, mime)),
+        Body::Empty => Printed::Fixed(empty_view(path) + &head.commit()),
+        Body::Binary { mime } => {
+            Printed::Fixed(format::binary_header(path, head.bytes, mime) + &head.commit())
+        }
         Body::Bare(mode) => Printed::Fixed(head.header(*mode)),
         Body::Ranges { blocks, anchors } => {
             Printed::Text(ranges(head, blocks, *anchors && !head.lossy))
@@ -391,12 +398,20 @@ pub(super) fn empty_view(path: &Path) -> String {
 pub(super) const LOSSY: &str = " (not valid UTF-8; invalid bytes replaced, hash edits refused)";
 
 impl Head {
-    fn warning(&self) -> &'static str {
-        if self.lossy { LOSSY } else { "" }
+    /// What a header ends in: the commit the file is of, and that its text is
+    /// not all there.
+    fn notes(&self) -> String {
+        let lossy = if self.lossy { LOSSY } else { "" };
+        self.commit() + lossy
+    }
+
+    fn commit(&self) -> String {
+        let commit = self.commit.as_ref();
+        commit.map_or_else(String::new, |commit| format!(" ({commit})"))
     }
 
     fn header(&self, mode: ViewMode) -> String {
-        format::file_header(&self.path, self.bytes, self.lines, mode) + self.warning()
+        format::file_header(&self.path, self.bytes, self.lines, mode) + &self.notes()
     }
 }
 
@@ -462,7 +477,7 @@ pub(super) fn full_skipped_head(head: &Head, cap: u64) -> String {
 fn section_header(head: &Head, blocks: &[Block]) -> String {
     let ranges: Vec<LineRange> = blocks.iter().map(|b| b.lines).collect();
     let bytes = blocks.iter().map(|b| b.text.len() as u64).sum();
-    format::section_header(&head.path, bytes, &ranges, head.lines as usize) + head.warning()
+    format::section_header(&head.path, bytes, &ranges, head.lines as usize) + &head.notes()
 }
 
 /// The lines of `block`, each under its number, or its hash anchor where
@@ -509,7 +524,8 @@ fn ranges(head: &Head, blocks: &[Block], anchors: bool) -> Text<'static> {
 }
 
 /// The lines that declare something in a code file, or name a suite or a
-/// test of a test file, each once and with its hash anchor.
+/// test of a test file, each once, and with its hash anchor where a write may
+/// change it.
 fn signature(head: &Head, text: &str, outline: &tilth_core::Outline) -> Text<'static> {
     let mut numbers: Vec<u32> = outline.tests.iter().map(|test| test.start_line).collect();
     declared(&outline.entries, &mut numbers);
@@ -520,7 +536,8 @@ fn signature(head: &Head, text: &str, outline: &tilth_core::Outline) -> Text<'st
     let mut body = String::new();
     for &number in &numbers {
         let line = lines[number as usize - 1];
-        if head.lossy {
+        // An anchor is for a write, which takes neither.
+        if head.lossy || head.commit.is_some() {
             let _ = writeln!(body, "{number}  {line}");
         } else {
             body.push_str(&anchored([line], number));

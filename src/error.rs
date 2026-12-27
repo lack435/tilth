@@ -16,6 +16,7 @@ use tilth_core::{TilthError, UnreadSide};
 
 use crate::exit::Exit;
 use crate::format::{names_phrase, noun, skipped_notes, unread_definitions_note};
+use crate::revision::{Absent, RevisionError};
 use crate::types::Skipped;
 
 /// Why a query failed. Its `Display` is what the user reads.
@@ -71,6 +72,9 @@ pub enum Error {
     },
     #[error("{}: {source}", shown::path(path))]
     Io { path: PathBuf, source: io::Error },
+    /// The commit a call names, or the file in it, cannot be read.
+    #[error(transparent)]
+    Revision(#[from] RevisionError),
 }
 
 /// Why a query cannot be answered as it was asked.
@@ -182,6 +186,7 @@ impl Error {
             Self::InvalidQuery { reason, .. } => reason.exit(),
             Self::NoGrammar { .. } | Self::IsDirectory { .. } => Exit::Refused,
             Self::PermissionDenied { .. } => Exit::Denied,
+            Self::Revision(e) => e.exit(),
         }
     }
 }
@@ -272,6 +277,12 @@ pub(crate) fn suggest_similar(path: &Path) -> Option<String> {
 /// (`read::headings::closest`).
 pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     strsim::levenshtein(a, b)
+}
+
+impl From<Absent> for Error {
+    fn from(absent: Absent) -> Self {
+        Self::Revision(absent.into())
+    }
 }
 
 /// The library's failures, a file it could not read worded as a read's.
@@ -476,7 +487,8 @@ mod tests {
         let says = |(error, words): (Error, &str)| (error, format!("invalid section {words}"));
         let malformed = [
             (
-                read::read(&no_ranges, &OutlineCache::new()).unwrap_err(),
+                read::read(&no_ranges, crate::files::Store::Disk, &OutlineCache::new())
+                    .unwrap_err(),
                 "\"\": at least one range is required",
             ),
             (

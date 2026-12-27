@@ -343,6 +343,7 @@ fn a_caller_fit_shows_every_site_before_any_source() {
     let tree = crate::search::spec_tests::Tree::new();
     let targets = ["new", "route"];
     let query = crate::search::Query {
+        files: crate::files::Store::Disk,
         find: crate::search::Find::Text(""),
         door: crate::search::Door::Mcp,
         walk: Walk::new(&tree.scope, WalkConfig::default()),
