@@ -345,8 +345,9 @@ impl Tree {
 /// Lists folders by the walk policy every search uses.
 ///
 /// Of a very large folder it keeps the first `most` entries by name, whatever
-/// order they come in, so what it gives depends on the tree alone and takes
-/// bounded memory. It has to look at every name for that. Where the deadline
+/// order they come in, so what it gives depends on the tree alone. It has to
+/// look at every name for that, and a walk on threads holds a folder's names
+/// itself before it hands them over, up to the deadline. Where the deadline
 /// passes first, it gives those it came to by then, which differ from run to
 /// run. It looks at the clock between entries: a call into the file system
 /// that blocks, and the search of a folder for ignore files, are not cut short.
