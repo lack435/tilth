@@ -30,12 +30,9 @@ pub(super) fn log(
     let repo = top.as_path();
     let scope = scope.map(|s| ScopeSpec::new(s, base, Some(repo)));
     let scope = scope.as_ref();
-    // A directory known before any commit is read is refused once, here,
-    // whether or not the range touched it.
-    if let Some(spec) = scope
-        && (spec.is_dir || spec.is_dir_on_disk)
-    {
-        spec.refuse_function()?;
+    // Before any commit is read, whether or not the range touched the folder.
+    if let Some(spec) = scope {
+        spec.refuse_function_of_folder()?;
     }
 
     // Fields end in NUL so a subject may hold any other character; the
@@ -163,7 +160,9 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::diff::tests::{commit_all, log_at, repo_with, setup_test_repo, write_files};
+    use crate::diff::tests::{
+        commit_all, file_then_folder, log_at, repo_with, setup_test_repo, write_files,
+    };
     use crate::git::tests::git;
 
     #[test]
@@ -244,6 +243,22 @@ mod tests {
                 "{out}"
             );
             assert!(!out.contains("\"other\""), "{out}");
+        }
+    }
+
+    /// A folder that replaced a file holds no function to look up, though the
+    /// range changed the file alone.
+    #[test]
+    fn a_log_of_a_folder_in_the_place_of_a_file_refuses_a_function() {
+        let dir = file_then_folder();
+        let log = |scope| log_at(dir.path(), "HEAD", Some(scope));
+        assert!(log("item").unwrap().contains("2 commits"));
+        for scope in ["item:a", "item/:a"] {
+            let err = log(scope).unwrap_err();
+            assert!(
+                matches!(err, DiffError::FunctionInDirectory { .. }),
+                "{scope}: {err}"
+            );
         }
     }
 

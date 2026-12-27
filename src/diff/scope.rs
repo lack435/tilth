@@ -42,9 +42,9 @@ pub(super) struct ScopeSpec {
     /// The path exists on disk, so a scope with no changes is not a typo.
     exists: bool,
     /// The caller named a directory with a trailing `/`.
-    pub is_dir: bool,
-    /// The path is a directory on disk.
-    pub is_dir_on_disk: bool,
+    is_dir: bool,
+    /// The path is a directory on disk, in the repository of the diff.
+    is_dir_on_disk: bool,
     pub function: Option<String>,
 }
 
@@ -96,8 +96,24 @@ impl ScopeSpec {
             suffix,
             exists,
             is_dir: path.ends_with('/'),
-            is_dir_on_disk: absolute.is_dir(),
+            is_dir_on_disk: toplevel.is_some() && absolute.is_dir(),
             function: function.map(str::to_string),
+        }
+    }
+
+    /// Whether the scope is a folder, by how it is written or by what is on
+    /// disk, whatever the change held at its path.
+    fn is_folder(&self) -> bool {
+        self.is_dir || self.is_dir_on_disk
+    }
+
+    /// Refuses `dir:function` where the scope alone says it is a folder. One
+    /// that is gone from disk shows only in the files under it.
+    pub fn refuse_function_of_folder(&self) -> Result<(), DiffError> {
+        if self.is_folder() {
+            self.refuse_function()
+        } else {
+            Ok(())
         }
     }
 
@@ -124,7 +140,7 @@ impl ScopeSpec {
                 return Some(Hit::Under);
             }
             let is_named = paths().any(|p| p == top);
-            if is_named && !self.is_dir && !self.is_dir_on_disk {
+            if is_named && !self.is_folder() {
                 return Some(Hit::Exact);
             }
             if paths().any(|p| p != top && p.starts_with(top)) {
@@ -167,12 +183,12 @@ impl ScopeSpec {
         &self,
         mut files: Vec<FileOverlay>,
     ) -> Result<Option<(View<'_>, Vec<FileOverlay>)>, DiffError> {
+        self.refuse_function_of_folder()?;
         let Some(best) = self.best(&files) else {
             return self.without_a_hit().map(|()| None);
         };
         files.retain(|file| self.hit(file) == Some(best));
         match best {
-            Hit::InPlace if !self.is_dir => files.truncate(1),
             Hit::Under | Hit::InPlace => {
                 self.refuse_function()?;
                 return Ok(Some((View::Overview, files)));
@@ -379,8 +395,8 @@ mod tests {
     use super::*;
     use crate::diff::sides::Source;
     use crate::diff::tests::{
-        TWO_RUNS, commit_all, diff_at, diff_from, last_commit, log_at, repo_with, run_diff_in,
-        setup_test_repo, write_files,
+        TWO_RUNS, commit_all, diff_at, diff_from, file_then_folder, last_commit, log_at, repo_with,
+        run_diff_in, setup_test_repo, write_files,
     };
     use crate::git::tests::{git, repo};
 
@@ -406,6 +422,36 @@ mod tests {
                 assert!(!out.contains(&format!(" {hidden}")), "{scope}: {out}");
             }
         }
+    }
+
+    /// A folder that replaced a file is a folder in the diff that has the file
+    /// alone too: it lists what changed, and holds no function to look up.
+    #[test]
+    fn a_folder_in_the_place_of_a_changed_file_is_a_folder() {
+        let dir = file_then_folder();
+        let diff = |scope| diff_at(dir.path(), last_commit(), Some(scope));
+        let listed = diff("item/").unwrap();
+        assert!(listed.starts_with("# Diff: HEAD"), "{listed}");
+        assert_eq!(diff("item").unwrap(), listed);
+        for scope in ["item:a", "item/:a"] {
+            let err = diff(scope).unwrap_err();
+            assert!(
+                matches!(err, DiffError::FunctionInDirectory { .. }),
+                "{scope}: {err}"
+            );
+        }
+    }
+
+    /// A patch does not say where its files lie, so a folder of the name in
+    /// the caller's directory says nothing about them.
+    #[test]
+    fn a_folder_on_disk_is_not_the_file_a_patch_names() {
+        let dir = file_then_folder();
+        let patch = dir.path().join("p.patch");
+        let text = git(dir.path(), &["diff", "HEAD~1", "HEAD"]);
+        fs::write(&patch, text).unwrap();
+        let out = diff_at(dir.path(), Source::Patch(patch), Some("item")).unwrap();
+        assert!(out.starts_with("# Diff: item ("), "{out}");
     }
 
     /// A file that is there and did not change is not another one whose path

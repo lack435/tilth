@@ -123,6 +123,17 @@ pub(super) fn log_at(root: &Path, range: &str, scope: Option<&str>) -> Result<St
     })
 }
 
+/// A repository whose last commit changed the file `item`, which is a folder
+/// that git does not track on disk.
+pub(super) fn file_then_folder() -> tempfile::TempDir {
+    let dir = repo_with(&[("item", "old\n")]);
+    write_files(dir.path(), &[("item", "new\n")]);
+    commit_all(dir.path(), "change item");
+    fs::remove_file(dir.path().join("item")).unwrap();
+    fs::create_dir(dir.path().join("item")).unwrap();
+    dir
+}
+
 pub(super) fn last_commit() -> Source {
     Source::Rev("HEAD~1..HEAD".to_string())
 }
@@ -1064,6 +1075,11 @@ fn each_kind_of_changed_file_says_how_it_changed() {
         assert!(overview.contains(&line), "{line:?} in:\n{overview}");
         let (path, _) = what.split_once(' ').unwrap();
         let detail = diff_at(p, source(), Some(path)).unwrap();
+        // A submodule is a folder, so its scope lists what changed there.
+        if p.join(path).is_dir() {
+            assert!(detail.contains(&line), "{line:?} in:\n{detail}");
+            return;
+        }
         let head = format!("# Diff: {what}{symbols}");
         assert!(detail.starts_with(&head), "{head:?} in:\n{detail}");
     };
