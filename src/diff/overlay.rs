@@ -7,13 +7,14 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use tilth_core::program::lang::outline_language;
+use tilth_core::program::source::strip_bom;
 use tilth_core::{FileType, detect_file_type_with_content};
 
-use super::change::{FileOverlay, LineCounts, SymbolChange};
+use super::change::{FileOverlay, LineCounts, MarkChange, SymbolChange};
 use super::error::Unread;
 use super::gaps::{self, Region, ViewLine};
 use super::matching::{is_import_or_export, match_with_texts};
-use super::parse::{DiffLineKind, FileDiff, FileStatus, Hunk, parse_unified_diff};
+use super::parse::{DiffLine, DiffLineKind, FileDiff, FileStatus, Hunk, parse_unified_diff};
 use super::sides::{Side, Sides, Texts, file_under};
 use super::symbols::{DiffSymbol, build_diff_symbols};
 
@@ -52,6 +53,7 @@ pub(super) fn compute_overlay(file_diff: &FileDiff, texts: &Texts) -> Unlinked {
         }
         _ => path.to_path_buf(),
     };
+    let (hunks, mark) = without_marks(&file_diff.hunks);
     let mut overlay = FileOverlay {
         path: named(heading_side, &file_diff.path),
         old_path: file_diff
@@ -60,9 +62,10 @@ pub(super) fn compute_overlay(file_diff: &FileDiff, texts: &Texts) -> Unlinked {
             .map(|path| named(&sides.old, path)),
         status: file_diff.status,
         mode: file_diff.mode,
+        mark,
         symbol_changes: Vec::new(),
         other_lines: Vec::new(),
-        lines: (!file_diff.is_binary).then(|| count_changed_lines(&file_diff.hunks)),
+        lines: (!file_diff.is_binary).then(|| count_changed_lines(&hunks)),
         conflicts: Vec::new(),
         is_generated: file_diff.is_generated,
         is_binary: file_diff.is_binary,
@@ -85,7 +88,8 @@ pub(super) fn compute_overlay(file_diff: &FileDiff, texts: &Texts) -> Unlinked {
         }
         Ok((old, new)) => {
             let old_path = file_diff.old_path.as_deref().unwrap_or(&file_diff.path);
-            let changes = symbol_changes(old_path, &file_diff.path, &old, &new);
+            let (old, new_text) = (strip_bom(&old), strip_bom(&new));
+            let changes = symbol_changes(old_path, &file_diff.path, old, new_text);
             (changes, new)
         }
     };
@@ -94,7 +98,7 @@ pub(super) fn compute_overlay(file_diff: &FileDiff, texts: &Texts) -> Unlinked {
         matched.retain(|(change, _)| !is_import_or_export(change.kind));
     }
     let (mut changes, alone): (Vec<_>, Vec<_>) = matched.into_iter().unzip();
-    overlay.other_lines = attribute_lines(&file_diff.hunks, &mut changes, &new);
+    overlay.other_lines = attribute_lines(&hunks, &mut changes, strip_bom(&new));
     overlay.symbol_changes = changes;
     let may_move = |symbol: &DiffSymbol| !is_import_or_export(symbol.identity.kind);
     let alone = (0..).zip(alone);
@@ -127,6 +131,42 @@ impl From<FileOverlay> for Unlinked {
         let alone = Vec::new();
         Self { overlay, alone }
     }
+}
+
+/// `hunks` without the byte-order mark of a file's first line, and whether
+/// one side alone has it. A first line that only gained or lost the mark has
+/// not changed, so its two versions become one line of context.
+fn without_marks(hunks: &[Hunk]) -> (Cow<'_, [Hunk]>, Option<MarkChange>) {
+    let is_marked =
+        |line: &DiffLine| line.line == 1 && strip_bom(&line.content).len() < line.content.len();
+    let has_mark = |hunk: &Hunk| hunk.lines.iter().any(is_marked);
+    if !hunks.first().is_some_and(has_mark) {
+        return (Cow::Borrowed(hunks), None);
+    }
+    let mut hunks = hunks.to_vec();
+    let lines = &mut hunks[0].lines;
+    let first = |kind| {
+        let is_first = |line: &DiffLine| line.line == 1 && line.kind == kind;
+        lines.iter().position(is_first)
+    };
+    let sides = first(DiffLineKind::Removed).zip(first(DiffLineKind::Added));
+    let marked = sides.map(|(old, new)| (is_marked(&lines[old]), is_marked(&lines[new])));
+    for line in lines.iter_mut().filter(|line| is_marked(line)) {
+        line.content = strip_bom(&line.content).to_owned();
+    }
+    let mark = match marked {
+        Some((false, true)) => Some(MarkChange::Added),
+        Some((true, false)) => Some(MarkChange::Removed),
+        _ => None,
+    };
+    if let Some((old, new)) = sides
+        && mark.is_some()
+        && lines[old].content == lines[new].content
+    {
+        lines[old].kind = DiffLineKind::Context;
+        lines.remove(new);
+    }
+    (Cow::Owned(hunks), mark)
 }
 
 /// Added and removed lines in a file's patch.
@@ -246,7 +286,6 @@ mod tests {
 
     use super::*;
     use crate::diff::change::ChangeType;
-    use crate::diff::parse::DiffLine;
     use crate::diff::sides::Source;
     use crate::diff::tests::{
         commit_all, diff_at, diff_from, last_commit, repo_with, repo_with_two_runs_changed,

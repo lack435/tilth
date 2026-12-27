@@ -57,7 +57,7 @@ pub(crate) struct ModeChange {
     pub new: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Hunk {
     pub old_start: u32,
     pub old_count: u32,
