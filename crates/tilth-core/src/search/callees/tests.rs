@@ -531,7 +531,7 @@ fn a_cpp_call_by_a_namespace_finds_what_a_macro_puts_there() {
         callees_of_run(&files),
         [
             "grow fmt.h:4",
-            "format fmt.h:1 by name",
+            "format fmt.h:2 by name",
             "sort extern",
             "write extern"
         ]
@@ -555,7 +555,7 @@ fn a_cpp_call_on_this_finds_a_member_whose_class_a_macro_hides() {
     ];
     assert_eq!(
         callees_of_run(&files),
-        ["grow buffer.h:1 by name", "shrink extern"]
+        ["grow buffer.h:2 by name", "shrink extern"]
     );
 }
 

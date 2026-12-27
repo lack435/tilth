@@ -24,8 +24,7 @@ const STATEMENTS: &[&str] = &[
     "USTRUCT",
 ];
 
-/// Its annotations that can also stand inside a declaration. A macro that
-/// declares what it is given, as `SLATE_ARGUMENT_DEPRECATED` does, is none.
+/// Its annotations that can also stand inside a declaration.
 const INSIDE: &[&str] = &[
     "UE_DEPRECATED",
     "UE_DEPRECATED_FORGAME",
@@ -38,6 +37,37 @@ const INSIDE: &[&str] = &[
 /// such a word does.
 pub(crate) const TYPE_WORDS: &[&str] = &["class", "struct", "union", "enum"];
 
+/// What starts a declaration and cannot follow the type of one. So a macro on
+/// the line above is a statement: `END_INCLUDES` above `class Till {`.
+const DECLARES: &[&str] = &[
+    "bool",
+    "char",
+    "class",
+    "double",
+    "enum",
+    "extern",
+    "float",
+    "friend",
+    "int",
+    "namespace",
+    "private",
+    "protected",
+    "public",
+    "static",
+    "struct",
+    "template",
+    "typedef",
+    "union",
+    "using",
+    "virtual",
+    "void",
+];
+
+/// What can stand behind the parameters of a function.
+const AFTER_PARAMETERS: &[&str] = &[
+    "const", "final", "noexcept", "override", "requires", "throw", "try", "volatile",
+];
+
 /// Whether `word` names what a module of Unreal exports by: `CORE_API`.
 pub(crate) fn is_export(word: &str) -> bool {
     word.len() > "_API".len() && word.ends_with("_API") && is_macro_shaped(word)
@@ -49,6 +79,20 @@ pub(crate) fn is_macro_shaped(word: &str) -> bool {
     let mut bytes = word.bytes();
     word.contains(|c: char| c.is_ascii_uppercase())
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Whether `word` looks like a macro that stands for a statement. `BOOL` is as
+/// a rule a type.
+fn is_statement_shaped(word: &str) -> bool {
+    is_macro_shaped(word) && word.contains('_')
+}
+
+/// Whether `gap`, from the end of a word to the next, has an empty line or a
+/// directive.
+fn is_apart(gap: &str) -> bool {
+    let mut lines = gap.split('\n').skip(1).map(str::trim).peekable();
+    std::iter::from_fn(|| lines.next().filter(|_| lines.peek().is_some()))
+        .any(|line| line.is_empty() || line.starts_with('#'))
 }
 
 /// Whether `word` is an annotation of Unreal: `UPROPERTY`.
@@ -72,8 +116,12 @@ pub(crate) fn misread(text: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut scanner = Scanner { text, at: 0 };
     let mut before: Option<Token> = None;
+    let mut scopes = Scopes::default();
+    // How far the looks ahead for a statement went that found none.
+    let mut looked = 0;
     while let Some(token) = scanner.next() {
-        let mut last = token;
+        let mut last = Some(token);
+        scopes.pass(before, token);
         if let Kind::Word(word) = token.kind {
             if TYPE_WORDS.contains(&word) {
                 if let Some(head) = scanner.head_macros(word) {
@@ -85,15 +133,23 @@ pub(crate) fn misread(text: &str) -> Vec<Range<usize>> {
                     found.push(token.start..end);
                     scanner.at = end;
                     // What stands before the macro stands before what follows.
-                    if let Some(before) = before {
-                        last = before;
-                    }
+                    last = before;
                 }
             } else if is_export(word) && scanner.exports(before) {
                 found.push(token.start..token.end);
+            } else if token.start >= looked && scopes.holds_declarations() && is_macro_shaped(word)
+            {
+                match scanner.statement_end(before, token, word) {
+                    Ok(end) => {
+                        found.push(token.start..end);
+                        scanner.at = end;
+                        last = before;
+                    }
+                    Err(end) => looked = end,
+                }
             }
         }
-        before = Some(last);
+        before = last;
     }
     found
 }
@@ -128,6 +184,39 @@ struct Token<'t> {
     kind: Kind<'t>,
     start: usize,
     end: usize,
+}
+
+/// The braces around a token.
+#[derive(Default)]
+struct Scopes {
+    /// Whether each open brace holds declarations: that of a class or a
+    /// namespace does, and that of an enum or a function does not.
+    open: Vec<bool>,
+    /// Whether the next brace to open will.
+    declares: bool,
+}
+
+impl Scopes {
+    fn pass(&mut self, before: Option<Token>, token: Token) {
+        match token.kind {
+            Kind::Word("class" | "struct" | "union" | "namespace") => {
+                self.declares = before.map(|before| before.kind) != Some(Kind::Word("enum"));
+            }
+            // `extern "C" {`
+            Kind::Word("extern") => self.declares = true,
+            Kind::Word("enum") | Kind::Sign(b';' | b'(' | b'=') => self.declares = false,
+            Kind::Sign(b'{') => self.open.push(std::mem::take(&mut self.declares)),
+            Kind::Sign(b'}') => {
+                self.open.pop();
+                self.declares = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn holds_declarations(&self) -> bool {
+        self.open.last().is_none_or(|declares| *declares)
+    }
 }
 
 /// The tokens of `text` from `at`, without comments and directives.
@@ -365,6 +454,53 @@ impl<'t> Scanner<'t> {
             }
         });
         (stands && after.peek() != Some(Kind::Sign(b'{')) && !declares()).then_some(after.at)
+    }
+
+    /// Where the statement ends that macro `token`, which is `word`, is without
+    /// a semicolon, on lines of its own among declarations: `FIELD(int, a)`,
+    /// `END_INCLUDES`. The grammar runs it into what follows. For any
+    /// other word, how far this looked.
+    fn statement_end(
+        self,
+        before: Option<Token>,
+        token: Token,
+        word: &str,
+    ) -> Result<usize, usize> {
+        let starts = before.is_none_or(|before| {
+            matches!(before.kind, Kind::Sign(b';' | b'{' | b'}' | b':'))
+                && self.text[before.end..token.start].contains('\n')
+        });
+        if !starts {
+            return Err(self.at);
+        }
+        let mut after = self;
+        let takes_arguments = after.peek() == Some(Kind::Sign(b'('));
+        if takes_arguments && after.skip_arguments().is_none() {
+            return Err(after.at);
+        }
+        let end = after.at;
+        let next = after.next();
+        let gap = &self.text[end..next.map_or(self.text.len(), |next| next.start)];
+        let is_statement = match next.map(|next| next.kind) {
+            None | Some(Kind::Sign(b'}')) => true,
+            Some(_) if !gap.contains('\n') => false,
+            // `RESULT(int)` above `run() const;` and `OPEN(int a)` above
+            // `const {` are parts of a function.
+            Some(Kind::Word(next)) if takes_arguments => !AFTER_PARAMETERS.contains(&next),
+            // `COIN_TYPE` above `run();` is the type of what it returns. No
+            // type stands so far above.
+            Some(Kind::Word(next)) => {
+                DECLARES.contains(&next) || is_statement_shaped(next) || is_apart(gap)
+            }
+            Some(Kind::Sign(b'~')) => true,
+            Some(Kind::Sign(b'[')) => after.byte(0) == Some(b'['),
+            Some(_) => false,
+        };
+        if is_statement && (takes_arguments || is_statement_shaped(word)) {
+            Ok(end)
+        } else {
+            Err(after.at)
+        }
     }
 
     /// Whether the export macro just read stands before a declaration, or in
@@ -618,6 +754,86 @@ mod tests {
         }
     }
 
+    /// A macro on lines of its own, without a semicolon, runs into what follows.
+    #[test]
+    fn a_macro_that_stands_for_a_statement_is_masked() {
+        for (text, macros) in [
+            (
+                "class Till\n{\n\tDECLARE_TILL(Till, \"a)\", b::c<int>)\n\tint a;\n};",
+                &["DECLARE_TILL(Till, \"a)\", b::c<int>)"][..],
+            ),
+            (
+                "struct Till {\npublic:\n\tFIELD(int,\n\t\ta) // why\n\n\tFIELD(int, b)\n};",
+                &["FIELD(int,\n\t\ta)", "FIELD(int, b)"],
+            ),
+            (
+                "BEGIN_LIST(Till)\n\tITEM(int, a)\nEND_LIST()\nint b;",
+                &["BEGIN_LIST(Till)", "ITEM(int, a)", "END_LIST()"],
+            ),
+            ("namespace shop {\nFIELD(a)\n~Till();\n}", &["FIELD(a)"]),
+            (
+                "extern \"C\" {\nFIELD(a)\n[[nodiscard]] int b();\n}",
+                &["FIELD(a)"],
+            ),
+            (
+                "OPEN_INCLUDES\n#include <a.h>\nSHUT_INCLUDES\n\nTill a;",
+                &["OPEN_INCLUDES", "SHUT_INCLUDES"],
+            ),
+            (
+                "class Till {\n\tBEGIN_MAP\n\t\tMAP_ITEM(\"a\", a);\n\tEND_MAP\n};",
+                &["BEGIN_MAP", "END_MAP"],
+            ),
+            (
+                "class Till {\n\tTILL_BODY\npublic:\n\tint a;\n};",
+                &["TILL_BODY"],
+            ),
+            // Code after a type is not in it.
+            (
+                "enum Side { L };\nvoid f() { }\nFIELD(a)\nint b;",
+                &["FIELD(a)"],
+            ),
+        ] {
+            for text in [text.to_owned(), text.replace('\n', "\r\n")] {
+                let found: Vec<String> = misread(&text)
+                    .into_iter()
+                    .map(|at| text[at].replace('\r', ""))
+                    .collect();
+                assert_eq!(found, macros, "{text:?}");
+                masked(&text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_macro_that_is_part_of_a_declaration_stays() {
+        for text in [
+            // It heads a function, or is its constructor.
+            "TEST(Till, Open)\n{\n}",
+            "struct TILL {\n\tTILL(int a)\n\t\t: b(a) { }\n\tTILL()\n\t\tnoexcept;\n};",
+            "class Till {\n\tARGS(Till)\n\t\t: a(1)\n\t{ }\n};",
+            // It is the type of what follows, or may be.
+            "COIN_TYPE\nrun(int a) { }",
+            "COIN_TYPE\n// why\nTill::run() { }",
+            "BOOL\n\nrun();",
+            "class Till {\n\tCOIN_TYPE\n\trun();\n};",
+            // With a semicolon, or more on its line, the grammar reads it.
+            "FIELD(a);\nint b;",
+            "FIELD(a) int b;",
+            "int a FIELD(b)\nint c;",
+            // An enumerator, a value and a call.
+            "enum class Side : int {\n\tFAR_LEFT\n};",
+            "enum Side {\n\tSIDE(LEFT)\n\tFAR_RIGHT\n};",
+            "int a[] = {\n\tFIELD(a)\n};",
+            "void f() {\n\tCHECK(a)\n\tg();\n}",
+            "struct Till make() {\n\tCHECK(a)\n\tg();\n}",
+            "namespace shop {\nvoid f() {\n\tif (a) {\n\t\tCHECK(a)\n\t}\n\tCHECK(b)\n}\n}",
+            // It does not close.
+            "FIELD(a\nint b;",
+        ] {
+            assert_eq!(masked(text), text);
+        }
+    }
+
     #[test]
     fn what_is_no_macro_of_these_stays() {
         for text in [
@@ -634,7 +850,6 @@ mod tests {
             "int UMETA; int UPROPERTY[2];",
             "int UE_DEPRECATED(int value); int UMETA(); Box<int> UPARAM(int a);",
             "int UE_DEPRECATED(int value) { return UMETA(value); }",
-            "SLATE_ARGUMENT_DEPRECATED(int, Rate)",
             // A type that is only used, however it is spelled.
             "struct RECT bounds() { return r; }",
             "struct RECT r{0, 0}; struct RECT s{}; struct RECT t{a, b};",
@@ -717,6 +932,12 @@ mod tests {
             "UMETA(\"",
             "UMETA(R\"x(",
             "class A_API\n#define B \\\n",
+            ":\nA_B(",
+            ":\nA_B\n\n",
+            ";\nA_B(a)\n",
+            ";\nA_B\n",
+            "{\nA_B(",
+            "namespace a {\nA_B(:\n",
             "((((",
         ] {
             let text = part.repeat(100_000 / part.len());
@@ -778,6 +999,33 @@ mod tests {
                     "struct Till:3",
                     "function Till:6",
                     "field b:7",
+                ],
+            ),
+            (
+                "struct Coin : public Metal\n{\n\tDECLARE_COIN(Coin, \"Coin\", \"a|b\", \"\")\n\tCOIN_KIND(\"Gold\", a::b(), \"c\")\nprivate:\n\tint grams;\npublic:\n\tCoin(int a);\n};\nenum class Side : int { L };\n",
+                &[
+                    "struct Coin:1",
+                    "field grams:6",
+                    "function Coin:8",
+                    "enum Side:10",
+                    "field L:10",
+                ],
+            ),
+            (
+                "OPEN_INCLUDES\n#include <a.h>\n#include <b.h>\nSHUT_INCLUDES\n\nclass Till : public Box<A, B>\n{\n\tint a;\n};\n",
+                &["class Till:6", "field a:8"],
+            ),
+            (
+                "class Till : public Box\n{\n\tBEGIN_ITEMS(Items, )\n\t\tITEM(int, a)\n\t\tITEM(Box<int>, b)\n\tEND_ITEMS()\n};\n\nvoid Till::run()\n{\n}\n",
+                &["class Till:1", "function run:9"],
+            ),
+            (
+                "namespace a::b\n{\nstruct Till : public Box\n{\n\tint c;\n\tBEGIN_MAP\n\t\tMAP_ITEM(c);\n\tEND_MAP\n};\nstruct Lid { };\n}\n",
+                &[
+                    "module a::b:1",
+                    "struct Till:3",
+                    "field c:5",
+                    "struct Lid:10",
                 ],
             ),
             (
