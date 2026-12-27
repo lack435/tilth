@@ -1,6 +1,7 @@
 //! The definition a grok is about: its target's text read as a name or as a
 //! line of a file, and that resolved to a definition and its file.
 
+use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -85,8 +86,11 @@ pub(super) fn resolve_by_name(
     let top = result.matches.first().map(|top| {
         let declared = top.linked().filter(|top| !top.has_body());
         let body = declared.and_then(|declared| {
-            let is_body = |m: &&Hit| m.linked().is_some_and(|m| m.is_body_of(declared));
-            result.matches.iter().find(is_body)
+            let named = |m: &Hit| m.linked()?.as_body_of(declared);
+            let bodies = result.matches.iter().filter_map(|m| Some((named(m)?, m)));
+            // The first of those that name the most.
+            let body = bodies.min_by_key(|(named, _)| Reverse(*named));
+            body.map(|(_, body)| body)
         });
         body.unwrap_or(top)
     });

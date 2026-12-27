@@ -173,6 +173,12 @@ fn grok_opens_the_body_of_what_the_top_match_declares() {
             "int bank::Till::run(int a) { return 0; }\nint Till::run(int a) { return a; }\n",
             2,
         ),
+        // The first may be another `Till`'s.
+        (
+            "namespace shop {\nclass Till {\n  int run(int a);\n};\n}\n",
+            "int Till::run(int a) { return 0; }\nint shop::Till::run(int a) { return a; }\n",
+            2,
+        ),
     ] {
         for nl in ["\n", "\r\n"] {
             let tmp = tempfile::tempdir().unwrap();
@@ -222,6 +228,12 @@ fn grok_stays_at_a_declaration_whose_body_is_not_there() {
             3,
             "a.cpp",
             "int bank::Till::run(int a) { return a; }\n",
+        ),
+        (
+            "class Till {\n  int run(int a);\n};\n",
+            2,
+            "a.cpp",
+            "int shop::Till::run(int a) { return a; }\nnamespace bank { int Till::run(int a) { return a; } }\n",
         ),
     ] {
         let tmp = tempfile::tempdir().unwrap();

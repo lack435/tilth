@@ -181,16 +181,15 @@ impl Linked {
         self.has_body
     }
 
-    /// Whether this is the body of `declared`, which has its name: one that no
-    /// type or module holds is of one that none does, and else what holds them
-    /// agrees as far as both say it, since a `using` can leave some out.
+    /// How many types and modules this names around it, if it can be the body
+    /// of `declared`, which has its name. A declaration stands in all that hold
+    /// it, and a `using` lets the body leave out the outer ones, but not all.
     #[must_use]
-    pub fn is_body_of(&self, declared: &Self) -> bool {
+    pub fn as_body_of(&self, declared: &Self) -> Option<usize> {
         let (body, declared) = (&self.holders, &declared.holders);
-        let shared = body.len().min(declared.len());
-        self.has_body
-            && (shared > 0 || body.len() == declared.len())
-            && body[body.len() - shared..] == declared[declared.len() - shared..]
+        let is_body =
+            self.has_body && declared.ends_with(body) && body.is_empty() == declared.is_empty();
+        is_body.then_some(body.len())
     }
 }
 
