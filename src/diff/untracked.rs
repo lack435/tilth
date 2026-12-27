@@ -5,8 +5,9 @@ use std::io;
 use std::path::Path;
 
 use rayon::prelude::*;
+use tilth_core::program::lang::is_too_large;
 use tilth_core::program::source;
-use tilth_core::program::source::{MAX_FILE_SIZE, OpenFile};
+use tilth_core::program::source::OpenFile;
 
 use super::change::FileOverlay;
 use super::error::Unread;
@@ -63,7 +64,7 @@ enum Content {
 }
 
 /// The overlay of the untracked file at `path`, whose whole content is
-/// added. A binary file is named, and a file over [`MAX_FILE_SIZE`] is named
+/// added. A binary file is named, and one that is [too large](is_too_large) is named
 /// and not read.
 fn added(path: &Path, sides: &Sides, repo: &Path) -> Unlinked {
     let mut file_diff = FileDiff {
@@ -95,13 +96,13 @@ fn added(path: &Path, sides: &Sides, repo: &Path) -> Unlinked {
     file
 }
 
-/// The file at `path`, read only when it is within [`MAX_FILE_SIZE`]. A
+/// The file at `path`, read only when it is not [too large](is_too_large). A
 /// pipe, socket or device reads as empty text, as everywhere in tilth.
 fn content(path: &Path) -> io::Result<Content> {
     let Some(mut file) = OpenFile::open(path)? else {
         return Ok(Content::Text(String::new()));
     };
-    if file.len() > MAX_FILE_SIZE {
+    if is_too_large(path, file.len()) {
         return Ok(Content::TooLarge);
     }
     Ok(source::into_text(file.read_all()?).map_or(Content::Binary, Content::Text))
@@ -281,7 +282,7 @@ mod tests {
     #[test]
     fn an_untracked_file_over_the_size_limit_is_named_not_read() {
         let dir = repo_with(&[("src/lib.rs", "fn old() {}\n")]);
-        let filler = "// filler line\n".repeat(40_000);
+        let filler = "// filler line\n".repeat(80_000);
         let big = format!("{filler}fn hidden() {{}}\n");
         assert!(big.len() as u64 > tilth_core::program::source::MAX_FILE_SIZE);
         write_files(dir.path(), &[("src/big.rs", &big)]);

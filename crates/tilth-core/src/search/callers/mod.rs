@@ -370,7 +370,7 @@ fn read_naming<T>(
     if !matches!(detect_file_type(path), FileType::Code(_)) {
         return None;
     }
-    if std::fs::metadata(path).ok()?.len() > crate::source::MAX_FILE_SIZE {
+    if crate::lang::is_too_large(path, std::fs::metadata(path).ok()?.len()) {
         let any_of: Vec<&str> = words.iter().map(String::as_str).collect();
         return oversized_code_holding(path, &any_of).then_some(Scan::TooLarge);
     }
@@ -428,7 +428,7 @@ pub(super) fn owners_in_file(parsed: &Parsed, names: &HashSet<String>) -> Vec<(S
 /// `new`. The check streams the file, so any size costs a few chunks.
 #[must_use]
 pub fn oversized_code_holding(path: &Path, words: &[&str]) -> bool {
-    let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > crate::source::MAX_FILE_SIZE);
+    let too_big = std::fs::metadata(path).is_ok_and(|m| crate::lang::is_too_large(path, m.len()));
     if !too_big {
         return false;
     }

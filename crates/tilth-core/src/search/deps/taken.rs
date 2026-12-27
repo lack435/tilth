@@ -17,6 +17,7 @@ use crate::imports::{Taken, written_out};
 use crate::lang::definitions::{Reader, Thing};
 use crate::lang::detect_file_type_with_content;
 use crate::lang::import_rules::{Binding, Import, Members, Reference, is_under};
+use crate::lang::is_too_large;
 use crate::lang::spec::{Bases, LangSpec};
 use crate::lang::table::spec;
 use crate::lang::treesitter::{FUNCTION_KINDS, has_child};
@@ -68,6 +69,11 @@ impl Uses<'_> {
     }
 }
 
+/// Whether the file at `path` is small enough to parse.
+fn is_small(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|data| !is_too_large(path, data.len()))
+}
+
 /// The files that hold what an import takes, read when first asked for.
 pub(crate) struct Files<'a> {
     paths: &'a [PathBuf],
@@ -89,7 +95,8 @@ impl<'a> Files<'a> {
 
     /// Those of `paths` that hold one of `words`.
     pub(crate) fn holding(paths: &'a [PathBuf], words: &[&str], bloom: &BloomFilterCache) -> Self {
-        let files = paths.iter().filter_map(|path| {
+        let files = paths.iter().filter(|path| is_small(path));
+        let files = files.filter_map(|path| {
             let text = read_with_bloom_check(path, words, bloom, MAX_FILE_SIZE)?;
             let FileType::Code(lang) = detect_file_type_with_content(path, &text) else {
                 return None;
@@ -488,8 +495,7 @@ pub(crate) fn passed_on(
         if seen.len() == MAX_PASSING_FILES || !seen.insert(file.clone()) {
             continue;
         }
-        let is_small = std::fs::metadata(&file).is_ok_and(|data| data.len() <= MAX_FILE_SIZE);
-        let Some(parsed) = is_small.then(|| read_code(&file)).flatten() else {
+        let Some(parsed) = is_small(&file).then(|| read_code(&file)).flatten() else {
             continue;
         };
         let user = User::new(&file, &parsed);

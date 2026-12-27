@@ -197,6 +197,7 @@ pub(crate) struct FileOverlay {
     pub old_path: Option<PathBuf>,
     pub status: FileStatus,
     pub mode: Option<ModeChange>,
+    pub mark: Option<MarkChange>,
     pub symbol_changes: Vec<SymbolChange>,
     /// Patch lines outside every changed symbol: all of them for a file
     /// with no outline. What lies between them stands there too.
@@ -225,6 +226,7 @@ impl FileOverlay {
             old_path,
             status,
             mode: None,
+            mark: None,
             symbol_changes: Vec::new(),
             other_lines: Vec::new(),
             lines: None,
@@ -243,6 +245,14 @@ impl FileOverlay {
     pub(crate) fn changed_symbols(&self) -> impl Iterator<Item = &SymbolChange> {
         self.symbol_changes.iter().filter(|c| c.is_changed())
     }
+}
+
+/// What became of the byte-order mark a file may start with. It is no text of
+/// the first line, so that line has not changed by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkChange {
+    Added,
+    Removed,
 }
 
 /// Added and removed lines in a file's patch.

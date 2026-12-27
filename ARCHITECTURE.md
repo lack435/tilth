@@ -71,7 +71,7 @@ All parsing goes through `parser::tree`, and that of code through `Parsed`, whic
 - **Nest too deeply.** tilth walks trees by recursion, and an overflowing stack ends the process. A tree of more than 1,000 levels is refused. The deepest of 36,000 real files had 742.
 - **Lose its way in a merge conflict.** The text is parsed again without the conflict markers, with both sides or with the one that reads best. An answer names a side that could not be read.
 
-Files over 500 KB are not parsed. If one contains the name you look for, the answer says so. Text search has no such limit.
+Code over 1 MB is not parsed, nor any other file over 500 KB, generated and minified code among them. If one contains the name you look for, the answer says so. Text search has no such limit.
 
 Bytes become text in one place (`source::into_text`). A zero byte in the first 512 means a binary file, and in any other file, bytes that are not UTF-8 become `U+FFFD`. An edit reads strictly and refuses such a file, because it has to write it back.
 

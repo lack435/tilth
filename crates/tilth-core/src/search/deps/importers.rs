@@ -420,7 +420,7 @@ fn imports_one_of(
         return None;
     }
     let meta = std::fs::metadata(file).ok()?;
-    if meta.len() > crate::source::MAX_FILE_SIZE {
+    if crate::lang::is_too_large(file, meta.len()) {
         let modules = wanted.iter().filter_map(|w| w.module_name.as_deref());
         let modules: Vec<&str> = modules.collect();
         return crate::source::file_mentions(file, &modules).then_some(Scan::TooLarge);

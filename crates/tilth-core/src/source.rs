@@ -29,14 +29,19 @@ use std::path::Path;
 const BOM: &str = "\u{feff}";
 
 /// Files larger than this are not parsed or read whole: symbol search,
-/// callers, callees, deps and the parse cache all skip them, and a read
-/// outlines them with at most 100 entries. The one limit for all of them;
-/// only Go's same-package callee scan, which parses up to 20 sibling files
-/// per call, keeps a tighter bound. Symbol search, callers, grok and deps
-/// name a skipped file that holds the query, so a skip is never silent
-/// there. Text and regex search stream a file through [`LineBlocks`], so
-/// they search one of any size.
-pub const MAX_FILE_SIZE: u64 = 500_000;
+/// callers, callees, deps and the parse cache all skip them. People write
+/// source files of this size, an engine's main ones among them; past it a file
+/// is nearly always generated. Any other file has the lower limit
+/// [`MAX_DATA_SIZE`], and `lang::is_too_large` tells which holds; only Go's
+/// same-package callee scan, which parses up to 20 sibling files per call,
+/// keeps a tighter bound. Symbol search, callers, grok and deps name a skipped
+/// file that holds the query, so a skip is never silent there. Text and regex
+/// search stream a file through [`LineBlocks`], so they search one of any size.
+pub const MAX_FILE_SIZE: u64 = 1_000_000;
+
+/// The limit in place of [`MAX_FILE_SIZE`] for a file that is no code, or that
+/// a machine wrote. A read outlines any file over it with at most 100 entries.
+pub const MAX_DATA_SIZE: u64 = 500_000;
 
 /// The directories no walk enters: build output, dependencies and the insides
 /// of version control. They are skipped with ignore files disabled too, as
@@ -80,20 +85,21 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
 
 /// The most of one line that a streamed text search holds, matches and
 /// shows: a longer line is cut to its first `MAX_LINE_LEN` bytes. It equals
-/// [`MAX_FILE_SIZE`], so a line of any file under the parse limit is
+/// [`MAX_DATA_SIZE`], so a line of any file under that limit is
 /// searched whole, and a line of any length costs this much memory. A text
 /// search names a file with a hit past the cut.
 pub const MAX_LINE_LEN: usize = 500_000;
 
 const _: () = assert!(
-    MAX_LINE_LEN as u64 == MAX_FILE_SIZE,
-    "a file under the parse limit must be searched whole"
+    MAX_LINE_LEN as u64 == MAX_DATA_SIZE,
+    "a file under the lower limit must be searched whole"
 );
 
-/// `MAX_FILE_SIZE` as people read it, for notes that name the limit.
+/// `MAX_DATA_SIZE` as people read it, for notes that name a limit: every file
+/// skipped for its size is over this one, whichever limit it has.
 #[must_use]
 pub fn max_file_size_label() -> String {
-    format!("{} KB", MAX_FILE_SIZE / 1000)
+    format!("{} KB", MAX_DATA_SIZE / 1000)
 }
 
 /// `text` without a leading byte-order mark.

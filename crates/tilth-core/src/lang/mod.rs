@@ -38,7 +38,12 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::data::DataFormat;
+use crate::lang::detection::{
+    is_generated_by_content, is_generated_code, is_lockfile, is_minified_by_content,
+    is_minified_by_name, read_head,
+};
 use crate::lang::table::spec;
+use crate::source::{MAX_DATA_SIZE, MAX_FILE_SIZE, OpenFile};
 use crate::types::{FileType, Lang};
 
 /// Extension → language lookup, built once from every `LangSpec.extensions`.
@@ -107,6 +112,48 @@ fn file_type_from_name(path: &Path) -> FileType {
         return FileType::StructuredData;
     }
     FileType::Other
+}
+
+/// Whether the file at `path`, of `len` bytes, is too large to parse or read
+/// whole: over [`MAX_FILE_SIZE`], or over [`MAX_DATA_SIZE`] and no code that
+/// people wrote. Only a file between the two is opened.
+#[must_use]
+pub fn is_too_large(path: &Path, len: u64) -> bool {
+    len > MAX_FILE_SIZE || len > MAX_DATA_SIZE && !is_written_code(path, len)
+}
+
+/// Whether the name of the file at `path`, of `len` bytes, says that a tool
+/// wrote it: the one rule for reads, searches and diffs. A lockfile is
+/// generated at any size. Code named as generators name it, `Foo.gen.cpp`, is
+/// what a project's own code calls, so it counts as any other until it is over
+/// [`MAX_DATA_SIZE`].
+#[must_use]
+pub fn is_generated(path: &Path, len: u64) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| {
+        let is_large_code =
+            || len > MAX_DATA_SIZE && matches!(detect_file_type(path), FileType::Code(_));
+        is_lockfile(name) || is_generated_code(name) && is_large_code()
+    })
+}
+
+/// Whether the file at `path`, over [`MAX_DATA_SIZE`], is code, and neither its name nor its first
+/// bytes say that a machine wrote it.
+fn is_written_code(path: &Path, len: u64) -> bool {
+    let is_code = matches!(
+        detect_file_type(path),
+        FileType::Code(lang) if outline_language(lang).is_some()
+    );
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !is_code || is_generated(path, len) || is_minified_by_name(name) {
+        return false;
+    }
+    let head = OpenFile::open(path).ok().flatten();
+    let head = head.and_then(|mut file| read_head(file.reader().ok()?).ok());
+    head.is_some_and(|head| !is_generated_by_content(&head) && !is_minified_by_content(&head))
 }
 
 /// Get the tree-sitter Language for a given Lang variant.

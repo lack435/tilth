@@ -1,89 +1,20 @@
-//! The walks behind the overview: how many source files the tree holds, and
-//! a sample of its top that says where they are.
+//! A sample of the top of the tree that says where its source files are.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::count::SourceCount;
 use super::{Deadline, OutOfTime};
-use crate::folders::Holds;
+use crate::folders::{self, Holds};
 use tilth_core::program::lang::{test_convention, test_dir};
-use tilth_core::program::table::spec;
 use tilth_core::program::walk::{base_walk_builder, narrow};
-use tilth_core::{FileType, Lang, WalkConfig, detect_file_type};
+use tilth_core::{Lang, WalkConfig};
 
 /// The depth of the deepest file the `dirs` and `tests` lines look at, below
 /// the root or the workspace member it is in: one two directories down.
 const SAMPLE_DEPTH: usize = 3;
-/// Source files per language, from a walk of the whole tree that may stop
-/// at its cap or its deadline.
-pub(super) struct SourceCount {
-    by_lang: HashMap<Lang, usize>,
-    /// Why the walk stopped.
-    pub(super) end: WalkEnd,
-}
-
-impl SourceCount {
-    /// The language of the most files, and how many are in it. A tie goes to
-    /// the name first in alphabetical order, since the map iterates in a
-    /// random one.
-    pub(super) fn primary(&self) -> Option<(Lang, usize)> {
-        let counts = self.by_lang.iter().map(|(&lang, &files)| (lang, files));
-        counts.min_by_key(|&(lang, files)| (Reverse(files), spec(lang).display))
-    }
-}
-
-/// Why the walk of the file count stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WalkEnd {
-    /// It looked at every entry, so the count is exact.
-    Finished,
-    /// It reached its cap with entries left, so the count is a lower bound,
-    /// as it is on every run over a tree that large.
-    Cap,
-    /// Its deadline passed with entries left, so the count is a lower bound
-    /// a faster run would have raised.
-    Deadline,
-}
-
-/// Count the source files under `root` by the walk policy every search
-/// uses. The walk looks at no more than `cap` entries and stops at
-/// `deadline`, so a huge tree stays within the overview's time limit and
-/// its count reads as a lower bound. `Err` when the deadline had passed
-/// before the walk began.
-pub(super) fn count_sources(
-    root: &Path,
-    walk: WalkConfig,
-    cap: usize,
-    deadline: Deadline,
-) -> Result<SourceCount, OutOfTime> {
-    if deadline.passed() {
-        return Err(OutOfTime);
-    }
-    let mut by_lang: HashMap<Lang, usize> = HashMap::new();
-    let mut entries = base_walk_builder(root, walk).build().flatten();
-    let mut seen = 0;
-    let end = loop {
-        let Some(entry) = entries.next() else {
-            break WalkEnd::Finished;
-        };
-        if seen == cap {
-            break WalkEnd::Cap;
-        }
-        if deadline.passed() {
-            break WalkEnd::Deadline;
-        }
-        seen += 1;
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        if let FileType::Code(lang) = detect_file_type(entry.path()) {
-            *by_lang.entry(lang).or_insert(0) += 1;
-        }
-    };
-    Ok(SourceCount { by_lang, end })
-}
 
 /// What the walk of the top of the tree found.
 #[derive(Default)]
@@ -129,7 +60,11 @@ impl Sample {
         dirs.retain(|(name, _)| {
             let mut folders = Path::new(name).ancestors();
             !folders.any(|dir| {
-                test_dir(dir, lang).is_some() || dir.file_name().and_then(Holds::below).is_some()
+                let name = dir.file_name();
+                test_dir(dir, lang).is_some()
+                    || name.is_some_and(|name| {
+                        Holds::below(name).is_some() || folders::is_foreign(name)
+                    })
             })
         });
         dirs.sort_by_key(|&(name, files)| (Reverse(files), name));
@@ -205,10 +140,12 @@ impl Units {
 /// The top of the tree the `dirs` and `tests` lines describe: files up to
 /// two directories below the root, or below the workspace member in
 /// `members` they are in, and directories down to that depth. `Err` when
-/// `deadline` passes before the walk is done.
+/// `deadline` passes before the walk is done. `count` tells the language of a
+/// file.
 pub(super) fn sample_files(
     root: &Path,
     members: &[PathBuf],
+    count: &SourceCount,
     walk: WalkConfig,
     deadline: Deadline,
 ) -> Result<Sample, OutOfTime> {
@@ -236,7 +173,7 @@ pub(super) fn sample_files(
             sample.dirs.extend(below.map(Path::to_path_buf));
         } else if ft.is_file() {
             let path = entry.path();
-            let FileType::Code(lang) = detect_file_type(path) else {
+            let Some(lang) = count.language(path) else {
                 continue;
             };
             sample.test_conventions.extend(test_convention(path, root));

@@ -346,7 +346,7 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
     // bundles.
     let file_size = match std::fs::metadata(path) {
         Ok(meta) => {
-            if meta.len() > tilth_core::program::source::MAX_FILE_SIZE {
+            if tilth_core::program::lang::is_too_large(path, meta.len()) {
                 return skipped(Skip::TooLarge);
             }
             meta.len()

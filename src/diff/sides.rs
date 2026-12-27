@@ -556,6 +556,31 @@ mod tests {
         assert!(out.contains("## a.rs (+1/−1, 1 symbol)"), "{out}");
     }
 
+    /// A file that only gains or loses the mark says so, and its first
+    /// definition has not changed. Where the first line changed too, it is
+    /// shown without the mark.
+    #[test]
+    fn a_byte_order_mark_that_comes_or_goes_is_no_change_to_the_first_line() {
+        let text = "fn one() {}\nfn two() {\n    2\n}\n";
+        let marked = format!("\u{feff}{text}");
+        let renamed = marked.replace("one", "uno");
+        for (old, new, shown) in [
+            (text, &*marked, "(+0/\u{2212}0, byte-order mark added)"),
+            (&marked, text, "(+0/\u{2212}0, byte-order mark removed)"),
+            (text, &renamed, "byte-order mark added"),
+        ] {
+            let dir = repo_with(&[("a.rs", old)]);
+            write_files(dir.path(), &[("a.rs", new)]);
+            for scope in [None, Some("a.rs")] {
+                let out =
+                    run_diff_in(dir.path(), Source::Uncommitted, scope, None, false, None).unwrap();
+                assert!(out.contains(shown), "{out}");
+                assert_eq!(out.contains("one"), new == renamed, "{out}");
+                assert!(!out.contains('\u{feff}'), "{out}");
+            }
+        }
+    }
+
     /// Git can be told to compare a binary file as text. The file on disk is
     /// not read as text, so its functions are not said to be gone.
     #[test]

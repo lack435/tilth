@@ -27,12 +27,15 @@ pub mod deps {
 }
 pub mod detection {
     pub use crate::lang::detection::{
-        MINIFIED_CHECK_THRESHOLD, is_generated_by_content, is_generated_by_name,
-        is_minified_by_content, is_minified_by_name, read_head, read_prefix,
+        MINIFIED_CHECK_THRESHOLD, is_generated_by_content, is_minified_by_content,
+        is_minified_by_name, read_head, read_prefix,
     };
 }
 pub mod lang {
-    pub use crate::lang::{outline_language, package_root, refine_lang, test_convention, test_dir};
+    pub use crate::lang::{
+        is_generated, is_too_large, outline_language, package_root, refine_lang, test_convention,
+        test_dir,
+    };
 }
 pub mod lines {
     pub use crate::lines::{line_of, lines_between};
@@ -61,9 +64,9 @@ pub mod siblings {
 }
 pub mod source {
     pub use crate::source::{
-        BINARY_WINDOW, LineBlocks, MAX_FILE_SIZE, MAX_LINE_LEN, OpenFile, STREAM_CHUNK, file_holds,
-        file_mentions, into_text, is_binary, max_file_size_label, read, read_chunks, read_source,
-        read_to_string, strip_bom, strip_bom_bytes,
+        BINARY_WINDOW, LineBlocks, MAX_DATA_SIZE, MAX_FILE_SIZE, MAX_LINE_LEN, OpenFile,
+        STREAM_CHUNK, file_holds, file_mentions, into_text, is_binary, max_file_size_label, read,
+        read_chunks, read_source, read_to_string, strip_bom, strip_bom_bytes,
     };
 }
 pub mod spec {
