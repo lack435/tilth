@@ -4,28 +4,36 @@
 //! not read builds. It looks where projects put them, the nearest first:
 //!
 //! 1. beside the including file;
-//! 2. in each folder above it, and in an `include` or `inc` there;
-//! 3. in an Unreal module, in the `Public`, `Private`, `Classes` and `Internal`
-//!    of the module;
-//! 4. in what other modules of its plugin, project and engine show: the module
-//!    that shares most of its path with the including one is the nearest.
+//! 2. in an Unreal module, in the folders above the file up to the module's own,
+//!    and then in the `Public`, `Private`, `Classes` and `Internal` of the module;
+//! 3. in what other modules of its plugin, project and engine show: the module
+//!    that shares most of its path with the including one is the nearest;
+//! 4. in the folders above that, or above the file where no module holds it.
+//!
+//! In each folder above the file, an `include` or `inc` there is looked in too.
+//!
+//! Other modules come before the folders above a module, although those are
+//! nearer on disk: Unreal's build gives the compiler the folders that modules
+//! show, and none above a module unless a build file names it. So a header that
+//! a module shows is one the build finds, and one in `Source/include` a guess.
 //!
 //! Where two files are equally near, neither is taken.
 //!
 //! What a folder shows is read once for the life of a [`Manifests`], as is each
 //! path asked for. The modules of a project are found by one walk, which stops
 //! at each module, and only for a caller with a scope: dependencies have one,
-//! and the hint after a read does not.
+//! and the hint after a read does not. A walk that is cancelled gives nothing.
 
 use std::collections::HashMap;
 use std::num::NonZero;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, PoisonError};
 
 use super::is_external;
 use crate::canonical;
 use crate::lang::import_rules::{Import, Reference, Target};
 use crate::manifests::{HeaderFolder, Headers, IncludeRoots, Manifests};
+use crate::types::Flag;
 
 /// How many folders above the including file are tried, but for those of its
 /// Unreal module, which are tried all. A project's own include folders are one
@@ -42,8 +50,9 @@ const OWN_FOLDERS: [&str; 4] = ["Public", "Private", "Classes", "Internal"];
 const SHOWN_FOLDERS: [&str; 3] = ["Public", "Classes", "Internal"];
 
 /// How deep below `Source` a module is looked for, and below `Plugins` a
-/// plugin. Unreal groups them two or three folders deep.
-const MAX_DEPTH: usize = 6;
+/// plugin. Unreal groups them in up to three folders, one in another. A folder
+/// of another project's code holds no module, and can be far deeper.
+const MAX_DEPTH: usize = 4;
 
 /// What a search for an include's file came to.
 enum Search {
@@ -85,41 +94,46 @@ fn search(source: &str, file: &Path, headers: &Headers) -> Option<Search> {
     if let Some(beside) = headers.file(dir, &path) {
         return Some(Search::Found(beside));
     }
-    let names = names_below_a_root(&path)?;
     // A name alone is likely a system header's, or a file of another folder
-    // that happens to share it. Only a module says where such a file is.
-    let is_specific = names > 1;
+    // that happens to share it. So it is looked for in the folders that hold
+    // headers, and not in every folder above the file.
+    let is_specific = names_below_a_root(&path)? > 1;
+    let above_file = |base: &Path, tiers: &[Vec<PathBuf>]| {
+        let here = headers.file(base, &path).filter(|_| is_specific);
+        here.map(Search::Found)
+            .or_else(|| headers.nearest_of(tiers, &path))
+    };
 
-    let module = headers.module_of(dir);
-    let root = headers.root_of(dir);
     let mut above = dir.ancestors().enumerate();
-    if let Some(module) = module {
-        for (_, base) in above.by_ref() {
-            let folder = headers.folder(base);
-            let is_module = base == module;
-            if is_module && let Some(found) = headers.nearest_of(&folder.tiers[..1], &path) {
-                return Some(found);
-            }
-            let rest = &folder.tiers[usize::from(is_module)..];
-            if (is_specific || is_module)
-                && let Some(found) = headers.at(base, rest, &path)
-            {
-                return Some(found);
-            }
-            if is_module {
-                break;
-            }
+    if let Some(module) = headers.module_of(dir) {
+        let mut inside = above.by_ref().map(|(_, base)| base);
+        let found = inside
+            .by_ref()
+            .take_while(|base| *base != module)
+            .find_map(|base| above_file(base, &headers.folder(base).tiers));
+        if found.is_some() {
+            return found;
         }
-        if headers.scope.is_some()
-            && let Some(found) = headers.in_other_modules(module, &path)
-        {
-            return Some(found);
+        let folder = headers.folder(module);
+        let (own, others) = folder.tiers.split_at(1);
+        let own = headers.nearest_of(own, &path);
+        let own = own.or_else(|| headers.file(module, &path).map(Search::Found));
+        let own = own.or_else(|| headers.nearest_of(others, &path));
+        if own.is_some() {
+            return own;
+        }
+        if headers.scope.is_some() {
+            match headers.in_other_modules(module, &path) {
+                Ok(None) => {}
+                Ok(found) => return found,
+                Err(Cancelled) => return None,
+            }
         }
     }
-    let root = root.filter(|_| is_specific)?;
-    let near = above.take_while(|(climbed, base)| *climbed <= MAX_CLIMB && base.starts_with(root));
-    let mut near = near.map(|(_, base)| headers.at(base, &headers.folder(base).tiers, &path));
-    near.find_map(|found| found)
+    let root = headers.root_of(dir)?;
+    let mut near =
+        above.take_while(|(climbed, base)| *climbed <= MAX_CLIMB && base.starts_with(root));
+    near.find_map(|(_, base)| above_file(base, &headers.folder(base).tiers))
 }
 
 /// How many names `path` has, `.` aside. `None` when it does not start at a
@@ -140,20 +154,14 @@ fn names_below_a_root(path: &str) -> Option<usize> {
 impl Headers {
     /// The file at `path` from `base`, as the disk spells it.
     fn file(&self, base: &Path, path: &str) -> Option<PathBuf> {
-        let asked = canonical::normalize_path(&base.join(path));
+        // As it is written: past a link, `..` is not the folder that held it.
+        let asked = base.join(path);
         if let Some(known) = self.files.get(&asked) {
             return known.clone();
         }
-        let found = asked.is_file().then(|| spelled_on_disk(&asked, path));
+        let found = asked.is_file().then(|| known_as(&asked, path));
         self.files.insert(asked, found.clone());
         found
-    }
-
-    /// The header at `path` from `base` itself, else from the nearest of
-    /// `tiers`.
-    fn at(&self, base: &Path, tiers: &[Vec<PathBuf>], path: &str) -> Option<Search> {
-        let here = self.file(base, path).map(Search::Found);
-        here.or_else(|| self.nearest_of(tiers, path))
     }
 
     /// The header at `path` from a folder of the first of `tiers` that has it.
@@ -198,26 +206,28 @@ impl Headers {
 
     /// The header at `path` in what another module shows to those around
     /// `module`: the one that shares most of its path with `module`.
-    fn in_other_modules(&self, module: &Path, path: &str) -> Option<Search> {
+    fn in_other_modules(&self, module: &Path, path: &str) -> Result<Option<Search>, Cancelled> {
         let first = Path::new(path).components().find_map(|part| match part {
             Component::Normal(name) => name.to_str(),
             _ => None,
-        })?;
+        });
+        let Some(first) = first else {
+            return Ok(None);
+        };
         let first = first.to_lowercase();
         let mut found: Vec<PathBuf> = Vec::new();
         for home in self.homes_of(module) {
-            let roots = self.roots_in(&home);
-            let roots = roots.get().and_then(|roots| roots.get(&first));
-            let roots = roots.into_iter().flatten();
+            let roots = self.roots_in(&home)?;
+            let roots = roots.get(&first).into_iter().flatten();
             found.extend(roots.filter_map(|root| self.file(root, path)));
         }
         let shared = |file: &Path| {
             let pairs = file.components().zip(module.components());
             pairs.take_while(|(a, b)| a == b).count()
         };
-        let most = found.iter().map(|file| shared(file)).max()?;
-        found.retain(|file| shared(file) == most);
-        one_of(found)
+        let most = found.iter().map(|file| shared(file)).max();
+        found.retain(|file| Some(shared(file)) == most);
+        Ok(one_of(found))
     }
 
     /// The directories whose modules code in `module` can include from: its
@@ -251,14 +261,22 @@ impl Headers {
     }
 
     /// The folders that the modules of `home` show, found once: threads that
-    /// ask at a time wait for one walk.
-    fn roots_in(&self, home: &Path) -> Arc<OnceLock<IncludeRoots>> {
-        let roots = self.roots.entry(home.to_path_buf()).or_default();
-        let roots = Arc::clone(&roots);
-        roots.get_or_init(|| read_roots(home));
-        roots
+    /// ask at a time wait for one walk. Only a walk that ended is kept.
+    fn roots_in(&self, home: &Path) -> Result<Arc<IncludeRoots>, Cancelled> {
+        let known = Arc::clone(&self.roots.entry(home.to_path_buf()).or_default());
+        let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(roots) = &*known {
+            return Ok(Arc::clone(roots));
+        }
+        let roots = Arc::new(read_roots(home, &self.cancel)?);
+        *known = Some(Arc::clone(&roots));
+        Ok(roots)
     }
 }
+
+/// The call was cancelled before a walk ended, so what it found is not all.
+#[derive(Debug)]
+struct Cancelled;
 
 /// The one of `files`, or that they are equally near.
 fn one_of(mut files: Vec<PathBuf>) -> Option<Search> {
@@ -271,13 +289,29 @@ fn one_of(mut files: Vec<PathBuf>) -> Option<Search> {
     }
 }
 
+/// The one path by which the file found at `asked`, through the include `path`,
+/// is known: without `.` and `..`, and spelled as on disk.
+fn known_as(asked: &Path, path: &str) -> PathBuf {
+    let plain = canonical::normalize_path(asked);
+    // Windows takes `..` back by name, as `normalize_path` does.
+    if cfg!(windows) {
+        return spelled_on_disk(&plain, path);
+    }
+    let climbs = Path::new(path).components();
+    let mut climbs = climbs.filter(|part| *part == Component::ParentDir);
+    if climbs.next().is_none() {
+        return plain;
+    }
+    match canonical::path(asked) {
+        Ok(real) if canonical::path(&plain).ok().as_ref() != Some(&real) => real,
+        _ => plain,
+    }
+}
+
 /// `file`, found by the include `path`, with the names of `path` as the disk
 /// has them. Windows finds a file by its name in any case, and a file is known
 /// by its path.
 fn spelled_on_disk(file: &Path, path: &str) -> PathBuf {
-    if !cfg!(windows) {
-        return file.to_path_buf();
-    }
     let Ok(on_disk) = canonical::path(file) else {
         return file.to_path_buf();
     };
@@ -382,14 +416,21 @@ struct Read {
 /// Finds the modules in the `Source` of `home` and of its `Plugins`. The walk
 /// goes into no module but for what it shows, and into no other folder of a
 /// plugin. It reads the folders of one depth at a time, on several threads: an
-/// engine has thousands, and each read waits for the disk.
-fn read_roots(home: &Path) -> IncludeRoots {
+/// engine has thousands, and each read waits for the disk. None is read once
+/// `cancel` is set.
+fn read_roots(home: &Path, cancel: &Flag) -> Result<IncludeRoots, Cancelled> {
     let mut roots: IncludeRoots = HashMap::new();
     let mut places = vec![
         Place::Source(home.join("Source"), 0),
         Place::Plugins(home.join("Plugins"), 0),
     ];
     let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    let read = |place: &Place| {
+        if cancel.is_set() {
+            return Err(Cancelled);
+        }
+        Ok(place.read())
+    };
     while !places.is_empty() {
         let share = places.len().div_ceil(threads).max(MIN_SHARE);
         let read = std::thread::scope(|scope| {
@@ -399,16 +440,18 @@ fn read_roots(home: &Path) -> IncludeRoots {
                 reason = "by design: every thread starts before the first is waited for"
             )]
             let shares: Vec<_> = shares
-                .map(|places| scope.spawn(|| places.iter().map(Place::read).collect::<Vec<_>>()))
+                .map(|places| {
+                    scope.spawn(|| places.iter().map(read).collect::<Result<Vec<_>, _>>())
+                })
                 .collect();
             let read = shares.into_iter().map(|share| {
                 let read = share.join();
                 read.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             });
-            read.flatten().collect::<Vec<Read>>()
-        });
+            read.collect::<Result<Vec<Vec<Read>>, Cancelled>>()
+        })?;
         places = Vec::new();
-        for Read { starts, next } in read {
+        for Read { starts, next } in read.into_iter().flatten() {
             for start in starts {
                 let name = start.file_name().and_then(|name| name.to_str());
                 if let (Some(name), Some(root)) = (name, start.parent()) {
@@ -419,7 +462,7 @@ fn read_roots(home: &Path) -> IncludeRoots {
             places.extend(next);
         }
     }
-    roots
+    Ok(roots)
 }
 
 /// The fewest folders worth a thread of their own.
@@ -438,19 +481,25 @@ impl Place {
                         let name = folder.file_name().unwrap_or_default();
                         SHOWN_FOLDERS.iter().any(|word| is_named(name, word))
                     };
+                    // `Till/Public/Till.h` starts at the folder that holds the
+                    // module.
                     return Read {
-                        starts: Vec::new(),
+                        starts: vec![dir.clone()],
                         next: folders.filter(is_shown).map(Self::Shown).collect(),
                     };
                 }
-                // `Till/Public/Till.h` starts at the folder that holds the
-                // module.
-                let starts: Vec<PathBuf> = folders.collect();
-                let next = starts.iter().filter(|_| *depth < MAX_DEPTH);
-                let next = next.map(|folder| Self::Source(folder.clone(), depth + 1));
+                // `Runtime/Till/Public/Till.h` starts at `Source`. No include
+                // starts at another folder of modules, or at one without any.
+                let folders: Vec<PathBuf> = folders.collect();
+                let starts = if *depth == 0 {
+                    folders.clone()
+                } else {
+                    Vec::new()
+                };
+                let next = folders.into_iter().filter(|_| *depth < MAX_DEPTH);
                 Read {
-                    next: next.collect(),
                     starts,
+                    next: next.map(|folder| Self::Source(folder, depth + 1)).collect(),
                 }
             }
             Self::Plugins(dir, depth) => {

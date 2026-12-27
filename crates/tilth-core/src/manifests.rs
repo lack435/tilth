@@ -8,13 +8,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 
 use crate::canonical::normalize_path;
 use crate::data::{DataEntry, DataFormat, DataKey, DataOutline, unquoted};
 use crate::source::{SKIP_DIRS, read_source};
+use crate::types::Flag;
 
 const CARGO_MANIFEST: &str = "Cargo.toml";
 const NPM_MANIFEST: &str = "package.json";
@@ -89,11 +90,14 @@ pub(crate) struct Headers {
     /// The directory the caller searches, canonical. Only a caller that has
     /// one pays for the search of a whole project's modules.
     pub(crate) scope: Option<PathBuf>,
+    /// Stops that search when set.
+    pub(crate) cancel: Flag,
     /// Per path asked for, the file there as the disk spells it.
     pub(crate) files: DashMap<PathBuf, Option<PathBuf>>,
     pub(crate) folders: DashMap<PathBuf, Arc<HeaderFolder>>,
     /// Per Unreal project, plugin or engine, by its directory.
-    pub(crate) roots: DashMap<PathBuf, Arc<OnceLock<IncludeRoots>>>,
+    /// `None` until a walk for them has ended.
+    pub(crate) roots: DashMap<PathBuf, Arc<Mutex<Option<Arc<IncludeRoots>>>>>,
 }
 
 /// The manifests above the directories asked about, each found and read
@@ -128,11 +132,12 @@ pub(crate) struct Manifests {
 }
 
 impl Manifests {
-    /// Those a search of `scope`, a canonical path, reads.
-    pub(crate) fn within(scope: &Path) -> Self {
+    /// Those a search of `scope`, a canonical path, reads until `cancel` is set.
+    pub(crate) fn within(scope: &Path, cancel: &Flag) -> Self {
         Self {
             headers: Headers {
                 scope: Some(scope.to_path_buf()),
+                cancel: cancel.clone(),
                 ..Headers::default()
             },
             ..Self::default()

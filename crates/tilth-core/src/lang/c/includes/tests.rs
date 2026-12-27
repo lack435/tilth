@@ -8,7 +8,8 @@ use crate::test_paths::relative;
 /// What the include `path` in `file` of `root` came to, relative to `root`:
 /// the file, or those that are equally near after a `?`. Empty for none.
 fn resolved(root: &Path, scope: Option<&Path>, file: &str, path: &str) -> String {
-    let manifests = scope.map_or_else(Manifests::default, Manifests::within);
+    let within = |scope| Manifests::within(scope, &Flag::default());
+    let manifests = scope.map_or_else(Manifests::default, within);
     let import = Import {
         source: format!("\"{path}\""),
         line: 1,
@@ -52,8 +53,13 @@ fn an_include_is_found_from_a_folder_above_or_an_include_folder_there() {
             "src/shop/tax.h",
             "shop/tax.h",
             "till.h",
+            "include/common.h",
+            "src/inc/shared.h",
         ],
         &[
+            // A name alone, in the folders that hold headers.
+            ("src/db/row.c", "common.h", "include/common.h"),
+            ("src/db/row.c", "shared.h", "src/inc/shared.h"),
             ("src/db/row.c", "shop/till.h", "include/shop/till.h"),
             ("main.c", "shop/till.h", "include/shop/till.h"),
             ("src/db/row.c", "shop/coin.h", "inc/shop/coin.h"),
@@ -271,6 +277,99 @@ fn the_nearest_module_that_shows_a_header_is_the_one() {
     );
 }
 
+/// The build looks in what modules show, and not in the folders above one.
+#[test]
+fn a_header_another_module_shows_comes_before_one_above_the_module() {
+    let above = "Game/Source/include/Widgets/Panel.h";
+    let mut files = UNREAL.to_vec();
+    files.extend([above, "Game/Source/include/Widgets/Lone.h"]);
+    let cpp = "Game/Source/Shop/Private/A.cpp";
+    assert_resolves(
+        &files,
+        &[
+            (
+                cpp,
+                "Widgets/Panel.h",
+                "Engine/Source/Runtime/Ui/Public/Widgets/Panel.h",
+            ),
+            (cpp, "Widgets/Lone.h", "Game/Source/include/Widgets/Lone.h"),
+        ],
+    );
+}
+
+#[test]
+fn a_module_is_looked_for_in_up_to_three_folders_of_modules() {
+    assert_resolves(
+        &[
+            "Game/Source/Shop/Shop.Build.cs",
+            "Game/Source/1/2/3/Far/Far.Build.cs",
+            "Game/Source/1/2/3/Far/Public/Far.h",
+            "Game/Source/1/2/3/4/Gone/Gone.Build.cs",
+            "Game/Source/1/2/3/4/Gone/Public/Gone.h",
+        ],
+        &[
+            (
+                "Game/Source/Shop/A.cpp",
+                "Far.h",
+                "Game/Source/1/2/3/Far/Public/Far.h",
+            ),
+            ("Game/Source/Shop/A.cpp", "Gone.h", ""),
+        ],
+    );
+}
+
+/// What a cancelled walk has found is not all there is: a header it missed
+/// would leave another as the only one, or the nearest.
+#[test]
+fn a_cancelled_walk_gives_nothing_and_is_not_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut files: Vec<(&str, &str)> = UNREAL.iter().map(|file| (*file, "")).collect();
+    files.push(("Game/Source/include/Widgets/Panel.h", ""));
+    write_tree(root, &files);
+    let cancel = Flag::default();
+    cancel.set();
+    assert!(read_roots(&root.join("Engine"), &cancel).is_err());
+
+    let mut manifests = Manifests::within(root, &cancel);
+    let file = root.join("Game/Source/Shop/Private/A.cpp");
+    let found = |manifests: &Manifests| search("\"Widgets/Panel.h\"", &file, &manifests.headers);
+    assert!(found(&manifests).is_none());
+    manifests.headers.cancel = Flag::default();
+    let Some(Search::Found(panel)) = found(&manifests) else {
+        panic!("the cancelled walk was kept");
+    };
+    let shown = "Engine/Source/Runtime/Ui/Public/Widgets/Panel.h";
+    assert_eq!(relative(&panel, root), shown);
+}
+
+/// Past a link, `..` is the folder above the link's target.
+#[cfg(unix)]
+#[test]
+fn a_climb_past_a_link_ends_where_the_system_goes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &canonical::path(tmp.path()).unwrap();
+    write_tree(
+        root,
+        &[
+            ("src/a.c", ""),
+            ("src/decoy.h", ""),
+            ("src/plain/b.h", ""),
+            ("lib/deep/b.h", ""),
+            ("lib/till.h", ""),
+        ],
+    );
+    std::os::unix::fs::symlink(root.join("lib/deep"), root.join("src/link")).unwrap();
+    for (path, want) in [
+        ("link/../till.h", "lib/till.h"),
+        ("link/../decoy.h", ""),
+        ("plain/../decoy.h", "src/decoy.h"),
+        ("link/b.h", "src/link/b.h"),
+    ] {
+        assert_eq!(resolved(root, Some(root), "src/a.c", path), want, "{path}");
+    }
+}
+
 /// The hint after a read has no scope: it costs no walk of an engine.
 #[test]
 fn without_a_scope_only_the_file_s_own_module_is_searched() {
@@ -300,7 +399,7 @@ fn a_lookup_asks_only_the_modules_that_show_its_first_name() {
     }
     let files: Vec<(&str, &str)> = files.iter().map(|(f, text)| (&**f, *text)).collect();
     write_tree(root, &files);
-    let manifests = Manifests::within(root);
+    let manifests = Manifests::within(root, &Flag::default());
     let file = root.join("Game/Source/Shop/Private/A.cpp");
     let asked = |path: &str| {
         let before = manifests.headers.files.len();

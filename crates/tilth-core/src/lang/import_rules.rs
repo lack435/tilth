@@ -420,13 +420,6 @@ impl Reference {
             Self::Mod(_) => &Passes::Nothing,
         }
     }
-
-    pub(crate) fn into_passes(self) -> Passes {
-        match self {
-            Self::Import { passes, .. } => passes,
-            Self::Mod(_) => Passes::Nothing,
-        }
-    }
 }
 
 /// What a file exports, through `module.exports`, of a module it

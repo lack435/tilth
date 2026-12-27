@@ -5,44 +5,19 @@ use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, mpsc};
 
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
 use super::ignored::{Hidden, Rules};
 use crate::error::TilthError;
 use crate::source::SKIP_DIRS;
-
-/// A flag that walks share: clones are the same flag.
-#[derive(Clone, Debug, Default)]
-pub struct Flag(Arc<AtomicBool>);
+pub use crate::types::Flag;
 
 /// The flag that stops a walk: once it is set, the walker hands out no
 /// further entry below the walk's root.
 pub type Cancel = Flag;
-
-impl Flag {
-    /// Set it for every walk that carries it.
-    pub fn set(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    /// Whether the flag is set.
-    #[must_use]
-    pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-/// Two flags are equal when they are the same flag.
-impl PartialEq for Flag {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for Flag {}
 
 /// The flag of every walk that nothing stops: the CLI's, and the MCP
 /// server's outside a call's time limit.

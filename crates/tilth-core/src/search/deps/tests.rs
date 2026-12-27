@@ -7,6 +7,7 @@ use super::offers::exported_names;
 use super::*;
 use crate::imports::resolves_imports;
 use crate::test_imports::write_tree;
+use crate::types::Flag;
 
 /// The external modules `analyze_deps` reports for one file.
 fn externals_of(file: &str, content: &str) -> Vec<String> {
@@ -2198,6 +2199,33 @@ fn an_include_across_unreal_modules_ties_both_files() {
     };
     assert_eq!(dependent.path, root.join(shop));
     assert_eq!(dependent.link(), Link::Imports);
+}
+
+/// The search for a header's importers looks for the file of an include only
+/// where the include says the header's name.
+#[test]
+fn an_include_of_another_name_is_not_looked_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let include = "#include \"Ui/Panel.h\"\n#include \"Ui/Row.h\"\n";
+    write_tree(
+        tmp.path(),
+        &[("include/Ui/Panel.h", ""), ("src/a.c", include)],
+    );
+    let root = &canonical::path(tmp.path()).unwrap();
+    let manifests = Manifests::within(root, &Flag::default());
+    let search = Search {
+        walk: Walk::new(root, WalkConfig::default()),
+        manifests: &manifests,
+        names: &[],
+        known: &DashMap::new(),
+        through: false,
+    };
+    let panel = root.join("include/Ui/Panel.h");
+    let found = importers_of(&[(panel, PassesOn::Module)], search, &mut Vec::new()).unwrap();
+    assert_eq!(found.len(), 1);
+    let asked = manifests.headers.files.iter();
+    let rows = asked.filter(|asked| asked.key().ends_with("Row.h"));
+    assert_eq!(rows.count(), 0);
 }
 
 /// A page that is loaded only when it is shown has a file that uses it.

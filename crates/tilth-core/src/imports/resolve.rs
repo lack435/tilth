@@ -94,6 +94,20 @@ impl Reference {
         first_of_each(taken.into_iter().flat_map(|taken| taken.files))
     }
 
+    /// Whether this reference, in a file of `lang`, may name the file at `file`,
+    /// told without a look at the disk: an include says the name of its file.
+    pub(crate) fn may_name(&self, file: &Path, lang: Lang) -> bool {
+        let resolver = spec(lang).imports.resolver.as_ref();
+        let is_include = resolver.is_some_and(|resolver| resolver.may_name.is_some());
+        let Some(import) = self.import().filter(|_| is_include) else {
+            return true;
+        };
+        let path = import.source.trim_matches('"');
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        file.file_name()
+            .is_some_and(|file| file.eq_ignore_ascii_case(name))
+    }
+
     /// What this reference takes from each unit it names. A unit can come
     /// more than once.
     pub(crate) fn takes(&self, file_path: &Path, lang: Lang, manifests: &Manifests) -> Vec<Taken> {

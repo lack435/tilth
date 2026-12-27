@@ -115,7 +115,7 @@ The same rules serve callers, callees, `grok`, dependencies and the warning afte
 
 Each row says how sure it is: `imports it`, `same package` or `by name`. In Java, Kotlin, Scala, C#, PHP and Elixir an import names a type or a package and no file, so tilth ties uses to the target by package and name, and says that the imports themselves were not looked up.
 
-A quoted C or C++ include is a path from a folder that only the build knows. tilth looks beside the file, in the folders above it and an `include` or `inc` there, and in an Unreal tree in what the modules of the file's plugin, project and engine show in `Public`, `Classes` and `Internal`. The nearest header is the one. An include that no file, or more than one equally near, fits is listed as unresolved. A `*.generated.h` is as a rule one of these: the build writes it elsewhere. `crates/tilth-core/src/lang/c/includes.rs` holds the order.
+A quoted C or C++ include is a path from a folder that only the build knows. tilth looks beside the file, and then in the folders above it and an `include` or `inc` there. In an Unreal module it looks up to the module's own folder, then in what the other modules of its plugin, project and engine show in `Public`, `Classes` and `Internal`, and only then above the module. The nearest header is the one. An include that no file, or more than one equally near, fits is listed as unresolved. A `*.generated.h` is as a rule one of these: the build writes it elsewhere. `crates/tilth-core/src/lang/c/includes.rs` holds the order.
 
 ## Showing files
 

@@ -253,7 +253,7 @@ pub fn analyze_deps(
     let walk = Walk::new(scope, config);
     // Every resolution of this call reads `go.mod` and `Cargo.toml` through
     // this one value, so each is found and read once.
-    let manifests = &Manifests::within(scope);
+    let manifests = &Manifests::within(scope, config.cancel);
 
     let lang = match detect_file_type(path) {
         FileType::Code(lang) => Some(lang),

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
 
@@ -23,7 +23,7 @@ use crate::search::callers::{Scan, split_scans};
 use crate::search::scope::is_word_char;
 use crate::search::walk::Walk;
 use crate::source::{mentions, mentions_of};
-use crate::types::FileType;
+use crate::types::{FileType, Lang};
 
 /// A file found to import one of the files it was searched for.
 pub(super) struct Importer {
@@ -419,6 +419,11 @@ fn importer_from(file: &Path, wanted: &[Wanted<'_>], search: Search<'_>) -> Opti
     };
     let own_path = canonical::path(file).ok()?;
     for import in &read.imports {
+        let mut targets = wanted.iter();
+        if !targets.any(|wanted| import.reference.may_name(wanted.path, read.lang)) {
+            continue;
+        }
+        let taken = import.taken(file, read.lang, search.manifests);
         let named_by = |taken: &Taken| {
             let files = taken.files.iter();
             let mut files = files
@@ -431,11 +436,12 @@ fn importer_from(file: &Path, wanted: &[Wanted<'_>], search: Search<'_>) -> Opti
                 .filter(|file| *file != own_path);
             files.find_map(|file| wanted.iter().find(|wanted| wanted.path == file).copied())
         };
-        let Some(from) = import.taken.iter().find_map(named_by) else {
+        let Some(from) = taken.iter().find_map(named_by) else {
             continue;
         };
-        let taken = import.taken.iter();
-        let bound = taken.filter(|taken| named_by(taken).is_some_and(|w| w.path == from.path));
+        let bound = taken
+            .iter()
+            .filter(|taken| named_by(taken).is_some_and(|w| w.path == from.path));
         let bound: Vec<&Binding> = bound.flat_map(|taken| &taken.bindings).collect();
         let of_target = |binding| from.passes_on.of_target(binding, search.names, &uses);
         let bindings: Vec<Binding> = bound.iter().copied().flat_map(of_target).collect();
@@ -479,6 +485,7 @@ fn importer_from(file: &Path, wanted: &[Wanted<'_>], search: Search<'_>) -> Opti
 
 /// What the imports of a file take, whatever is looked for in them.
 pub(super) struct FileImports {
+    lang: Lang,
     imports: Vec<FileImport>,
     /// It passes on every name its imports bind.
     passes_imports: bool,
@@ -491,8 +498,9 @@ struct FileImport {
     lines: LineRange,
     /// The names it gives the file.
     names: Vec<String>,
-    taken: Vec<Taken>,
-    passes: Passes,
+    reference: Reference,
+    /// What it takes, once that is asked for.
+    taken: OnceLock<Vec<Taken>>,
     /// The names it binds are the file's.
     is_of_file: bool,
     /// It sits in test code inside the file.
@@ -519,14 +527,15 @@ impl FileImports {
                 .map(move |reference| FileImport {
                     lines: reference.lines(),
                     names: reference.bound().map(str::to_owned).collect(),
-                    taken: reference.takes(file, lang, manifests),
+                    taken: OnceLock::new(),
                     is_of_file,
                     in_test,
                     declares: matches!(reference, Reference::Mod(_)),
-                    passes: reference.into_passes(),
+                    reference,
                 })
         });
         Some(Self {
+            lang,
             imports: imports.collect(),
             passes_imports: reexports.is_some_and(|rules| (rules.passes_imports)(file, manifests)),
             exported: exported.unwrap_or_default(),
@@ -536,7 +545,8 @@ impl FileImports {
     /// What `import`, one of these, passes on of its module by a statement that
     /// says so, where it has `bound` these names of it.
     fn exports_of(&self, import: &FileImport, bound: &[&Binding]) -> PassesOn {
-        let mut passed = match &import.passes {
+        let passes = import.reference.passes();
+        let mut passed = match passes {
             Passes::CommonJs(CommonJsExport::Module) => return PassesOn::Module,
             Passes::Names(names) => names.clone(),
             // Which name of the exports it is, is not read.
@@ -545,7 +555,7 @@ impl FileImports {
         };
         let bound = bound.iter().copied();
         // An inline module passes on too: `pub mod shop { pub use crate::Till; }`.
-        if matches!(import.passes, Passes::Bound) {
+        if matches!(passes, Passes::Bound) {
             passed.extend(bound.clone().filter(|one| import.gives(one)).cloned());
         }
         if import.is_of_file {
@@ -557,6 +567,12 @@ impl FileImports {
 }
 
 impl FileImport {
+    /// What it takes, where it stands in `file`, of `lang`.
+    fn taken(&self, file: &Path, lang: Lang, manifests: &Manifests) -> &[Taken] {
+        let take = || self.reference.takes(file, lang, manifests);
+        self.taken.get_or_init(take)
+    }
+
     /// Whether `binding` is by a name the import gives the file, not by the
     /// path to it as code can write it out: Rust's `use a::b` gives `b` and
     /// not `a`.
