@@ -145,6 +145,7 @@ pub use search::Kind;
 
 use crate::error::{Error, QueryFault};
 use classify::{Classified, classify, declared};
+use search::content::Case;
 use search::{Find, Query};
 use tilth_core::Walk;
 use tilth_core::program::cache::OutlineCache;
@@ -169,6 +170,8 @@ pub struct Flags<'a> {
     /// `--full` as typed, which raises a search's match cap. Piping the
     /// output does not set it.
     pub full: bool,
+    /// `--ignore-case`: match text in any letter case, whatever the query's.
+    pub ignore_case: bool,
     /// `--budget`: caps the whole response, a file read's too.
     pub budget: Option<u64>,
 }
@@ -187,6 +190,7 @@ pub fn run(
         (None, Some(_)) => Classified::Read(walk.scope.join(query)),
         (None, None) => classify(query, walk.scope)?,
     };
+    let case = Case::from(flags.ignore_case.then_some(true));
     match classified {
         Classified::Read(path) => {
             let show = match (flags.section, flags.full_cap) {
@@ -228,7 +232,7 @@ pub fn run(
                 if query.contains('/') {
                     return 0;
                 }
-                let found = search::content::search(query, walk, true, None, false);
+                let found = search::content::search(query, walk, true, case, None, false);
                 found.map_or(0, |found| found.total_found)
             };
             list::list(list::Request {
@@ -251,11 +255,11 @@ pub fn run(
                 find,
                 door: search::Door::Cli,
                 walk,
+                case,
                 context: None,
                 full: flags.full,
                 expand,
                 budget,
-                fallback: None,
             };
             search::answer(&query, cache, &tilth_core::BloomFilterCache::new())
         }
@@ -368,6 +372,7 @@ mod tests {
             "marks",
             Walk::new(scope, WalkConfig::default()),
             false,
+            Case::Smart,
             None,
             false,
         )
@@ -380,6 +385,7 @@ mod tests {
             "widget 424242",
             Walk::new(scope, WalkConfig::default()),
             false,
+            Case::Smart,
             None,
             false,
         )

@@ -9,7 +9,6 @@ use crate::fit::{counted, left_out, longest};
 use crate::format::{
     IGNORED, and_more, by_name_note, capped_list, noun, rel, rel_unit, skipped_files_note, times,
 };
-use crate::scope::Fallback;
 use crate::types::Skip;
 use tilth_core::program::deps::MAX_EXPORTED_SYMBOLS;
 use tilth_core::program::lang::outline_language;
@@ -89,7 +88,7 @@ fn count(steps: &[Step], step: Step) -> usize {
 }
 
 /// Print `answer` as a compact, readable string of at most `budget` tokens,
-/// `fallback` and the closing token count included.
+/// the closing token count included.
 ///
 /// Each "Used by" section lists the dependents an import or the target's
 /// package confirms first, then those found by name only, the rarest name
@@ -102,10 +101,10 @@ fn count(steps: &[Step], step: Step) -> usize {
 /// its first `MAX_SYMBOLS` names.
 ///
 /// An answer over the budget keeps the longest prefix of [`Page::steps`]
-/// that fits, and its last line counts the rest. The warning, the header and
-/// the notes on what was not searched print whatever the budget.
-pub(crate) fn print(answer: &Answer, fallback: Option<&Fallback>, budget: u64) -> String {
-    let page = Page::new(answer, fallback, budget);
+/// that fits, and its last line counts the rest. The header and the notes on
+/// what was not searched print whatever the budget.
+pub(crate) fn print(answer: &Answer, budget: u64) -> String {
+    let page = Page::new(answer, budget);
     let steps = page.steps();
     longest(
         steps.len(),
@@ -119,8 +118,8 @@ pub(crate) fn print(answer: &Answer, fallback: Option<&Fallback>, budget: u64) -
 struct Page<'a> {
     result: &'a DepsResult,
     scope: &'a Path,
-    /// The scope warning, the header and the by-name note, and when nothing
-    /// depends on the target, the note on the files skipped.
+    /// The header and the by-name note, and when nothing depends on the
+    /// target, the note on the files skipped.
     head: String,
     dependents: Vec<Row<'a>>,
     tests: Vec<Row<'a>>,
@@ -132,7 +131,7 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    fn new(answer: &'a Answer, fallback: Option<&Fallback>, budget: u64) -> Self {
+    fn new(answer: &'a Answer, budget: u64) -> Self {
         let Answer {
             result,
             scope,
@@ -156,9 +155,7 @@ impl<'a> Page<'a> {
 
         let total = result.used_by.len();
         let target = rel(&result.target, scope);
-        let mut head = fallback.map(ToString::to_string).unwrap_or_default();
-        let _ = write!(
-            head,
+        let mut head = format!(
             "# Deps: {target} — {} local, {} {}, {total} {}",
             result.uses_local.len(),
             result.uses_external.len(),

@@ -1,14 +1,12 @@
 //! Where a call looks: its `scope` resolved to a [`Scope`], one rule per door.
 //!
-//! - The CLI ([`cli`]) resolves `--scope` against its working directory. A
-//!   scope that does not exist is refused.
+//! - The CLI ([`cli`]) resolves `--scope` against its working directory.
 //! - The MCP tools (`mcp`) take no working directory: a relative scope needs
 //!   an absolute `root`, and no scope means `root`, else the server's root
-//!   (`default_dir`). A scope that does not exist falls back to `root` with
-//!   a [`Fallback`] note, and is refused only when there is no `root` to fall
-//!   back to.
+//!   (`default_dir`).
 //!
-//! Both name the directory the caller probably meant (a [`Hint`]).
+//! Both refuse a scope that does not exist, and name the directory the caller
+//! probably meant (a [`Hint`]).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -24,17 +22,17 @@ use crate::exit::Exit;
 /// Why a call's scope, or a path placed the same way, cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ScopeError {
-    /// Nothing is at `--scope`.
-    #[error("scope \"{}\" is not a valid directory. {hint}", shown::path(scope))]
-    Missing { scope: PathBuf, hint: Hint },
-    /// Nothing is at an MCP call's `scope`, and the call has no absolute
-    /// `root` to search instead.
+    /// Nothing is at the scope, which was looked for at `resolved`.
     #[error(
-        "scope \"{}\" is not a valid directory and no absolute root was provided to fall back to. \
-         Pass an absolute scope or set \"root\" to an absolute checkout directory. {hint}",
-        shown::path(scope)
+        "scope \"{}\" is not a valid directory{}. {hint}",
+        shown::path(scope),
+        resolved_to(scope, resolved)
     )]
-    MissingWithoutRoot { scope: PathBuf, hint: Hint },
+    Missing {
+        scope: PathBuf,
+        resolved: PathBuf,
+        hint: Hint,
+    },
     /// The scope is a directory that may not be listed, or lies in one that
     /// may not be searched.
     #[error("{} [permission denied]", shown::path(scope))]
@@ -85,7 +83,7 @@ impl ScopeError {
     pub fn exit(&self) -> Exit {
         match self {
             Self::NoServerRoot => Exit::Failed,
-            Self::Missing { .. } | Self::MissingWithoutRoot { .. } => Exit::Missing,
+            Self::Missing { .. } => Exit::Missing,
             Self::IsFile { .. }
             | Self::GlobInFile { .. }
             | Self::NoRootFor { .. }
@@ -94,17 +92,33 @@ impl ScopeError {
         }
     }
 
-    /// Why nothing is found at `resolved`, which the command line names as
-    /// `raw`. A close name is looked for as `walk` says, in the caller's
-    /// working directory `cwd`.
-    pub(crate) fn nothing_at(raw: &Path, resolved: &Path, cwd: &Path, walk: WalkConfig) -> Self {
+    /// Why nothing is found at `resolved`, which the caller names as
+    /// `raw`. A close name is looked for as `walk` says, in `project`
+    /// ([`missing_scope_hint`]).
+    pub(crate) fn nothing_at(
+        raw: &Path,
+        resolved: &Path,
+        project: &Path,
+        walk: WalkConfig,
+    ) -> Self {
         let scope = raw.to_path_buf();
         if is_denied(resolved) {
             return Self::Denied { scope };
         }
-        let hint = missing_scope_hint(raw, resolved, cwd, walk);
-        Self::Missing { scope, hint }
+        Self::Missing {
+            scope,
+            resolved: resolved.to_path_buf(),
+            hint: missing_scope_hint(raw, resolved, project, walk),
+        }
     }
+}
+
+/// Where `scope` was looked for, when it does not say so itself.
+fn resolved_to(scope: &Path, resolved: &Path) -> String {
+    if scope == resolved {
+        return String::new();
+    }
+    format!(" (resolved to \"{}\")", shown::path(resolved))
 }
 
 /// What the caller of a scope that does not exist probably meant. It prints
@@ -362,21 +376,23 @@ impl Scope {
 /// the settings the search would use.
 pub fn cli(raw: &Path, walk: WalkConfig) -> Result<Scope, ScopeError> {
     let path = canonical::path(raw).unwrap_or_else(|_| raw.to_path_buf());
-    Scope::listable(&path, raw)?
-        .ok_or_else(|| ScopeError::nothing_at(raw, &path, Path::new("."), walk))
+    Scope::listable(&path, raw)?.ok_or_else(|| {
+        let cwd = Path::new(".");
+        let resolved = canonical::path(cwd).map_or(path, |cwd| cwd.join(raw));
+        ScopeError::nothing_at(raw, &resolved, cwd, walk)
+    })
 }
 
 /// The MCP tools' rule: a call's `scope`, placed by its `root`
-/// ([`anchor_path`]), with the note to open the answer with when the call
-/// fell back to `root`.
+/// ([`anchor_path`]).
 ///
 /// When `scope` is absent, the scope is `root`, the caller's checkout, or
 /// without one `server_root`, the project the server was started for
 /// ([`default_dir`]).
 ///
 /// A file resolves to [`Scope::File`]; each tool decides what a file means
-/// to it. A file never falls back to `root`: that widened a narrowing
-/// argument to the whole checkout.
+/// to it. A scope that does not exist is refused. Searching `root` instead
+/// is slow in a large tree, and answers about the wrong place.
 ///
 /// `walk` is the call's walk settings; the hint for a missing scope scans
 /// with them, so it names only directories the search would visit.
@@ -385,65 +401,24 @@ pub(crate) fn mcp(
     root: Option<&Path>,
     server_root: Option<&ServerRoot>,
     walk: WalkConfig,
-) -> Result<(Scope, Option<Fallback>), ScopeError> {
+) -> Result<Scope, ScopeError> {
     let Some(raw) = scope else {
         let scope = root.map_or_else(|| default_dir(server_root), Ok)?;
-        return Ok((Scope::Dir(scope.to_path_buf()), None));
+        return Ok(Scope::Dir(scope.to_path_buf()));
     };
     let raw = Path::new(raw);
 
     let anchored = anchor_path(raw, root, "scope")?;
     let resolved = canonical::path(&anchored).unwrap_or(anchored);
     if let Some(scope) = Scope::listable(&resolved, raw)? {
-        return Ok((scope, None));
+        return Ok(scope);
     }
-    // The scope does not exist at all, usually a typo. Falling back to root
-    // with a warning is a deliberate choice for weaker models, which often
-    // pass invalid directory paths (added in v0.5.0).
-    //
-    // The server's root is no fallback: it may be another checkout than
-    // the caller's. Use `root` when available (that IS the caller's
-    // checkout); error when there is no safe anchor.
-    //
     // With no project at all, "/" lets the hint scan inside a checkout
     // only.
     let project = root
         .or_else(|| server_root.map(ServerRoot::dir))
         .unwrap_or_else(|| Path::new("/"));
-    let hint = missing_scope_hint(raw, &resolved, project, walk);
-    let Some(root) = root else {
-        return Err(ScopeError::MissingWithoutRoot {
-            scope: raw.to_path_buf(),
-            hint,
-        });
-    };
-    Ok((
-        Scope::Dir(root.to_path_buf()),
-        Some(Fallback {
-            scope: raw.to_path_buf(),
-            hint,
-        }),
-    ))
-}
-
-/// An MCP call's `scope` did not exist, so the call searched its `root`.
-/// It prints as the lines its answer opens with.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Fallback {
-    /// The scope as the caller wrote it.
-    scope: PathBuf,
-    hint: Hint,
-}
-
-impl fmt::Display for Fallback {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "scope \"{}\" is not a valid directory, searching the root/checkout directory instead. {}\n\n",
-            shown::path(&self.scope),
-            self.hint
-        )
-    }
+    Err(ScopeError::nothing_at(raw, &resolved, project, walk))
 }
 
 /// `raw`, placed under `root`, an absolute path, when it is relative. The
@@ -507,8 +482,7 @@ pub(crate) fn in_a_checkout(dir: &Path, home: Option<&Path>) -> bool {
 }
 
 /// A hint for a `scope` that is not an existing directory, usually a typo.
-/// One rule for the CLI, which refuses the scope, and the MCP tools, which
-/// warn and fall back to `root`.
+/// One rule for the CLI and the MCP tools.
 ///
 /// `raw` is the scope as the caller wrote it and `resolved` the path that
 /// was checked. The hint names up to three existing directories whose
@@ -737,9 +711,7 @@ mod tests {
             (
                 mcp(far.to_str(), None, None, walk).unwrap_err(),
                 format!(
-                    "scope \"{}\" is not a valid directory and no absolute root was provided to \
-                     fall back to. Pass an absolute scope or set \"root\" to an absolute checkout \
-                     directory. The nearest existing directory is \"{}\".",
+                    "scope \"{}\" is not a valid directory. The nearest existing directory is \"{}\".",
                     shown("docs/zz\nqq"),
                     shown("docs")
                 ),
@@ -967,6 +939,7 @@ mod tests {
         assert_eq!(
             cli(&scope, WalkConfig::default()),
             Err(ScopeError::Missing {
+                resolved: scope.clone(),
                 scope,
                 hint: Hint::Similar(vec![dir.path().join("binding")]),
             })
@@ -997,9 +970,8 @@ mod tests {
     fn mcp_no_arg_no_root_defaults_to_the_server_root() {
         let tmp = tempfile::tempdir().unwrap();
         let server = ServerRoot::named(tmp.path());
-        let (scope, warning) = mcp(None, None, Some(&server), WalkConfig::default()).unwrap();
+        let scope = mcp(None, None, Some(&server), WalkConfig::default()).unwrap();
         assert_eq!(scope, Scope::Dir(tmp.path().to_path_buf()));
-        assert!(warning.is_none());
     }
 
     /// Without a server root, a call that names no scope has nothing to
@@ -1015,9 +987,8 @@ mod tests {
     fn mcp_explicit_absolute_arg() {
         let tmp = tempfile::tempdir().unwrap();
         let scope = Some(tmp.path().to_str().unwrap());
-        let (scope, warning) = mcp(scope, None, None, WalkConfig::default()).unwrap();
+        let scope = mcp(scope, None, None, WalkConfig::default()).unwrap();
         assert_eq!(scope, Scope::Dir(canonical::path(tmp.path()).unwrap()));
-        assert!(warning.is_none());
     }
 
     #[test]
@@ -1027,9 +998,8 @@ mod tests {
         // (0 matches, header "in ."), so an omitted scope means "all of root".
         let scope = None;
         let tmp = tempfile::tempdir().unwrap();
-        let (scope, warning) = mcp(scope, Some(tmp.path()), None, WalkConfig::default()).unwrap();
+        let scope = mcp(scope, Some(tmp.path()), None, WalkConfig::default()).unwrap();
         assert_eq!(scope, Scope::Dir(tmp.path().to_path_buf()));
-        assert!(warning.is_none());
     }
 
     #[test]
@@ -1060,66 +1030,39 @@ mod tests {
             ("src/x.py", Some(tmp.path())),
             (file.to_str().unwrap(), None),
         ] {
-            let (got, warning) = mcp(Some(scope), root, None, WalkConfig::default()).unwrap();
+            let got = mcp(Some(scope), root, None, WalkConfig::default()).unwrap();
             assert_eq!(got, want, "{scope}");
-            assert!(warning.is_none());
         }
     }
 
+    /// A typo used to search all of `root` under a note, which in a large
+    /// tree is a slow answer about the wrong place.
     #[test]
-    fn mcp_missing_dir_with_root_warns_and_returns_root() {
-        // WHY: a missing anchored scope must fall back to the caller's root,
-        // NOT to the server's root, which in a worktree setup may be the
-        // wrong checkout. root IS the caller's checkout and is safe to use as
-        // the fallback.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let scope = Some("/nonexistent/directory/zzz");
-        let (scope, warning) = mcp(scope, Some(root), None, WalkConfig::default()).unwrap();
-        assert_eq!(
-            scope,
-            Scope::Dir(root.to_path_buf()),
-            "fallback must be root, not the server root"
-        );
-        assert!(
-            warning.is_some_and(|w| w.to_string().contains("not a valid directory")),
-            "a soft warning must be present naming the issue"
-        );
-    }
-
-    /// The fallback keeps searching the root, and now also names the
-    /// directory the caller probably meant, so the next call can narrow.
-    #[test]
-    fn mcp_missing_dir_warning_suggests_the_close_directory() {
+    fn mcp_refuses_a_missing_dir_and_says_where_it_looked() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("src/search")).unwrap();
-        let (scope, fallback) = mcp(
+        let resolved = tmp.path().join("src/serach");
+        let err = mcp(
             Some("src/serach"),
             Some(tmp.path()),
             None,
             WalkConfig::default(),
         )
-        .unwrap();
-        assert_eq!(scope, Scope::Dir(tmp.path().to_path_buf()));
-        let fallback = fallback.unwrap();
+        .unwrap_err();
+        let said = format!(
+            "scope \"src/serach\" is not a valid directory (resolved to \"{}\"). \
+             Did you mean \"src/search\"?",
+            shown::path(&resolved)
+        );
+        assert_eq!(err.to_string(), said);
         assert_eq!(
-            fallback,
-            Fallback {
+            err,
+            ScopeError::Missing {
                 scope: "src/serach".into(),
+                resolved,
                 hint: Hint::Similar(vec!["src/search".into()]),
             }
         );
-        assert_eq!(
-            fallback.to_string(),
-            "scope \"src/serach\" is not a valid directory, searching the root/checkout \
-             directory instead. Did you mean \"src/search\"?\n\n"
-        );
-        let broken = Fallback {
-            scope: "no\nne".into(),
-            hint: Hint::Unknown,
-        };
-        let quoted = format!("scope \"{}\" is", shown::path(Path::new("no\nne")));
-        assert!(broken.to_string().starts_with(&quoted), "{broken}");
     }
 
     #[test]
@@ -1133,24 +1076,11 @@ mod tests {
         let err = mcp(Some(scope), None, None, WalkConfig::default()).unwrap_err();
         assert_eq!(
             err,
-            ScopeError::MissingWithoutRoot {
+            ScopeError::Missing {
                 scope: typo.clone(),
+                resolved: typo.clone(),
                 hint: Hint::Similar(vec![tmp.path().join("src/search")]),
             }
-        );
-    }
-
-    #[test]
-    fn mcp_missing_dir_no_root_errors() {
-        // WHY: with no root there is no safe fallback — falling back to the server root
-        // is the worktree wrong-checkout hazard this PR closes. Must be a hard error.
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("zzz");
-        let scope = missing.to_str();
-        let err = mcp(scope, None, None, WalkConfig::default()).unwrap_err();
-        assert!(
-            matches!(&err, ScopeError::MissingWithoutRoot { scope, .. } if *scope == missing),
-            "error must name the missing scope: {err}"
         );
     }
 
@@ -1163,9 +1093,8 @@ mod tests {
         let sub = root.join("sub");
         std::fs::create_dir(&sub).unwrap();
         let scope = Some("sub");
-        let (scope, warning) = mcp(scope, Some(root), None, WalkConfig::default()).unwrap();
+        let scope = mcp(scope, Some(root), None, WalkConfig::default()).unwrap();
         assert_eq!(scope, Scope::Dir(canonical::path(&sub).unwrap()));
-        assert!(warning.is_none());
     }
 
     #[test]

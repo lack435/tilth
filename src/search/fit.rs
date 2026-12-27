@@ -291,10 +291,10 @@ fn keep_rows(list: Option<&Locations>, steps: &[Step]) -> Option<Locations> {
     list?.first(steps.iter().filter(|s| matches!(s, Step::Row(_))).count())
 }
 
-/// `answer` whole when it fits `room` bytes; otherwise its targets' call sites
+/// `answer` whole when it fits `budget`; otherwise its targets' call sites
 /// cut together as [`cut`] cuts, within what the rest of the answer leaves of
 /// them. A part cut says what it left out of `budget`.
-pub(super) fn callers<'a>(mut answer: Callers<'a>, room: usize, budget: u64) -> Callers<'a> {
+pub(super) fn callers<'a>(mut answer: Callers<'a>, budget: u64) -> Callers<'a> {
     let whole = print::callers(&answer).len();
     let parts = std::mem::take(&mut answer.parts);
     let len = |part: &CallerPart<'_>| match part {
@@ -305,7 +305,8 @@ pub(super) fn callers<'a>(mut answer: Callers<'a>, room: usize, budget: u64) -> 
         }
         CallerPart::NoSites { .. } => 0,
     };
-    let room = room.saturating_sub(whole - parts.iter().map(len).sum::<usize>());
+    let room =
+        crate::fit::bytes(budget).saturating_sub(whole - parts.iter().map(len).sum::<usize>());
     let shapes: Vec<Shape> = parts
         .iter()
         .map(|part| match part {

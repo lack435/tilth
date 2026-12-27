@@ -131,6 +131,13 @@ struct Cli {
     #[arg(long)]
     glob: Option<String>,
 
+    /// Match text and regexes in any letter case.
+    ///
+    /// Without it a query in lower case does so too, and one with an
+    /// upper-case letter matches as written. A symbol's name always does.
+    #[arg(short, long, conflicts_with_all = ["callers", "deps", "map", "section"])]
+    ignore_case: bool,
+
     /// Search for this kind of thing, whatever the query looks like.
     ///
     /// symbol: the definitions of a name, or of each in a comma list of up
@@ -545,7 +552,6 @@ fn grok(args: GrokArgs, config: &Config) -> Result<Output, Failure> {
     let request = tilth::grok::Request {
         target: args.target,
         scope: scope::cli(&args.scope, config.walk).map_err(Failure::Scope)?,
-        fallback: None,
         full: args.full,
         budget: args.budget,
     };
@@ -641,7 +647,6 @@ fn deps(
     let request = tilth::deps::Request {
         path,
         scope,
-        fallback: None,
         full: cli.full,
         budget: cli.budget,
     };
@@ -678,6 +683,7 @@ fn answer(query: &str, cli: &Cli, config: &Config) -> Result<String, Failure> {
         full_cap: whole_file.then_some(config.full_size_cap),
         expand,
         full: cli.full,
+        ignore_case: cli.ignore_case,
         budget: cli.budget,
     };
     tilth::run(query, walk, flags, &OutlineCache::new()).map_err(Failure::Query)

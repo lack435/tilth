@@ -345,17 +345,17 @@ fn a_caller_fit_shows_every_site_before_any_source() {
         find: crate::search::Find::Text(""),
         door: crate::search::Door::Mcp,
         walk: Walk::new(&tree.scope, WalkConfig::default()),
+        case: crate::search::content::Case::Smart,
         context: None,
         full: true,
         expand: 3,
         budget: 0,
-        fallback: None,
     };
     let bloom = BloomFilterCache::new();
     let answer = || callers::answer(&targets, &query, &bloom).unwrap();
     let whole = answer();
     for budget in (100..=4000).step_by(50) {
-        let fitted = super::callers(answer(), crate::fit::bytes(budget), budget);
+        let fitted = super::callers(answer(), budget);
         for (part, whole) in fitted.parts.iter().zip(&whole.parts) {
             let (CallerPart::Sites(part), CallerPart::Sites(whole)) = (part, whole) else {
                 continue;

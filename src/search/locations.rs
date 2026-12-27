@@ -133,11 +133,11 @@ mod tests {
             find,
             door: crate::search::Door::Mcp,
             walk: Walk::new(dir.path(), WalkConfig::default()),
+            case: crate::search::Case::Smart,
             context: None,
             full: false,
             expand: 2,
             budget,
-            fallback: None,
         };
         answer(&query, &OutlineCache::new(), &BloomFilterCache::new()).unwrap()
     }

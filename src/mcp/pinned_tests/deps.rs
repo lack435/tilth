@@ -10,7 +10,6 @@ use tilth_core::{BloomFilterCache, WalkConfig};
 
 use super::{assert_pinned, tool_answer, write_files};
 use crate::deps::{self, print::print};
-use crate::scope;
 
 const CART: &str = "shop/cart.py";
 const LABELS: &str = "shop/labels.py";
@@ -27,10 +26,6 @@ fn pins() -> Vec<(&'static str, Value)> {
         ("level4_budget150", cart(150)),
         ("level5_budget60", cart(60)),
         ("skipped", json!({"path": "shop/stock.py"})),
-        (
-            "scope_warning",
-            json!({"path": "shop/stock.py", "scope": "shpo"}),
-        ),
         ("one_file", json!({"path": LABELS})),
         ("one_file_full", json!({"path": LABELS, "full": true})),
     ]
@@ -168,7 +163,6 @@ fn request(root: &Path, path: &str, full: bool) -> deps::Request {
     deps::Request {
         path: root.join(path),
         scope: root.to_path_buf(),
-        fallback: None,
         full,
         budget: None,
     }
@@ -182,7 +176,6 @@ fn a_deps_answer_prints_the_same_after_its_checkout_is_gone() {
     let root = canonical::path(dir.path()).unwrap();
     checkout(&root);
     let walk = WalkConfig::default();
-    let (_, fallback) = scope::mcp(Some("shpo"), Some(&root), None, walk).unwrap();
     let answers: Vec<deps::Answer> = [(CART, false), (CART, true), ("shop/stock.py", false)]
         .into_iter()
         .map(|(path, full)| {
@@ -193,15 +186,11 @@ fn a_deps_answer_prints_the_same_after_its_checkout_is_gone() {
         let budgets = [u64::MAX, 60, 150, 180, 200, 280, 390];
         let prints = answers
             .iter()
-            .flat_map(|answer| budgets.map(|budget| print(answer, fallback.as_ref(), budget)));
+            .flat_map(|answer| budgets.map(|budget| print(answer, budget)));
         prints.collect()
     };
     let before = print_all();
-    for read in [
-        "## Used by (tests)",
-        "was not searched: big.py",
-        "scope \"shpo\"",
-    ] {
+    for read in ["## Used by (tests)", "was not searched: big.py"] {
         assert!(
             before.iter().any(|text| text.contains(read)),
             "no answer holds {read:?}"

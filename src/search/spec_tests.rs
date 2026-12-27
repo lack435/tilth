@@ -229,6 +229,7 @@ pub(crate) fn cli(query: Query, scope: &Path, expand: usize, budget: Option<u64>
         full_cap: Some(full_cap),
         expand: Some(expand),
         full: query.full,
+        ignore_case: false,
         budget,
     };
     crate::run(&text, walk, flags, &cache).unwrap()

@@ -1004,7 +1004,7 @@ pub(crate) mod tests {
         };
         let hits = [def(1, 30, "alpha")];
         let walk = Walk::new(tmp.path(), WalkConfig::default());
-        let facts = content::search("fn", walk, false, None, false).unwrap();
+        let facts = content::search("fn", walk, false, content::Case::Smart, None, false).unwrap();
         let (cache, bloom) = (OutlineCache::new(), BloomFilterCache::new());
         let mut entries = Reader::new(1, &cache, &bloom).entries(&hits.iter().collect::<Vec<_>>());
         let print = |entries: &[Entry<'_>]| {
