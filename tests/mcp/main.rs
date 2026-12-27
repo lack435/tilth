@@ -1,6 +1,7 @@
 //! The MCP server, checked on the built binary: what a client sends it, and
 //! what it answers.
 
+mod at_ref;
 mod escaping;
 mod garden;
 mod nesting;

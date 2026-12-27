@@ -79,7 +79,7 @@ fn names(names: &[String]) -> String {
 /// its own says how many more it holds. Then the line that nothing matched, or
 /// what was left out.
 pub(super) fn tree(tree: &Tree, kept: &[Count], left: Option<&LeftOut>) -> String {
-    let mut out = String::new();
+    let mut out = tree.head.clone();
     folder_line(&mut out, &tree.root);
     inside(&mut out, &tree.root, &tree.levels, kept, "");
     out.push_str(&no_match(tree));

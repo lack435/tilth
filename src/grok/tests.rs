@@ -1120,6 +1120,7 @@ fn grok_and_search_each_show_an_annotated_definition_whole() {
         let cache = tilth_core::program::cache::OutlineCache::new();
         let search = || {
             let query = crate::search::Query {
+                files: crate::files::Store::Disk,
                 find: crate::search::Find::Symbol(crate::search::Names::parse(query).unwrap()),
                 door: crate::search::Door::Mcp,
                 walk: Walk::new(tmp.path(), Config::default().walk),

@@ -746,7 +746,7 @@ fn collection_bound_does_not_change_the_result() {
     let run = |cap| {
         search_capped(
             "bound_probe",
-            Walk::new(dir.path(), WalkConfig::default()),
+            Walk::new(dir.path(), WalkConfig::default()).into(),
             None,
             10,
             cap,
@@ -2679,7 +2679,7 @@ fn a_list_of_names_finds_for_each_what_a_search_for_it_alone_does() {
     // The clock that ranks by age is each search's own, and here every file
     // stays under an hour old.
     let parsed = tilth_core::program::parses::of(all);
-    let together = search_each(&names, walk, Some(&context), false).unwrap();
+    let together = search_each(&names, walk.into(), Some(&context), false).unwrap();
     assert_eq!(tilth_core::program::parses::of(all), parsed + 1);
     assert_eq!(together.len(), names.len());
     for (name, found) in names.iter().zip(&together) {
@@ -2714,7 +2714,14 @@ fn a_common_name_lists_the_first_of_all_its_matches_on_any_threads() {
             threads: std::num::NonZeroUsize::new(threads),
             ..WalkConfig::default()
         };
-        search_capped("Common", Walk::new(dir.path(), config), None, most, most).unwrap()
+        search_capped(
+            "Common",
+            Walk::new(dir.path(), config).into(),
+            None,
+            most,
+            most,
+        )
+        .unwrap()
     };
     let all = run(1, usize::MAX);
     assert_eq!(all.matches.len(), all.total_found);

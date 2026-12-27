@@ -13,6 +13,7 @@ use super::outline::{self, FileOutline};
 use super::size::{is_large, outline_saves_enough};
 use super::stream::{LineCounter, count_lines, invalid_utf8, stream};
 use crate::error::{Error, path_error};
+use crate::files::Store;
 use crate::format;
 use crate::types::{ViewMode, estimate_tokens};
 use tilth_core::program::cache::OutlineCache;
@@ -32,15 +33,16 @@ pub(super) fn answer_file(
     path: &Path,
     full_cap: Option<u64>,
     anchors: bool,
+    files: Store<'_>,
     cache: &OutlineCache,
 ) -> Result<FileAnswer, Error> {
-    if let Some(answer) = without_lines(path)? {
+    if let Some(answer) = without_lines(path, files)? {
         return Ok(answer);
     }
     // From here on, everything describes the file this handle reads, its
     // size and its emptiness too, even if a rename replaced the path after
     // it was looked at.
-    let Some(file) = open_file(path)? else {
+    let Some(file) = open_file(path, files)? else {
         return Ok(empty(path));
     };
     let asked = Asked {
@@ -71,7 +73,9 @@ impl Asked<'_> {
         if let Some(answer) = self.by_header(byte_len, &head, &mut reader)? {
             return Ok(answer);
         }
-        let bytes = match self.by_ends(byte_len, &head, &mut reader)? {
+        let by_ends = self.by_ends(byte_len, &head, &mut reader)?;
+        drop(reader);
+        let bytes = match by_ends {
             ByEnds::Answer(answer) => return Ok(answer),
             ByEnds::Whole(bytes) => bytes,
             ByEnds::Unread => file.read_all()?,
@@ -548,6 +552,7 @@ mod tests {
             let len = content.len() as u64;
             let expected = if full {
                 let head = Head {
+                    commit: None,
                     path: path.clone(),
                     bytes: len,
                     lines,

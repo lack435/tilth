@@ -425,14 +425,11 @@ pub(crate) fn mcp(
     server_root: Option<&ServerRoot>,
     walk: WalkConfig,
 ) -> Result<Scope, ScopeError> {
-    let Some(raw) = scope else {
-        let scope = root.map_or_else(|| default_dir(server_root), Ok)?;
-        return Ok(Scope::Dir(scope.to_path_buf()));
+    let named = mcp_path(scope, root, server_root)?;
+    let Some(raw) = scope.map(Path::new) else {
+        return Ok(Scope::Dir(named));
     };
-    let raw = Path::new(raw);
-
-    let anchored = anchor_path(raw, root, "scope")?;
-    let resolved = canonical::path(&anchored).unwrap_or(anchored);
+    let resolved = canonical::path(&named).unwrap_or(named);
     if let Some(scope) = Scope::listable(&resolved, raw)? {
         return Ok(scope);
     }
@@ -442,6 +439,20 @@ pub(crate) fn mcp(
         .or_else(|| server_root.map(ServerRoot::dir))
         .unwrap_or_else(|| Path::new("/"));
     Err(ScopeError::nothing_at(raw, &resolved, project, walk))
+}
+
+/// The path that a call names as its scope, whether or not anything is there,
+/// with its links as they are written.
+pub(crate) fn mcp_path(
+    scope: Option<&str>,
+    root: Option<&Path>,
+    server_root: Option<&ServerRoot>,
+) -> Result<PathBuf, ScopeError> {
+    let Some(raw) = scope else {
+        let scope = root.map_or_else(|| default_dir(server_root), Ok)?;
+        return Ok(scope.to_path_buf());
+    };
+    anchor_path(Path::new(raw), root, "scope")
 }
 
 /// `raw`, placed under `root`, an absolute path, when it is relative. The

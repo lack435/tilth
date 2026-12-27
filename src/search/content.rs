@@ -8,14 +8,14 @@ use std::path::Path;
 use super::{file_metadata, match_cap};
 
 use crate::error::{Error, QueryFault};
+use crate::files::{Open, Place};
 use crate::search::rank::{Best, Near, Ranking};
 use crate::types::{FacetTotals, FileMatches, Hit, HitKind, SearchResult, Skipped, UsagesAre};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
-use tilth_core::Walk;
-use tilth_core::program::source::{LineBlocks, MAX_LINE_LEN, OpenFile, STREAM_CHUNK, file_holds};
+use tilth_core::program::source::{LineBlocks, MAX_LINE_LEN, OpenFile, STREAM_CHUNK};
 
 /// Which letter case a text or regex search matches. An inline `(?i)` or
 /// `(?-i)` in a regex wins over it.
@@ -41,9 +41,9 @@ impl From<Option<bool>> for Case {
 }
 
 /// Content search using ripgrep crates. Literal by default, regex if `is_regex`.
-pub fn search(
+pub(crate) fn search<'a>(
     pattern: &str,
-    walk: Walk<'_>,
+    place: impl Into<Place<'a>>,
     is_regex: bool,
     case: Case,
     context: Option<&Path>,
@@ -52,7 +52,7 @@ pub fn search(
     let max_matches = match_cap(full);
     search_capped(
         pattern,
-        walk,
+        place.into(),
         is_regex,
         case,
         context,
@@ -66,13 +66,14 @@ pub fn search(
 /// the other and show that the bound leaves the displayed set untouched.
 fn search_capped(
     pattern: &str,
-    walk: Walk<'_>,
+    place: Place<'_>,
     is_regex: bool,
     case: Case,
     context: Option<&Path>,
     max_matches: usize,
     per_file_cap: usize,
 ) -> Result<SearchResult, Error> {
+    let walk = place.walk;
     let regex = if is_regex {
         Cow::Borrowed(pattern)
     } else {
@@ -99,28 +100,28 @@ fn search_capped(
     // `max_matches` of all are among them, since both follow one total
     // order, so the bound changes nothing displayed.
     let keep_best = |hits: &mut Vec<Hit>| best.ranking().retain_top_k(hits, per_file_cap);
-    let files = tilth_core::program::walk::walker(walk)?.collect(|| {
+    let files = place.visit(|| {
         let mut blocks = LineBlocks::new();
         let (matcher, as_written, best) = (&matcher, &as_written, &best);
         let keep_best = &keep_best;
-        move |path: &Path| {
-            let found = hits_in_file(path, matcher, as_written, &mut blocks, keep_best);
-            ControlFlow::Continue(found.map(|(hits, found)| {
-                best.offer(hits);
-                found
-            }))
+        move |path: &Path, open: Open<'_>| {
+            let mut file = open().ok()??;
+            let (hits, found) =
+                hits_in_file(path, &mut file, matcher, as_written, &mut blocks, keep_best)?;
+            best.offer(hits);
+            Some(found)
         }
-    });
+    })?;
 
     let mut places = Vec::new();
     let mut past_line_bound = Vec::new();
-    for (file, found) in files {
+    for (path, found) in files {
         if found.is_past_line_bound {
-            past_line_bound.push(file.path().to_path_buf());
+            past_line_bound.push(path.clone());
         }
         if !found.lines.is_empty() {
             places.push(FileMatches {
-                path: file.into_path(),
+                path,
                 lines: found.lines,
             });
         }
@@ -158,18 +159,18 @@ struct FileHits {
     is_past_line_bound: bool,
 }
 
-/// The hits of `matcher` in the file at `path`, read through `blocks`, if it
+/// The hits of `matcher` in `file`, which is at `path`, read through `blocks`, if it
 /// has any: those that `keep_best` does not drop, and the count of all.
 /// `as_written` matches the query in its own letter case.
 fn hits_in_file(
     path: &Path,
+    file: &mut OpenFile,
     matcher: &RegexMatcher,
     as_written: &RegexMatcher,
     blocks: &mut LineBlocks,
     keep_best: impl Fn(&mut Vec<Hit>),
 ) -> Option<(Vec<Hit>, FileHits)> {
-    let mut file = OpenFile::open(path).ok()??;
-    let (file_lines, mtime) = file_metadata(file.metadata());
+    let (file_lines, mtime) = file_metadata(file);
     let reader = file.reader().ok()?;
 
     let mut best = Vec::new();
@@ -207,7 +208,7 @@ fn hits_in_file(
     for hit in &mut best {
         hit.cut &= blocks.cut_a_line();
     }
-    let is_past_line_bound = blocks.cut_a_line() && hit_past_bound(path, matcher);
+    let is_past_line_bound = blocks.cut_a_line() && hit_past_bound(file, matcher);
     let found = FileHits {
         lines,
         is_past_line_bound,
@@ -215,12 +216,12 @@ fn hits_in_file(
     (is_past_line_bound || !found.lines.is_empty()).then_some((best, found))
 }
 
-/// Whether the file at `path` holds a hit of `hits` that ends more than
+/// Whether `file` holds a hit of `hits` that ends more than
 /// `MAX_LINE_LEN` bytes into its line, past the part the line search reads.
 /// The file streams through a window of two chunks, and the check stops at
 /// the first such hit, so it costs at most one more read of the file, in
 /// bounded memory. A hit up to one chunk (64 KB) long is judged whole.
-fn hit_past_bound(path: &Path, hits: &RegexMatcher) -> bool {
+fn hit_past_bound(file: &mut OpenFile, hits: &RegexMatcher) -> bool {
     const _: () = assert!(
         3 * STREAM_CHUNK < MAX_LINE_LEN,
         "a window is shorter than a line's bound"
@@ -229,7 +230,7 @@ fn hit_past_bound(path: &Path, hits: &RegexMatcher) -> bool {
     // line starts one past the last line break before the window.
     let mut breaks = Vec::new();
     let mut line_start = 0;
-    file_holds(path, STREAM_CHUNK, |window, from, offset| {
+    file.holds(STREAM_CHUNK, |window, from, offset| {
         if let Some(&at) = breaks.iter().rev().find(|&&at| at < offset) {
             line_start = at + 1;
         }
@@ -252,7 +253,7 @@ fn hit_past_bound(path: &Path, hits: &RegexMatcher) -> bool {
 mod completeness_tests {
     use super::*;
     use std::fmt::Write;
-    use tilth_core::WalkConfig;
+    use tilth_core::{Walk, WalkConfig};
 
     /// One needle per file, in more files than the old shared-counter quit
     /// could ever have read: it stopped at 30 counted hits, and at the default
@@ -337,7 +338,7 @@ mod completeness_tests {
         let run = |cap| {
             search_capped(
                 "needle_gamma",
-                Walk::new(d.path(), WalkConfig::default()),
+                Walk::new(d.path(), WalkConfig::default()).into(),
                 false,
                 Case::Smart,
                 None,
@@ -394,7 +395,16 @@ mod completeness_tests {
                 ..WalkConfig::default()
             };
             let walk = Walk::new(d.path(), config);
-            search_capped("needle_beta", walk, false, Case::Smart, None, most, most).unwrap()
+            search_capped(
+                "needle_beta",
+                walk.into(),
+                false,
+                Case::Smart,
+                None,
+                most,
+                most,
+            )
+            .unwrap()
         };
         let shown = |r: &SearchResult| -> Vec<_> {
             let hits = r.matches.iter();
@@ -668,14 +678,14 @@ mod completeness_tests {
 #[cfg(test)]
 mod case_tests {
     use super::*;
-    use tilth_core::WalkConfig;
+    use tilth_core::{Walk, WalkConfig};
 
     /// The first `cap` lines of `text` a search lists.
     fn lines(text: &str, pattern: &str, is_regex: bool, case: Case, cap: usize) -> Vec<u32> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.log"), text).unwrap();
         let walk = Walk::new(dir.path(), WalkConfig::default());
-        let found = search_capped(pattern, walk, is_regex, case, None, cap, cap).unwrap();
+        let found = search_capped(pattern, walk.into(), is_regex, case, None, cap, cap).unwrap();
         found.matches.iter().map(|hit| hit.line).collect()
     }
 

@@ -7,7 +7,6 @@ mod definitions;
 mod tests;
 
 use std::collections::HashSet;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
@@ -15,13 +14,15 @@ use std::time::SystemTime;
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
-use tilth_core::program::lang::{Whole, read_whole};
+use tilth_core::program::lang::{Whole, read_open_whole};
 use tilth_core::program::scope::split_qualified;
+use tilth_core::program::source::OpenFile;
 use tilth_core::{FileType, LineRange, UnreadSide, Walk};
 
 use self::definitions::{FileDefs, Wanted, definitions_in};
 use super::{file_metadata, match_cap};
 use crate::error::{Error, QueryFault};
+use crate::files::{Open, Place};
 use crate::search::rank::{Best, Near, Ranking};
 use crate::types::{FileMatches, Hit, HitKind, OtherOwner, SearchResult, Skip, Skipped, UsagesAre};
 
@@ -31,26 +32,26 @@ use crate::types::{FileMatches, Hit, HitKind, OtherOwner, SearchResult, Skip, Sk
 ///
 /// `full` raises the number of matches returned (see [`match_cap`]). It does
 /// not change the totals.
-pub fn search(
+pub(crate) fn search<'a>(
     query: &str,
-    walk: Walk<'_>,
+    place: impl Into<Place<'a>>,
     context: Option<&Path>,
     full: bool,
 ) -> Result<SearchResult, Error> {
     let max_matches = match_cap(full);
-    search_capped(query, walk, context, max_matches, max_matches)
+    search_capped(query, place.into(), context, max_matches, max_matches)
 }
 
 /// What [`search`] gives for each of `queries`, in their order, from one walk
 /// that reads and parses a file once for them all.
 pub(crate) fn search_each(
     queries: &[&str],
-    walk: Walk<'_>,
+    place: Place<'_>,
     context: Option<&Path>,
     full: bool,
 ) -> Result<Vec<SearchResult>, Error> {
     let max_matches = match_cap(full);
-    search_each_capped(queries, walk, context, max_matches, max_matches)
+    search_each_capped(queries, place, context, max_matches, max_matches)
 }
 
 /// All the definitions of `query`, best first, and no usages, and the files
@@ -63,7 +64,7 @@ pub(crate) fn definitions(
     let mut asked = Asked::new(query, walk, &near, SystemTime::now(), usize::MAX)?;
     let holding = Mutex::new(HashSet::new());
     asked.holding = Some(&holding);
-    let walked = walk_scope(std::slice::from_ref(&asked), walk, 0)?.swap_remove(0);
+    let walked = walk_scope(std::slice::from_ref(&asked), walk.into(), 0)?.swap_remove(0);
     let result = answer(asked, walked, walk)?;
     let holding = holding.into_inner().unwrap_or_else(PoisonError::into_inner);
     Ok((result, holding))
@@ -99,30 +100,31 @@ pub(crate) fn word_matcher(query: &str, text: &str) -> Result<RegexMatcher, Erro
 /// the other and show that the bound leaves the result untouched.
 fn search_capped(
     query: &str,
-    walk: Walk<'_>,
+    place: Place<'_>,
     context: Option<&Path>,
     max_matches: usize,
     keep: usize,
 ) -> Result<SearchResult, Error> {
-    let mut found = search_each_capped(&[query], walk, context, max_matches, keep)?;
+    let mut found = search_each_capped(&[query], place, context, max_matches, keep)?;
     // One query has one answer.
     Ok(found.swap_remove(0))
 }
 
 fn search_each_capped(
     queries: &[&str],
-    walk: Walk<'_>,
+    place: Place<'_>,
     context: Option<&Path>,
     max_matches: usize,
     keep: usize,
 ) -> Result<Vec<SearchResult>, Error> {
+    let walk = place.walk;
     let now = SystemTime::now();
     let near = Near::to(context);
     let asked = queries
         .iter()
         .map(|query| Asked::new(query, walk, &near, now, max_matches));
     let asked = asked.collect::<Result<Vec<_>, Error>>()?;
-    let walked = walk_scope(&asked, walk, keep)?;
+    let walked = walk_scope(&asked, place, keep)?;
     let answers = asked.into_iter().zip(walked);
     answers
         .map(|(asked, walked)| answer(asked, walked, walk))
@@ -296,30 +298,31 @@ struct Walked {
 /// the query's [`Best`] its definitions and its first `keep` matches in display
 /// order. That loses none of the first `keep` of all: the order is total across
 /// files, since it ends on path and line.
-fn walk_scope(asked: &[Asked<'_>], walk: Walk<'_>, keep: usize) -> Result<Vec<Walked>, Error> {
-    let files = tilth_core::program::walk::walker(walk)?.collect(|| {
-        |path: &Path| {
-            let scans = matches_in_file(path, asked)
+fn walk_scope(asked: &[Asked<'_>], place: Place<'_>, keep: usize) -> Result<Vec<Walked>, Error> {
+    let scope = place.walk.scope;
+    let files = place.visit(|| {
+        |path: &Path, open: Open<'_>| {
+            let scans = matches_in_file(path, open, asked)
                 .into_iter()
                 .map(|(place, scan)| {
                     let scan = scan.map(|mut found| {
                         let best = &asked[place].best;
                         best.ranking().sort(&mut found.matches);
-                        let (matches, found) = FileFound::of(found, path, walk.scope, keep);
+                        let (matches, found) = FileFound::of(found, path, scope, keep);
                         best.offer(matches);
                         found
                     });
                     (place, scan)
                 });
             let scans: Vec<_> = scans.collect();
-            ControlFlow::Continue((!scans.is_empty()).then_some(scans))
+            (!scans.is_empty()).then_some(scans)
         }
-    });
+    })?;
 
     let mut walked: Vec<Walked> = asked.iter().map(|_| Walked::default()).collect();
-    for (file, scans) in files {
+    for (path, scans) in files {
         for (place, scan) in scans {
-            walked[place].add(file.path(), scan, asked[place].wanted.name);
+            walked[place].add(&path, scan, asked[place].wanted.name);
         }
     }
     Ok(walked)
@@ -356,14 +359,29 @@ impl Walked {
 ///
 /// It leaves out a query the file adds nothing to, and gives [`Skip`] for one
 /// whose name occurs in a file that was not searched.
-fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileDefs, Skip>)> {
-    // A file may define `name` without spelling the qualified text, so a
-    // file skipped is named when it holds the bare name.
-    let skipped = |why| {
+fn matches_in_file(
+    path: &Path,
+    open: Open<'_>,
+    asked: &[Asked<'_>],
+) -> Vec<(usize, Result<FileDefs, Skip>)> {
+    let unread = || {
         for asked in asked {
             asked.note_holding(path);
         }
-        let holds = |names: &[&str]| tilth_core::program::source::file_mentions(path, names);
+        Vec::new()
+    };
+    let mut file = match open() {
+        Ok(Some(file)) => file,
+        Ok(None) => return Vec::new(),
+        Err(_) => return unread(),
+    };
+    // A file may define `name` without spelling the qualified text, so a
+    // file skipped is named when it holds the bare name.
+    let skipped = |file: &mut OpenFile, why| {
+        for asked in asked {
+            asked.note_holding(path);
+        }
+        let mut holds = |names: &[&str]| file.mentions(names);
         let names: Vec<&str> = asked.iter().map(|asked| asked.wanted.name).collect();
         // Most hold none, which one read says of all.
         if names.len() > 1 && !holds(&names) {
@@ -378,21 +396,15 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
         .and_then(|n| n.to_str())
         .is_some_and(tilth_core::program::detection::is_minified_by_name)
     {
-        return skipped(Skip::Minified);
+        return skipped(&mut file, Skip::Minified);
     }
 
     // Skip oversized files — avoid tree-sitter parsing multi-MB minified
     // bundles.
-    let (bytes, meta) = match read_whole(path) {
-        Ok(Some(Whole::Read(bytes, meta))) => (bytes, meta),
-        Ok(Some(Whole::TooLarge)) => return skipped(Skip::TooLarge),
-        Ok(None) => return Vec::new(),
-        Err(_) => {
-            for asked in asked {
-                asked.note_holding(path);
-            }
-            return Vec::new();
-        }
+    let bytes = match read_open_whole(path, &mut file) {
+        Ok(Whole::Read(bytes)) => bytes,
+        Ok(Whole::TooLarge) => return skipped(&mut file, Skip::TooLarge),
+        Err(_) => return unread(),
     };
 
     // Fast byte check — a word-boundary usage or a definition both need the
@@ -416,13 +428,13 @@ fn matches_in_file(path: &Path, asked: &[Asked<'_>]) -> Vec<(usize, Result<FileD
     let content = tilth_core::program::source::strip_bom(&text);
 
     // Catch unmarked minified bundles that slipped past the filename check.
-    if meta.len() >= tilth_core::program::detection::MINIFIED_CHECK_THRESHOLD
+    if file.len() >= tilth_core::program::detection::MINIFIED_CHECK_THRESHOLD
         && tilth_core::program::detection::is_minified_by_content(content.as_bytes())
     {
-        return skipped(Skip::Minified);
+        return skipped(&mut file, Skip::Minified);
     }
 
-    let (file_lines, mtime) = file_metadata(&meta);
+    let (file_lines, mtime) = file_metadata(&file);
 
     let wanted: Vec<Wanted> = held.iter().map(|(_, asked)| asked.wanted).collect();
     let found = definitions_in(path, &wanted, content, file_lines, mtime);

@@ -14,6 +14,7 @@ use tilth_core::program::fixtures::UNREAD_THEIRS_FIXTURE;
 /// first `expand` sites with their source.
 fn callers_of(query: &str, walk: Walk<'_>, expand: usize, full: bool) -> String {
     let query = Query {
+        files: crate::files::Store::Disk,
         find: Find::Callers(Names::parse(query).unwrap()),
         door: Door::Mcp,
         walk,
@@ -55,6 +56,7 @@ fn the_answer_holds_sites_their_source_and_the_second_hop() {
     )
     .unwrap();
     let query = Query {
+        files: crate::files::Store::Disk,
         find: Find::Callers(Names::parse("target").unwrap()),
         door: Door::Mcp,
         walk: Walk::new(dir.path(), WalkConfig::default()),
@@ -175,6 +177,7 @@ fn caller_totals_are_exact_and_identical_across_runs() {
         std::fs::write(dir.path().join(format!("f{f:02}.rs")), body).unwrap();
     }
     let query = Query {
+        files: crate::files::Store::Disk,
         find: Find::Callers(Names::parse("hot").unwrap()),
         door: Door::Mcp,
         walk: Walk::new(dir.path(), WalkConfig::default()),

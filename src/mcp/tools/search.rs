@@ -10,7 +10,8 @@ use tilth_core::program::cache::OutlineCache;
 use tilth_core::{BloomFilterCache, WalkConfig};
 
 use super::args::Args;
-use super::walk_for_call;
+use super::{snapshot_for, walk_for_call};
+use crate::files::Store;
 use crate::scope::{self, ServerRoot, anchor_path};
 use crate::search::{self, Door, Kind, Query};
 
@@ -27,15 +28,26 @@ pub(super) struct Request<'a> {
     budget: u64,
     gitignore: Option<bool>,
     ignore_case: Option<bool>,
+    /// The commit to search in place of the working tree.
+    revision: Option<&'a str>,
 }
 
 impl<'a> Request<'a> {
     pub(super) fn parse(args: &Args<'a>) -> Result<Self, String> {
+        let revision = args.string("ref")?;
+        let kind = args.one_of("kind", &Kind::NAMED)?.unwrap_or(Kind::Symbol);
+        if revision.is_some() && kind == Kind::Callers {
+            return Err(
+                "`ref` cannot be combined with kind=callers, which reads the files on disk. \
+                 Use kind=symbol for the lines of a commit that name it."
+                    .into(),
+            );
+        }
         Ok(Self {
             query: args
                 .string("query")?
                 .ok_or("missing required parameter: query")?,
-            kind: args.one_of("kind", &Kind::NAMED)?.unwrap_or(Kind::Symbol),
+            kind,
             scope: args.string("scope")?,
             root: args.root()?,
             glob: args.string("glob")?,
@@ -49,6 +61,7 @@ impl<'a> Request<'a> {
                 .unwrap_or(crate::fit::DEFAULT_BUDGET),
             gitignore: args.boolean("gitignore")?,
             ignore_case: args.boolean("ignore_case")?,
+            revision,
         })
     }
 }
@@ -63,7 +76,23 @@ pub(in crate::mcp) fn tool_search(
     let request = Request::parse(&Args::new(args)?)?;
     let config = walk_for_call(request.gitignore, config);
     let root = request.root;
-    let scope = scope::mcp(request.scope, root, server_root, config).map_err(|e| e.to_string())?;
+    let snapshot = snapshot_for(
+        request.revision,
+        root,
+        || scope::mcp_path(request.scope, root, server_root),
+        request.glob,
+        request.gitignore,
+        config,
+    )
+    .map_err(|e| e.to_string())?;
+    let on_disk;
+    let (scope, files) = if let Some(snapshot) = &snapshot {
+        (snapshot.scope(), Store::At(snapshot))
+    } else {
+        on_disk =
+            scope::mcp(request.scope, root, server_root, config).map_err(|e| e.to_string())?;
+        (&on_disk, Store::Disk)
+    };
     let context = request
         .context
         .map(|context| anchor_path(context, root, "context"))
@@ -80,6 +109,7 @@ pub(in crate::mcp) fn tool_search(
             .map_err(|e| e.to_string())?,
         door: Door::Mcp,
         walk,
+        files,
         case: request.ignore_case.into(),
         context: context.as_deref(),
         full: request.full,

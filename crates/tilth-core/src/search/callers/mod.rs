@@ -372,7 +372,7 @@ fn read_naming<T>(
     if !matches!(detect_file_type(path), FileType::Code(_)) {
         return None;
     }
-    let Whole::Read(bytes, _) = read_whole(path).ok()?? else {
+    let Whole::Read(bytes) = read_whole(path).ok()?? else {
         let any_of: Vec<&str> = words.iter().map(String::as_str).collect();
         return oversized_code_holding(path, &any_of).then_some(Scan::TooLarge);
     };

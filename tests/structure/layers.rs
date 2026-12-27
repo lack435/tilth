@@ -26,6 +26,9 @@ const PROGRAM: Order = &[
     ],
     // Each has an error, which gives its exit code.
     &["git", "p4", "scope"],
+    // The files of a commit, then those of a commit or the disk alike.
+    &["revision"],
+    &["files"],
     &["timeout", "format"],
     // The cut of an answer to its budget.
     &["fit"],

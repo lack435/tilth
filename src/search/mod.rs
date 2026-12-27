@@ -21,11 +21,11 @@ pub(crate) mod window;
 
 use std::borrow::Cow;
 use std::fmt::Write;
-use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::error::{Error, QueryFault, meant, suggest_similar};
+use crate::files::{Place, Store};
 use crate::format::{
     self, FILES_SHOWN, names_phrase, rel, skipped_files_note, skipped_notes,
     unread_definitions_note,
@@ -35,7 +35,7 @@ use crate::types::{SearchResult, Skip, Skipped};
 use answer::{OtherReading, Reading};
 use content::Case;
 use tilth_core::program::cache::OutlineCache;
-use tilth_core::program::walk::walk_builder;
+use tilth_core::program::source::OpenFile;
 use tilth_core::{BloomFilterCache, Walk};
 
 /// A definition whose body a response shows: its file and the first line of
@@ -134,11 +134,11 @@ pub(crate) fn owner_candidates(
     format::capped_list(listed, SHOWN)
 }
 
-/// An estimate of a file's lines, and when it was last changed, from the
-/// metadata of its open handle.
-pub(crate) fn file_metadata(meta: &Metadata) -> (u32, SystemTime) {
-    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    let est_lines = (meta.len() / 40).max(1) as u32;
+/// An estimate of a file's lines, and when it was last changed, from its open
+/// handle.
+fn file_metadata(file: &OpenFile) -> (u32, SystemTime) {
+    let mtime = file.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let est_lines = (file.len() / 40).max(1) as u32;
     (est_lines, mtime)
 }
 
@@ -159,6 +159,8 @@ pub(crate) struct Query<'a> {
     pub find: Find<'a>,
     pub door: Door,
     pub walk: Walk<'a>,
+    /// Where the walk's files are. A caller search takes the disk's alone.
+    pub files: Store<'a>,
     /// For a text or regex search. A name is matched as it is written.
     pub case: Case,
     /// The file the caller works in: hits near it rank first.
@@ -171,6 +173,15 @@ pub(crate) struct Query<'a> {
     /// Tokens the answer may take. Each door supplies its default, and
     /// `u64::MAX` sets no cap.
     pub budget: u64,
+}
+
+impl<'a> Query<'a> {
+    fn place(&self) -> Place<'a> {
+        Place {
+            walk: self.walk,
+            files: self.files,
+        }
+    }
 }
 
 /// The door a search came through. An answer that says how to ask again says
@@ -244,12 +255,12 @@ pub(crate) fn answer(
     bloom: &BloomFilterCache,
 ) -> Result<String, Error> {
     let Query {
-        walk,
         context,
         case,
         full,
         ..
     } = *query;
+    let place = query.place();
     let show = |found: &SearchResult| Ok(single(found, query, cache, bloom));
     match &query.find {
         Find::Symbol(names) | Find::Callers(names) if case == Case::Ignored => {
@@ -260,11 +271,11 @@ pub(crate) fn answer(
         }
         Find::Guess(guess) => guessed(guess, query, cache, bloom),
         Find::Symbol(names) => match names[..] {
-            [name] => show(&symbol::search(name, walk, context, full)?),
+            [name] => show(&symbol::search(name, place, context, full)?),
             _ => several_symbols(names, query, cache, bloom),
         },
-        Find::Text(text) => show(&content::search(text, walk, false, case, context, full)?),
-        Find::Regex(pattern) => show(&content::search(pattern, walk, true, case, context, full)?),
+        Find::Text(text) => show(&content::search(text, place, false, case, context, full)?),
+        Find::Regex(pattern) => show(&content::search(pattern, place, true, case, context, full)?),
         Find::Callers(names) => {
             let answer = callers::answer(names, query, bloom)?;
             Ok(print::callers(&fit::callers(answer, query.budget)))
@@ -287,6 +298,7 @@ fn guessed(
         full,
         ..
     } = *query;
+    let place = query.place();
     let show = |found: &SearchResult| Ok(single(found, query, cache, bloom));
     // A word or phrase that matched nothing is an empty result, with a
     // did-you-mean when a file in scope has a close name.
@@ -300,12 +312,12 @@ fn guessed(
     match *guess {
         Guess::File(name) => {
             let symbols = shape::is_symbol_name(name)
-                .then(|| symbol::search(name, walk, context, full))
+                .then(|| symbol::search(name, place, context, full))
                 .transpose()?;
             if let Some(symbols) = symbols.as_ref().filter(|s| s.total_found > 0) {
                 return show(symbols);
             }
-            let text = content::search(name, walk, false, case, context, full)?;
+            let text = content::search(name, place, false, case, context, full)?;
             // `Store.json` may be a member of another type, which only the
             // symbol search says.
             match &symbols {
@@ -314,11 +326,11 @@ fn guessed(
             }
         }
         Guess::Word(word) => {
-            let symbols = symbol::search(word, walk, context, full)?;
+            let symbols = symbol::search(word, place, context, full)?;
             if symbols.definitions > 0 || !symbols.skipped.unread_sides.is_empty() {
                 return show(&symbols);
             }
-            let text = content::search(word, walk, false, case, context, full)?;
+            let text = content::search(word, place, false, case, context, full)?;
             if text.total_found > 0 {
                 return show(&text);
             }
@@ -328,12 +340,12 @@ fn guessed(
             nothing(&text, word)
         }
         Guess::Path(path) => {
-            let symbols = symbol::search(path, walk, context, full)?;
+            let symbols = symbol::search(path, place, context, full)?;
             if symbols.total_found > 0 {
                 return show(&symbols);
             }
             let (pattern, is_regex) = parse_pattern(path);
-            let text = content::search(pattern, walk, is_regex, case, context, full)?;
+            let text = content::search(pattern, place, is_regex, case, context, full)?;
             let other = other_reading(&text, query);
             let is_search = matches!(other, Some(OtherReading::Search { .. }));
             if text.total_found > 0 || !text.past_line_bound.is_empty() || is_search {
@@ -342,12 +354,12 @@ fn guessed(
             Err(missing(path, other, walk))
         }
         Guess::Phrase(phrase) => {
-            let exact = content::search(phrase, walk, false, case, context, full)?;
+            let exact = content::search(phrase, place, false, case, context, full)?;
             if exact.total_found > 0 {
                 return show(&exact);
             }
             let words: Vec<&str> = phrase.split_whitespace().collect();
-            let mut relaxed = content::search(&near(&words), walk, true, case, context, full)?;
+            let mut relaxed = content::search(&near(&words), place, true, case, context, full)?;
             phrase.clone_into(&mut relaxed.query);
             relaxed.held = words.iter().map(ToString::to_string).collect();
             if relaxed.total_found > 0 {
@@ -413,8 +425,10 @@ fn other_reading(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading
     other_search(found, query).or_else(|| match query.find {
         Find::Guess(Guess::Path(path) | Guess::File(path)) => {
             let missing = query.walk.scope.join(path);
-            let named = files_named_as(&missing, query.walk);
-            let similar = named.is_empty().then(|| suggest_similar(&missing));
+            let named = files_named_as(&missing, query.place());
+            // It reads the folder on disk.
+            let suggests = named.is_empty() && matches!(query.files, Store::Disk);
+            let similar = suggests.then(|| suggest_similar(&missing));
             Some(OtherReading::File {
                 path: path.to_owned(),
                 named,
@@ -428,19 +442,12 @@ fn other_reading(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading
     })
 }
 
-/// The files `walk` visits that have the name of the one at `path`, in path
+/// The files of `place` that have the name of the one at `path`, in path
 /// order.
-fn files_named_as(path: &Path, walk: Walk<'_>) -> Vec<PathBuf> {
+fn files_named_as(path: &Path, place: Place<'_>) -> Vec<PathBuf> {
     // The search already ran this walk, so its glob is valid.
-    let Ok(builder) = walk_builder(walk) else {
-        return Vec::new();
-    };
-    let mut files: Vec<_> = builder
-        .build()
-        .flatten()
-        .map(ignore::DirEntry::into_path)
-        .filter(|file| file.file_name() == path.file_name() && file.is_file())
-        .collect();
+    let named = place.paths(None, |file| file.file_name() == path.file_name());
+    let mut files = named.unwrap_or_default();
     files.sort_unstable();
     files
 }
@@ -467,7 +474,7 @@ fn other_search(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading>
     };
     // A text that is no valid pattern cannot be read as one.
     let is_regex = !matches!(reading, Reading::Literal);
-    let matches = content::search(&other, query.walk, is_regex, query.case, None, false)
+    let matches = content::search(&other, query.place(), is_regex, query.case, None, false)
         .ok()?
         .total_found;
     (matches > 0).then_some(OtherReading::Search {
@@ -536,7 +543,6 @@ fn several_symbols(
     bloom: &BloomFilterCache,
 ) -> Result<String, Error> {
     let Query {
-        walk,
         context,
         full,
         expand,
@@ -548,17 +554,16 @@ fn several_symbols(
     } else {
         expand.max(names.len())
     };
-    let found = symbol::search_each(names, walk, context, full)?;
-    let mut reader = enrich::Reader::new(slots, cache, bloom);
+    let found = symbol::search_each(names, query.place(), context, full)?;
+    let mut reader = enrich::Reader::new(slots, query.files, cache, bloom);
     let mut parts: Vec<_> = found.iter().map(|result| reader.several(result)).collect();
     locations::add(&mut parts);
-    let room = crate::fit::bytes(budget).saturating_sub(SEPARATOR.len() * (names.len() - 1));
+    let head = query.files.head();
+    let around = head.len() + SEPARATOR.len() * (names.len() - 1);
+    let room = crate::fit::bytes(budget).saturating_sub(around);
     let parts = fit::parts(parts, room, budget, |part| printed(part).len());
-    Ok(parts
-        .iter()
-        .map(printed)
-        .collect::<Vec<_>>()
-        .join(SEPARATOR))
+    let parts: Vec<String> = parts.iter().map(printed).collect();
+    Ok(head + &parts.join(SEPARATOR))
 }
 
 /// What sets the sections of a several-name answer apart.
@@ -591,8 +596,9 @@ fn fitted(
     cache: &OutlineCache,
     bloom: &BloomFilterCache,
 ) -> String {
+    let head = query.files.head();
     let with_footer = |part: &answer::Part<'_>| {
-        let mut out = printed(part);
+        let mut out = head.clone() + &printed(part);
         print::footer(&mut out);
         out
     };

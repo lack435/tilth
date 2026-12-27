@@ -131,6 +131,8 @@ JSON, YAML and TOML have a reader of their own (`crates/tilth-core/src/data/`). 
 
 All git commands go through `src/git.rs`. It pins the settings that change git's output, so your configuration never changes an answer, and it keeps text from a caller apart from options.
 
+`tilth_read`, `tilth_search` and `tilth_list` can answer from a commit. `src/revision.rs` lists its files and `src/files.rs` hands them out, the disk's or a commit's, so the code that reads and searches is the same for both. Each thread reads files through one `git cat-file --batch`, which is about as fast as a disk. A commit that is not there is an error, and never the working tree.
+
 Where git finds no repository, `src/p4.rs` looks for a Perforce workspace. It gives the opened files and their old texts, and `src/diff/perforce.rs` compares the lines itself, so each file is fetched once and no diff program from your `P4DIFF` is started. From there on both take the same path.
 
 ### Write

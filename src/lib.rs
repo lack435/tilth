@@ -13,6 +13,7 @@ pub mod diag;
 pub mod diff;
 pub mod error;
 pub mod exit;
+pub(crate) mod files;
 pub(crate) mod fit;
 pub(crate) mod folders;
 pub(crate) mod format;
@@ -25,6 +26,7 @@ pub mod overview;
 pub(crate) mod p4;
 pub(crate) mod process;
 pub(crate) mod read;
+pub(crate) mod revision;
 pub mod scope;
 pub(crate) mod search;
 pub(crate) mod strip;
@@ -217,7 +219,7 @@ pub fn run(
                 show,
                 budget: flags.budget,
             };
-            read::read(&request, cache)
+            read::read(&request, files::Store::Disk, cache)
         }
         Classified::Glob(query) => {
             let pattern = globset::Glob::new(query)
@@ -238,6 +240,7 @@ pub fn run(
                 found.map_or(0, |found| found.total_found)
             };
             list::list(list::Request {
+                files: files::Store::Disk,
                 ask: list::Ask::Files {
                     pattern,
                     budget: flags.budget.unwrap_or(fit::DEFAULT_BUDGET),
@@ -254,6 +257,7 @@ pub fn run(
             });
             let budget = flags.budget.unwrap_or(fit::DEFAULT_BUDGET);
             let query = Query {
+                files: files::Store::Disk,
                 find,
                 door: search::Door::Cli,
                 walk,
@@ -272,6 +276,7 @@ pub fn run(
 /// defines, cut to `budget` when there is one.
 pub fn map(walk: Walk<'_>, budget: Option<u64>) -> Result<String, Error> {
     list::list(list::Request {
+        files: files::Store::Disk,
         ask: list::Ask::Map {
             budget: budget.unwrap_or(u64::MAX),
         },

@@ -6,7 +6,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::config::Config;
+use crate::files::Store;
 use crate::read::{Related, Show, View, is_heading, is_line_range};
+use crate::revision::Snapshot;
 use tilth_core::program::cache::OutlineCache;
 
 use super::args::Args;
@@ -26,6 +28,8 @@ pub(super) struct Request<'a> {
     mode: Mode,
     budget: Option<u64>,
     root: Option<&'a Path>,
+    /// The commit to read from in place of the working tree.
+    revision: Option<&'a str>,
 }
 
 /// The sections `text` names, where it is clear which: a JSON array of them,
@@ -70,6 +74,7 @@ impl<'a> Request<'a> {
             mode: args.one_of("mode", &MODES)?.unwrap_or(Mode::Auto),
             budget: args.whole_number("budget", 1)?,
             root: args.root()?,
+            revision: args.string("ref")?,
         })
     }
 
@@ -182,7 +187,12 @@ impl<'a> Request<'a> {
         } else {
             Show::View {
                 view,
-                related: Related::AsRead,
+                // It names the files on disk that the file imports.
+                related: if self.revision.is_some() {
+                    Related::Off
+                } else {
+                    Related::AsRead
+                },
             }
         };
         Ok(crate::read::Request::One { path, show, budget })
@@ -195,8 +205,16 @@ pub(in crate::mcp) fn tool_read(
     edit_mode: bool,
     config: &Config,
 ) -> Result<String, String> {
-    let request = Request::parse(&Args::new(args)?)?.read(config, edit_mode)?;
-    crate::read::read(&request, cache).map_err(|e| e.to_string())
+    let request = Request::parse(&Args::new(args)?)?;
+    let (revision, root) = (request.revision, request.root);
+    // An anchor is for `tilth_write`, which changes the file on disk.
+    let request = request.read(config, edit_mode && revision.is_none())?;
+    let snapshot = revision
+        .map(|revision| Snapshot::of_paths(revision, root, request.paths()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let files = snapshot.as_ref().map_or(Store::Disk, Store::At);
+    crate::read::read(&request, files, cache).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

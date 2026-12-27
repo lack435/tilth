@@ -11,6 +11,7 @@ use tilth_core::program::fixtures::UNREAD_THEIRS_FIXTURE;
 /// source, at `budget`, with no context and the default match cap.
 fn answer_to(find: Find<'_>, walk: Walk<'_>, expand: usize, budget: u64) -> String {
     let query = Query {
+        files: crate::files::Store::Disk,
         find,
         door: Door::Mcp,
         walk,

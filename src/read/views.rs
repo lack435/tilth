@@ -11,22 +11,27 @@ use super::open::open_file;
 use super::outline::lists_entries;
 use super::stream::invalid_utf8;
 use crate::error::{Error, path_error};
+use crate::files::Store;
 use tilth_core::program::cache::OutlineCache;
 use tilth_core::program::source::strip_bom;
 use tilth_core::{FileType, LineRange, detect_file_type};
 
 /// A code file's text and what it declares, for its signature view; its text
 /// alone where that is nothing but imports.
-pub(super) fn signature(path: &Path, cache: &OutlineCache) -> Result<FileAnswer, Error> {
+pub(super) fn signature(
+    path: &Path,
+    files: Store<'_>,
+    cache: &OutlineCache,
+) -> Result<FileAnswer, Error> {
     // The path says whether a file is code; its content only settles which
     // language a `.h` is. Any other file gets its default view, streamed.
     let FileType::Code(lang) = detect_file_type(path) else {
-        return default_view(path, cache);
+        return default_view(path, files, cache);
     };
     // An empty or a binary file, and a pipe, socket or device, show as a read
     // shows them.
-    let Some((text, byte_len, lossy)) = read_text(path)? else {
-        return default_view(path, cache);
+    let Some((text, byte_len, lossy)) = read_text(path, files)? else {
+        return default_view(path, files, cache);
     };
     let lang = tilth_core::program::lang::refine_lang(lang, path, &text);
     let line_count = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
@@ -46,15 +51,19 @@ pub(super) fn signature(path: &Path, cache: &OutlineCache) -> Result<FileAnswer,
 
 /// A code file's text and the lines its stripped view leaves out; its text
 /// alone where that is all of them.
-pub(super) fn stripped(path: &Path, cache: &OutlineCache) -> Result<FileAnswer, Error> {
+pub(super) fn stripped(
+    path: &Path,
+    files: Store<'_>,
+    cache: &OutlineCache,
+) -> Result<FileAnswer, Error> {
     // Any file that is not code gets its default view, streamed.
     let FileType::Code(lang) = detect_file_type(path) else {
-        return default_view(path, cache);
+        return default_view(path, files, cache);
     };
     // An empty or a binary file, and a pipe, socket or device, show as a read
     // shows them.
-    let Some((mut text, byte_len, lossy)) = read_text(path)? else {
-        return default_view(path, cache);
+    let Some((mut text, byte_len, lossy)) = read_text(path, files)? else {
+        return default_view(path, files, cache);
     };
     // A non-editable view, so it reads like search does: without the mark.
     text.drain(..text.len() - strip_bom(&text).len());
@@ -82,8 +91,8 @@ pub(super) fn stripped(path: &Path, cache: &OutlineCache) -> Result<FileAnswer, 
 /// [`answer_file`] does.
 ///
 /// [`into_text`]: tilth_core::program::source::into_text
-fn read_text(path: &Path) -> Result<Option<(String, u64, bool)>, Error> {
-    let Some(mut file) = open_file(path)? else {
+fn read_text(path: &Path, files: Store<'_>) -> Result<Option<(String, u64, bool)>, Error> {
+    let Some(mut file) = open_file(path, files)? else {
         return Ok(None);
     };
     let bytes = file.read_all().map_err(|e| path_error(path, e))?;
@@ -93,8 +102,8 @@ fn read_text(path: &Path) -> Result<Option<(String, u64, bool)>, Error> {
 
 /// The default view of `path`, for the signature and stripped views of a
 /// file they do not reshape: one that is not code, or has no text.
-fn default_view(path: &Path, cache: &OutlineCache) -> Result<FileAnswer, Error> {
-    answer_file(path, None, false, cache)
+fn default_view(path: &Path, files: Store<'_>, cache: &OutlineCache) -> Result<FileAnswer, Error> {
+    answer_file(path, None, false, files, cache)
 }
 
 #[cfg(test)]

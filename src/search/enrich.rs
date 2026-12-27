@@ -18,10 +18,10 @@ use tilth_core::program::scope::{
 use tilth_core::program::siblings::{ResolvedSibling, resolve_siblings};
 use tilth_core::program::table::spec;
 use tilth_core::{
-    BloomFilterCache, FileType, LineRange, Parsed, Walk, detect_file_type,
-    detect_file_type_with_content,
+    BloomFilterCache, FileType, LineRange, Parsed, detect_file_type, detect_file_type_with_content,
 };
 
+use crate::files::{Place, Store};
 use crate::read;
 use crate::strip;
 use crate::types::{Capped, FacetKind, Hit, HitKind, SearchResult, estimate_tokens};
@@ -53,8 +53,8 @@ pub(super) fn enrich<'a>(
     cache: &OutlineCache,
     bloom: &BloomFilterCache,
 ) -> Part<'a> {
-    let mut reader = Reader::new(query.expand, cache, bloom);
-    let overview = overview(&found.query, &found.matches, query.walk, cache);
+    let mut reader = Reader::new(query.expand, query.files, cache, bloom);
+    let overview = overview(&found.query, &found.matches, query.place(), cache);
     let layout = if found.matches.len() > 5 {
         Layout::Faceted(
             facets::facet(&found.matches, query.walk.scope).map(|(kind, hits)| Facet {
@@ -83,12 +83,13 @@ pub(super) fn enrich<'a>(
 /// outlives the answer: the server cannot know what a reader still holds
 /// from an earlier call (#434).
 pub(super) struct Reader<'r> {
+    files: Store<'r>,
     cache: &'r OutlineCache,
     bloom: &'r BloomFilterCache,
     /// How many more hits may show their source.
     left: usize,
     /// The files a hit has shown the source of.
-    files: HashSet<PathBuf>,
+    expanded: HashSet<PathBuf>,
     /// The source of each file the answer shows above the next entry, which
     /// repeats none of it.
     shown: HashMap<PathBuf, Vec<Shown>>,
@@ -114,12 +115,18 @@ impl Shown {
 
 impl<'r> Reader<'r> {
     /// A reader that lets the first `expand` hits show their source.
-    pub(super) fn new(expand: usize, cache: &'r OutlineCache, bloom: &'r BloomFilterCache) -> Self {
+    pub(super) fn new(
+        expand: usize,
+        files: Store<'r>,
+        cache: &'r OutlineCache,
+        bloom: &'r BloomFilterCache,
+    ) -> Self {
         Self {
+            files,
             cache,
             bloom,
             left: expand,
-            files: HashSet::new(),
+            expanded: HashSet::new(),
             shown: HashMap::new(),
             used: HashSet::new(),
         }
@@ -147,7 +154,7 @@ impl<'r> Reader<'r> {
             .is_some_and(|first| hits.iter().any(|h| h.path != first.path));
         let placed: Vec<(&Hit, Option<Scope>)> = hits
             .iter()
-            .map(|&hit| (hit, scope(hit, self.cache)))
+            .map(|&hit| (hit, scope(hit, self.files, self.cache)))
             .collect();
         placed
             .chunk_by(|(a, around_a), (b, around_b)| {
@@ -171,10 +178,10 @@ impl<'r> Reader<'r> {
     /// How many more hits in the file at `path` may show their source. When
     /// an entry list spans several files, a file shows that of one hit only.
     fn slots(&self, path: &Path, several_files: bool) -> usize {
-        if !within_parse_limit(path) {
+        if !self.files.is_within_limit(path) {
             0
         } else if several_files {
-            self.left.min(usize::from(!self.files.contains(path)))
+            self.left.min(usize::from(!self.expanded.contains(path)))
         } else {
             self.left
         }
@@ -186,7 +193,7 @@ impl<'r> Reader<'r> {
     /// spends a slot only for what it uses.
     fn definition<'a>(&mut self, hit: &'a Hit, range: LineRange, several_files: bool) -> Entry<'a> {
         // A section shows at a fixed cost that spends no slot.
-        let section = section(hit);
+        let section = section(hit, self.files);
         let points_at = |shown: &Shown| {
             let of = shown.of?;
             (of == range.first() || shown.holds(range)).then_some(of)
@@ -199,7 +206,11 @@ impl<'r> Reader<'r> {
             let uses = if is_told || self.slots(&hit.path, several_files) == 0 {
                 Uses::default()
             } else {
-                self.uses(hit, range, parsed(&hit.path, self.cache).as_deref())
+                self.uses(
+                    hit,
+                    range,
+                    parsed(&hit.path, self.files, self.cache).as_deref(),
+                )
             };
             if !uses.is_empty() {
                 self.left -= 1;
@@ -216,7 +227,7 @@ impl<'r> Reader<'r> {
         Entry::Definition {
             hit,
             range,
-            owner: owner(hit, self.cache),
+            owner: owner(hit, self.files, self.cache),
             section,
             body,
         }
@@ -244,9 +255,7 @@ impl<'r> Reader<'r> {
         if slots == 0 {
             return None;
         }
-        let content = tilth_core::program::source::read_source(path)
-            .ok()
-            .flatten()?;
+        let content = self.files.source(path)?;
         let mut windows: Vec<LineRange> = Vec::new();
         for hit in hits {
             let own = shown_range(hit, &content)?;
@@ -257,7 +266,7 @@ impl<'r> Reader<'r> {
             }
         }
         self.left -= windows.len();
-        self.files.insert(path.clone());
+        self.expanded.insert(path.clone());
         let shown = windows.iter().map(|&window| Shown {
             lines: Some(window),
             of: None,
@@ -270,14 +279,10 @@ impl<'r> Reader<'r> {
     /// it calls and the members of its parent it uses. Spends a slot; `None`
     /// when the file cannot be read.
     fn source(&mut self, hit: &Hit, range: LineRange) -> Option<Body> {
-        let parsed = parsed(&hit.path, self.cache);
+        let parsed = parsed(&hit.path, self.files, self.cache);
         let content = match &parsed {
             Some(parsed) => Cow::Borrowed(parsed.text()),
-            None => Cow::Owned(
-                tilth_core::program::source::read_source(&hit.path)
-                    .ok()
-                    .flatten()?,
-            ),
+            None => Cow::Owned(self.files.source(&hit.path)?),
         };
         let fence = fence(
             &content,
@@ -297,7 +302,7 @@ impl<'r> Reader<'r> {
             of: Some(range.first()),
         });
         self.left -= 1;
-        self.files.insert(hit.path.clone());
+        self.expanded.insert(hit.path.clone());
         Some(Body {
             code: Source::Here(fence),
             uses,
@@ -321,13 +326,17 @@ impl<'r> Reader<'r> {
 
     /// The functions the definition `hit`, on the lines of `range`, calls,
     /// other files' first, each with the ones it calls in turn, and how many
-    /// names it calls that are found by name only.
+    /// names it calls that are found by name only. None for a file of a commit:
+    /// its imports are looked for on disk, where other files may be.
     fn calls(
         &self,
         hit: &Hit,
         parsed: &Parsed,
         range: LineRange,
     ) -> (Capped<ResolvedCalleeNode>, usize) {
+        if let Store::At(_) = self.files {
+            return (Capped::default(), 0);
+        }
         let Callees {
             resolved: first_hop,
             by_name_only,
@@ -380,13 +389,11 @@ fn siblings(
 
 /// The first lines of the section a Markdown heading `hit` opens. `None`
 /// for any other hit, or when the section has no body or cannot be read.
-fn section(hit: &Hit) -> Option<Section> {
+fn section(hit: &Hit, files: Store<'_>) -> Option<Section> {
     let HitKind::Heading { section, .. } = hit.kind else {
         return None;
     };
-    let content = tilth_core::program::source::read_source(&hit.path)
-        .ok()
-        .flatten()?;
+    let content = files.source(&hit.path)?;
     let lines: Vec<&str> = content.lines().collect();
     let (_heading, body) = section.of(&lines).split_first()?;
     if body.is_empty() {
@@ -546,34 +553,24 @@ fn named_among_hits(hits: &[Hit], query_lower: &str) -> Option<PathBuf> {
 
 /// The file `query_lower` names among those the search's own walk visits,
 /// down to six levels below the scope.
-fn named_in_walk(walk: Walk<'_>, query_lower: &str) -> Option<PathBuf> {
+fn named_in_walk(place: Place<'_>, query_lower: &str) -> Option<PathBuf> {
     // The search already ran this walk, so its glob is valid.
-    tilth_core::program::walk::walk_builder(walk)
-        .ok()?
-        .max_depth(Some(6))
-        .build()
-        .flatten()
-        .map(ignore::DirEntry::into_path)
-        .filter(|path| is_named(path, query_lower) && path.is_file())
-        .min_by_key(|path| Origin::of(path))
+    let named = place.paths(Some(6), |path| is_named(path, query_lower));
+    named.ok()?.into_iter().min_by_key(|path| Origin::of(path))
 }
 
 /// The file whose name, without its extension, is the query, outlined: a
 /// concept query such as `cli` shows `cli.ts` whole before the scattered
 /// hits. It is looked for among the hits first, then by a short walk.
-fn overview(query: &str, hits: &[Hit], walk: Walk<'_>, cache: &OutlineCache) -> Option<Overview> {
+fn overview(query: &str, hits: &[Hit], place: Place<'_>, cache: &OutlineCache) -> Option<Overview> {
     let query_lower = query.to_ascii_lowercase();
     // Only a single word names a file.
     if query_lower.is_empty() || query.contains(' ') || query.contains("::") {
         return None;
     }
-    let path = named_among_hits(hits, &query_lower)
-        .or_else(|| named_in_walk(walk, &query_lower))
-        .filter(|path| within_parse_limit(path))?;
-
-    let content = tilth_core::program::source::read_source(&path)
-        .ok()
-        .flatten()?;
+    let path =
+        named_among_hits(hits, &query_lower).or_else(|| named_in_walk(place, &query_lower))?;
+    let content = place.files.source(&path)?;
     let file_type = detect_file_type_with_content(&path, &content);
     let outline = cache.text_outline(&path, &content, usize::MAX, |max_lines| {
         read::outline::generate(&path, file_type, &content, max_lines)
@@ -588,27 +585,13 @@ fn overview(query: &str, hits: &[Hit], walk: Walk<'_>, cache: &OutlineCache) -> 
     })
 }
 
-/// Whether the file at `path` is within the parse limit, so a search may
-/// read and parse it whole: to expand a hit, label the Markdown section
-/// around it, or outline the file. Text search also finds hits in bigger
-/// files, and those show only their line.
-fn within_parse_limit(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|meta| !tilth_core::program::lang::is_too_large(path, meta.len()))
-}
-
 /// The parse of what the code file at `path` holds now. `None` for a file
 /// that is not code, is over the parse limit, or does not parse.
-pub(super) fn parsed(path: &Path, cache: &OutlineCache) -> Option<Arc<Parsed>> {
+pub(super) fn parsed(path: &Path, files: Store<'_>, cache: &OutlineCache) -> Option<Arc<Parsed>> {
     let FileType::Code(lang) = detect_file_type(path) else {
         return None;
     };
-    if !within_parse_limit(path) {
-        return None;
-    }
-    let text = tilth_core::program::source::read_source(path)
-        .ok()
-        .flatten()?;
+    let text = files.source(path)?;
     cache.parsed(path, &text, refine_lang(lang, path, &text))
 }
 
@@ -624,19 +607,19 @@ struct Scope {
 
 /// The scope around `hit`, a usage. `None` for a definition, at the top
 /// level and in other files.
-fn scope(hit: &Hit, cache: &OutlineCache) -> Option<Scope> {
+fn scope(hit: &Hit, files: Store<'_>, cache: &OutlineCache) -> Option<Scope> {
     if hit.is_definition() {
         return None;
     }
     match detect_file_type(&hit.path) {
         FileType::Code(_) => {
-            let s = enclosing_definition_at(&*parsed(&hit.path, cache)?, hit.line)?;
+            let s = enclosing_definition_at(&*parsed(&hit.path, files, cache)?, hit.line)?;
             Some(Scope {
                 start: s.line,
                 label: format!("{} {}", s.kind, s.path),
             })
         }
-        FileType::Markdown => section_around(&hit.path, hit.line),
+        FileType::Markdown => section_around(&hit.path, files, hit.line),
         _ => None,
     }
 }
@@ -644,11 +627,11 @@ fn scope(hit: &Hit, cache: &OutlineCache) -> Option<Scope> {
 /// The type or module that holds the definition `hit`: `Engine` for a method
 /// in `impl Engine`. `None` when none does. An impl's own line names its
 /// type.
-fn owner(hit: &Hit, cache: &OutlineCache) -> Option<String> {
+fn owner(hit: &Hit, files: Store<'_>, cache: &OutlineCache) -> Option<String> {
     let HitKind::Definition { name, .. } = &hit.kind else {
         return None;
     };
-    let parsed = parsed(&hit.path, cache)?;
+    let parsed = parsed(&hit.path, files, cache)?;
     match definition_holder_at(&parsed, &hit.path, hit.line, split_qualified(name).1)? {
         Holder::Owner(owner) => Some(owner),
         Holder::Module(_) => None,
@@ -657,13 +640,8 @@ fn owner(hit: &Hit, cache: &OutlineCache) -> Option<String> {
 
 /// The innermost section around `line` of the Markdown file at `path`, by its
 /// heading. A heading in a quote or a list item opens none here.
-fn section_around(path: &Path, line: u32) -> Option<Scope> {
-    if !within_parse_limit(path) {
-        return None;
-    }
-    let content = tilth_core::program::source::read_source(path)
-        .ok()
-        .flatten()?;
+fn section_around(path: &Path, files: Store<'_>, line: u32) -> Option<Scope> {
+    let content = files.source(path)?;
     let mut headings = Markdown::of(&content)?.headings.into_iter();
     let heading = headings.rfind(|h| !h.nested && h.section.holds(line))?;
     if heading.text.is_empty() {
@@ -693,7 +671,7 @@ mod tests {
     /// the slots left after it.
     fn read_one(hit: &Hit, expand: usize) -> (Entry<'_>, usize) {
         let (cache, bloom) = (OutlineCache::new(), BloomFilterCache::new());
-        let mut reader = Reader::new(expand, &cache, &bloom);
+        let mut reader = Reader::new(expand, crate::files::Store::Disk, &cache, &bloom);
         let mut entries = reader.entries(&[hit]);
         assert_eq!(entries.len(), 1);
         (entries.remove(0), reader.left)
@@ -715,7 +693,7 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             set_modified(&path, SystemTime::UNIX_EPOCH);
         };
-        let parsed = || parsed(&path, &cache).unwrap();
+        let parsed = || parsed(&path, crate::files::Store::Disk, &cache).unwrap();
 
         write("fn foo() {}\n");
         let first = parsed();
@@ -729,7 +707,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.md");
         std::fs::write(&path, "# heading\n\nsome text\n").unwrap();
-        assert!(parsed(&path, &OutlineCache::new()).is_none());
+        assert!(parsed(&path, crate::files::Store::Disk, &OutlineCache::new()).is_none());
     }
 
     /// The heading hit of a section spanning `section` in `path`.
@@ -833,7 +811,7 @@ mod tests {
         });
         let hits: Vec<Hit> = hits.collect();
         let (cache, bloom) = (OutlineCache::new(), BloomFilterCache::new());
-        let mut reader = Reader::new(3, &cache, &bloom);
+        let mut reader = Reader::new(3, crate::files::Store::Disk, &cache, &bloom);
         let entries = reader.entries(&hits.iter().collect::<Vec<_>>());
         let fenced = |fence: &Fence| format!("{}-{}", fence.range.first(), fence.range.last());
         let shown = entries.iter().map(|entry| match entry {
@@ -939,7 +917,7 @@ mod tests {
         let p = tmp.path().join("a.ts");
         std::fs::write(&p, "class Foo {\n  bar() {\n    const x = 1;\n  }\n}\n").unwrap();
         let cache = OutlineCache::new();
-        let around = scope(&usage(&p, 3), &cache).unwrap();
+        let around = scope(&usage(&p, 3), crate::files::Store::Disk, &cache).unwrap();
         assert_eq!(
             (around.start, around.label.as_str()),
             (2, "function Foo.bar")
@@ -956,7 +934,7 @@ mod tests {
         )
         .unwrap();
         let cache = OutlineCache::new();
-        let around = scope(&usage(&p, 7), &cache).unwrap();
+        let around = scope(&usage(&p, 7), crate::files::Store::Disk, &cache).unwrap();
         assert_eq!(
             (around.start, around.label.as_str()),
             (3, "§Cost Accounting")
@@ -969,7 +947,9 @@ mod tests {
         let p = tmp.path().join("a.md");
         let long = "x".repeat(80);
         std::fs::write(&p, format!("## {long}\n\nbody\n")).unwrap();
-        let label = section_around(&p, 3).unwrap().label;
+        let label = section_around(&p, crate::files::Store::Disk, 3)
+            .unwrap()
+            .label;
         // 60-char window means 57 chars + "..." (display starts after the "§").
         assert!(label.starts_with("§"));
         assert!(label.ends_with("..."));
@@ -981,7 +961,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("a.md");
         std::fs::write(&p, "preamble line one\npreamble line two\n").unwrap();
-        assert!(section_around(&p, 2).is_none());
+        assert!(section_around(&p, crate::files::Store::Disk, 2).is_none());
     }
 
     #[test]
@@ -990,7 +970,12 @@ mod tests {
         let p = tmp.path().join("a.md");
         std::fs::write(&p, "## Top\n\n> ## Quoted\n> text\n\n- ## Listed\n  text\n").unwrap();
         for line in [4, 7] {
-            assert_eq!(section_around(&p, line).unwrap().label, "§Top");
+            assert_eq!(
+                section_around(&p, crate::files::Store::Disk, line)
+                    .unwrap()
+                    .label,
+                "§Top"
+            );
         }
     }
 
@@ -1006,7 +991,9 @@ mod tests {
         )
         .unwrap();
         // Line 7 (`x = 1`) is inside the fence; the only real heading is `## Outer`.
-        let label = section_around(&p, 7).unwrap().label;
+        let label = section_around(&p, crate::files::Store::Disk, 7)
+            .unwrap()
+            .label;
         assert_eq!(label, "§Outer");
     }
 
@@ -1023,8 +1010,18 @@ mod tests {
         .unwrap();
         // Line 5 is the 7-hash line; line 7 is the line after.
         // Both should resolve to the only real heading, "Real Heading".
-        assert_eq!(section_around(&p, 5).unwrap().label, "§Real Heading");
-        assert_eq!(section_around(&p, 7).unwrap().label, "§Real Heading");
+        assert_eq!(
+            section_around(&p, crate::files::Store::Disk, 5)
+                .unwrap()
+                .label,
+            "§Real Heading"
+        );
+        assert_eq!(
+            section_around(&p, crate::files::Store::Disk, 7)
+                .unwrap()
+                .label,
+            "§Real Heading"
+        );
     }
 
     /// `CommonMark` §4.6.1 requires whitespace after the leading `#`s. `##NoSpace`
@@ -1036,8 +1033,18 @@ mod tests {
         std::fs::write(&p, "## Real Heading\n\n##NoSpace\n\ntrailing line\n").unwrap();
         // Line 3 is the no-space candidate; both line 3 and line 5 must
         // resolve to the only real heading.
-        assert_eq!(section_around(&p, 3).unwrap().label, "§Real Heading");
-        assert_eq!(section_around(&p, 5).unwrap().label, "§Real Heading");
+        assert_eq!(
+            section_around(&p, crate::files::Store::Disk, 3)
+                .unwrap()
+                .label,
+            "§Real Heading"
+        );
+        assert_eq!(
+            section_around(&p, crate::files::Store::Disk, 5)
+                .unwrap()
+                .label,
+            "§Real Heading"
+        );
     }
 
     #[test]
@@ -1101,7 +1108,12 @@ mod tests {
             "#pragma once\nclass Shape {\n public:\n  int area() const {\n    return sides();\n  }\n  int sides() { return 4; }\n};\n",
         )
         .unwrap();
-        let around = scope(&usage(&path, 5), &OutlineCache::new()).unwrap();
+        let around = scope(
+            &usage(&path, 5),
+            crate::files::Store::Disk,
+            &OutlineCache::new(),
+        )
+        .unwrap();
         assert_eq!(around.label, "function Shape.area");
     }
 }

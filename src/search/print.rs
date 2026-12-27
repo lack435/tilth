@@ -1013,7 +1013,8 @@ pub(crate) mod tests {
         let walk = Walk::new(tmp.path(), WalkConfig::default());
         let facts = content::search("fn", walk, false, content::Case::Smart, None, false).unwrap();
         let (cache, bloom) = (OutlineCache::new(), BloomFilterCache::new());
-        let mut entries = Reader::new(1, &cache, &bloom).entries(&hits.iter().collect::<Vec<_>>());
+        let mut entries = Reader::new(1, crate::files::Store::Disk, &cache, &bloom)
+            .entries(&hits.iter().collect::<Vec<_>>());
         let print = |entries: &[Entry<'_>]| {
             let mut out = String::new();
             super::entries(&mut out, entries, &facts);

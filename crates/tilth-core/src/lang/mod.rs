@@ -34,7 +34,6 @@ pub(crate) mod tsx;
 pub(crate) mod typescript;
 
 use std::collections::HashMap;
-use std::fs::Metadata;
 use std::io;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -121,13 +120,29 @@ fn file_type_from_name(path: &Path) -> FileType {
 /// people wrote. Only a file between the two is opened.
 #[must_use]
 pub fn is_too_large(path: &Path, len: u64) -> bool {
-    len > MAX_FILE_SIZE || len > MAX_DATA_SIZE && !is_written_code(path, len)
+    let open = || OpenFile::open(path).ok().flatten();
+    is_over_limit(path, len, || head_of(&mut open()?))
+}
+
+/// [`is_too_large`] for a `file` that is open, named `path`.
+#[must_use]
+pub fn is_open_too_large(path: &Path, file: &mut OpenFile) -> bool {
+    is_over_limit(path, file.len(), || head_of(file))
+}
+
+/// The rule of [`is_too_large`]. `head` reads the first bytes of the file.
+fn is_over_limit(path: &Path, len: u64, head: impl FnOnce() -> Option<Vec<u8>>) -> bool {
+    len > MAX_FILE_SIZE || len > MAX_DATA_SIZE && !is_written_code(path, len, head)
+}
+
+fn head_of(file: &mut OpenFile) -> Option<Vec<u8>> {
+    read_head(file.reader().ok()?).ok()
 }
 
 /// A file as a search across many reads it.
 pub enum Whole {
-    /// Its bytes, and what its handle says of it.
-    Read(Vec<u8>, Metadata),
+    /// Its bytes.
+    Read(Vec<u8>),
     /// It [`is_too_large`], so it was not read.
     TooLarge,
 }
@@ -139,15 +154,22 @@ pub enum Whole {
 /// # Errors
 ///
 /// Returns the open's or the read's I/O error.
-pub fn read_whole(path: &Path) -> io::Result<Option<Whole>> {
-    let Some(mut file) = OpenFile::open(path)? else {
-        return Ok(None);
-    };
-    if is_too_large(path, file.len()) {
-        return Ok(Some(Whole::TooLarge));
+pub(crate) fn read_whole(path: &Path) -> io::Result<Option<Whole>> {
+    let file = OpenFile::open(path)?;
+    file.map(|mut file| read_open_whole(path, &mut file))
+        .transpose()
+}
+
+/// `read_whole` for a `file` that is open, named `path`.
+///
+/// # Errors
+///
+/// Returns the read's I/O error.
+pub fn read_open_whole(path: &Path, file: &mut OpenFile) -> io::Result<Whole> {
+    if is_open_too_large(path, file) {
+        return Ok(Whole::TooLarge);
     }
-    let bytes = file.read_all()?;
-    Ok(Some(Whole::Read(bytes, file.metadata().clone())))
+    file.read_all().map(Whole::Read)
 }
 
 /// Whether the name of the file at `path`, of `len` bytes, says that a tool
@@ -167,7 +189,7 @@ pub fn is_generated(path: &Path, len: u64) -> bool {
 
 /// Whether the file at `path`, over [`MAX_DATA_SIZE`], is code, and neither its name nor its first
 /// bytes say that a machine wrote it.
-fn is_written_code(path: &Path, len: u64) -> bool {
+fn is_written_code(path: &Path, len: u64, head: impl FnOnce() -> Option<Vec<u8>>) -> bool {
     let is_code = matches!(
         detect_file_type(path),
         FileType::Code(lang) if outline_language(lang).is_some()
@@ -179,9 +201,7 @@ fn is_written_code(path: &Path, len: u64) -> bool {
     if !is_code || is_generated(path, len) || is_minified_by_name(name) {
         return false;
     }
-    let head = OpenFile::open(path).ok().flatten();
-    let head = head.and_then(|mut file| read_head(file.reader().ok()?).ok());
-    head.is_some_and(|head| !is_generated_by_content(&head) && !is_minified_by_content(&head))
+    head().is_some_and(|head| !is_generated_by_content(&head) && !is_minified_by_content(&head))
 }
 
 /// Get the tree-sitter Language for a given Lang variant.

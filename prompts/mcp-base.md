@@ -15,4 +15,5 @@ To read files, use tilth_read instead of Read or Bash(cat).
 To find files, use tilth_list instead of Glob or Bash(find/ls).
 To check what changed, use tilth_diff instead of Bash(git diff/git log).
 DO NOT use Bash(git diff) or Bash(git log --patch). Use tilth_diff instead.
+To read, search or list another branch or commit, pass ref: tilth_read(path: "src/a.rs", ref: "origin/main"). DO NOT use Bash(git show/git grep).
 DO NOT re-read files already shown in expanded search results.
