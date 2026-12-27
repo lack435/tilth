@@ -1,6 +1,7 @@
 //! The macros of C and C++ that their grammars misread: Unreal's annotations,
-//! what exports a type or a function, and what declares a name; and the
-//! conditionals in the head of a type.
+//! what exports a type or a function, and what declares a name; and beside
+//! them the conditionals in the head of a type, and the class of a field that
+//! points to a member.
 //!
 //! A grammar reads the `CORE_API` of `class CORE_API Till : public Box {` as
 //! the name of the class, and an error in place of the rest. How far such an
@@ -62,6 +63,8 @@ const NAMING: &[(&str, &str, usize)] = &[
     ("IMPLEMENT_SIMPLE_AUTOMATION_TEST", CLASS, 0),
     ("DECLARE_LOG_CATEGORY_EXTERN", VARIABLE, 0),
     ("DECLARE_LOG_CATEGORY_CLASS", VARIABLE, 0),
+    ("DEFINE_GAME_DELEGATE", VARIABLE, 0),
+    ("DEFINE_GAME_DELEGATE_TYPED", VARIABLE, 0),
     ("DEFINE_LOG_CATEGORY", VARIABLE, 0),
     ("DEFINE_LOG_CATEGORY_STATIC", VARIABLE, 0),
     ("DEFINE_LOG_CATEGORY_CLASS", VARIABLE, 1),
@@ -130,6 +133,15 @@ const DECLARES: &[&str] = &[
     "virtual",
     "void",
 ];
+
+/// What can stand before a macro that declares a name, beside what exports it:
+/// `static UE_DEFINE_GAMEPLAY_TAG(TAG_Till, "Till");`.
+const SPECIFIERS: &[&str] = &["extern", "inline", "static"];
+
+/// How many of them do, and how far before its `*` the class of a pointer to a
+/// member starts. No code has more, and each look has an end.
+const MOST_SPECIFIERS: usize = 4;
+const LONGEST_CLASS: usize = 512;
 
 /// What can stand behind the parameters of a function.
 const AFTER_PARAMETERS: &[&str] = &[
@@ -229,7 +241,9 @@ impl Misread {
 
 /// Each macro in `text` that the grammar misreads, with its arguments, and
 /// each conditional in the head of a type, in order. None is in a comment or a
-/// string. One that declares a name is some parts around the name.
+/// string. One that declares a name is some parts around the name. The class of
+/// a field that points to a member is one too: the grammar reads the `int
+/// Till::* coin;` of a class as a bit-field `Till`.
 pub(crate) fn misread(text: &str) -> Vec<Misread> {
     let mut found = Vec::new();
     let mut scanner = Scanner { text, at: 0 };
@@ -247,7 +261,11 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
             continue;
         }
         if let Kind::Word(word) = token.kind {
-            if TYPE_WORDS.contains(&word) {
+            if scopes.holds_declarations() && scanner.specifies(before, token) {
+                found.push(Misread::blank(token.start..token.end));
+                // What stands before it stands before the macro.
+                last = before;
+            } else if TYPE_WORDS.contains(&word) {
                 let macros = scanner.head_macros(word);
                 // `auto run() -> struct Till requires A<T> {`
                 let is_returned = before.is_some_and(|before| {
@@ -305,6 +323,15 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
                     Err(end) => looked = end,
                 }
             }
+        } else if let Some(start) = scanner
+            .member_class(before, token)
+            .filter(|start| scopes.holds_member(&text[..*start]))
+        {
+            // One in the arguments of a template goes with them.
+            while found.last().is_some_and(|last| last.at.start >= start) {
+                found.pop();
+            }
+            found.push(Misread::blank(start..token.start));
         }
         before = last;
     }
@@ -359,6 +386,8 @@ struct Scopes<'t> {
     next: Scope<'t>,
     /// Whether the words that come name the class of the next brace.
     names: bool,
+    /// How many parentheses are open since the last statement.
+    parentheses: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -366,6 +395,7 @@ struct Scope<'t> {
     /// Whether the brace holds declarations: that of a class or a namespace
     /// does, and that of an enum or a function does not.
     declares: bool,
+    is_class: bool,
     class: Option<&'t str>,
 }
 
@@ -373,10 +403,17 @@ impl<'t> Scopes<'t> {
     fn pass(&mut self, before: Option<Token>, token: Token<'t>) {
         let follows = |kind| before.is_some_and(|before| before.kind == kind);
         match token.kind {
+            Kind::Sign(b'(') => self.parentheses += 1,
+            Kind::Sign(b')') => self.parentheses = self.parentheses.saturating_sub(1),
+            Kind::Sign(b';' | b'{' | b'}') => self.parentheses = 0,
+            _ => {}
+        }
+        match token.kind {
             Kind::Word(word @ ("class" | "struct" | "union" | "namespace")) => {
                 self.names = word != "namespace" && !follows(Kind::Word("enum"));
                 self.next = Scope {
                     declares: !follows(Kind::Word("enum")),
+                    is_class: word != "namespace" && !follows(Kind::Word("enum")),
                     class: None,
                 };
             }
@@ -410,6 +447,17 @@ impl<'t> Scopes<'t> {
 
     fn holds_declarations(&self) -> bool {
         self.open.last().is_none_or(|scope| scope.declares)
+    }
+
+    /// Whether a member of a class is declared behind `text`, and no parameter
+    /// of one: `int `, or the `void (` of a pointer to a function.
+    fn holds_member(&self, text: &str) -> bool {
+        let is_direct = match self.parentheses {
+            0 => true,
+            1 => text.trim_end().ends_with('('),
+            _ => false,
+        };
+        is_direct && self.open.last().is_some_and(|scope| scope.is_class)
     }
 
     /// The name of the class whose members come.
@@ -681,6 +729,87 @@ impl<'t> Scanner<'t> {
         (stands && after.peek() != Some(Kind::Sign(b'{')) && !declares()).then_some(after.at)
     }
 
+    /// Whether `token`, behind `before`, is a specifier of a macro that declares
+    /// a name: the `static` or `CORE_API` in front of one.
+    fn specifies(self, before: Option<Token>, token: Token) -> bool {
+        let is_specifier = |word| SPECIFIERS.contains(&word) || is_export(word);
+        let starts = before.is_none_or(|before| matches!(before.kind, Kind::Sign(_)));
+        if !starts || !matches!(token.kind, Kind::Word(word) if is_specifier(word)) {
+            return false;
+        }
+        let mut ahead = self;
+        for _ in 0..MOST_SPECIFIERS {
+            let Some(next) = ahead.next() else {
+                return false;
+            };
+            let Kind::Word(word) = next.kind else {
+                return false;
+            };
+            if let Some((reads, nth)) = naming(word) {
+                return ahead.named(before, next, reads, nth).is_some();
+            }
+            if !is_specifier(word) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Where the class of a pointer to a member starts, if `token` is the `*`
+    /// of one with a name: `shop::Till<int>::* coin`.
+    fn member_class(mut self, before: Option<Token>, token: Token) -> Option<usize> {
+        let before = before.filter(|before| before.kind == Kind::Sign(b':'))?;
+        if token.kind != Kind::Sign(b'*') || !matches!(self.next()?.kind, Kind::Word(_)) {
+            return None;
+        }
+        let bytes = self.text.as_bytes();
+        let earliest = token.start.saturating_sub(LONGEST_CLASS);
+        let back = |mut at: usize| {
+            while at > earliest && bytes[at - 1].is_ascii_whitespace() {
+                at -= 1;
+            }
+            at
+        };
+        let mut start = None;
+        let mut at = before.end;
+        // Each turn goes back over a `Till::`, or the `::` that starts it all.
+        while at > earliest && bytes[..at].ends_with(b"::") {
+            at -= 2;
+            // `int ::Till::*`: a space there ends the class.
+            let mut name_end = if start.is_none() { back(at) } else { at };
+            if bytes[..name_end].ends_with(b">") {
+                let mut depth = 0_usize;
+                loop {
+                    if name_end == earliest {
+                        return None;
+                    }
+                    name_end -= 1;
+                    match bytes[name_end] {
+                        b'>' => depth += 1,
+                        b'<' => depth -= 1,
+                        b';' | b'{' | b'}' => return None,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                name_end = back(name_end);
+            }
+            let mut name = name_end;
+            while name > earliest && is_word_byte(bytes[name - 1]) {
+                name -= 1;
+            }
+            if name == name_end {
+                // `::Till::*`, and never a `::*` without a class.
+                return start.map(|_| at);
+            }
+            start = Some(name);
+            at = back(name);
+        }
+        start.filter(|start| *start > earliest || earliest == 0)
+    }
+
     /// The parts around the name that macro `token` declares as its argument
     /// `nth`, and where its statement ends. The parser reads `reads`, the name
     /// and a semicolon.
@@ -805,6 +934,7 @@ impl<'t> Scanner<'t> {
         let is_statement = match next.map(|next| next.kind) {
             None | Some(Kind::Sign(b'}')) => true,
             Some(_) if !gap.contains('\n') => false,
+            Some(Kind::Word(next)) if naming(next).is_some() => true,
             // `RESULT(int)` above `run();` is the type of what it returns.
             Some(Kind::Word(next)) if after.names_function(next, class) => false,
             // `OPEN(int a)` above `const {` is the head of a function.
@@ -1380,6 +1510,11 @@ mod tests {
             "DEFINE_LOG_CATEGORY",
             "DEFINE_SPEC(",
             "DECLARE_PTR_STAT",
+            "static ",
+            "::",
+            "<",
+            ">",
+            "*",
         ];
         let mut state = 0x2545_F491_4F6C_DD1D_u64;
         let mut next = |below: usize| {
@@ -1436,6 +1571,11 @@ mod tests {
             ";DECLARE_EVENT(",
             ";DECLARE_EVENT(a, b)",
             ";DECLARE_EVENT(class a, ",
+            "static ",
+            ";static DECLARE_EVENT(",
+            ";static inline extern A_API DECLARE_EVENT(a, b)",
+            "a::*",
+            "a<b::*>",
             "class A\n#if A\n",
             "class A\n#if A\n: B\n#endif\n",
             "\n#if A\n",
@@ -1647,6 +1787,27 @@ mod tests {
                     "function run:6",
                 ],
             ),
+            // Behind a specifier, or a macro on the line above.
+            (
+                "static UE_DEFINE_GAMEPLAY_TAG(TAG_Open, \"Till.Open\");\nUE_DEFINE_GAMEPLAY_TAG_COMMENT(TAG_Shut, \"Till.Shut\", \"Shut.\");\nCORE_API DECLARE_LOG_CATEGORY_EXTERN(LogTill, Log, All);\nextern CORE_API\nDECLARE_LOG_CATEGORY_EXTERN(LogBox, Log, All);\nstatic int a;\nstatic void run();\n",
+                &[
+                    "variable TAG_Open:1",
+                    "variable TAG_Shut:2",
+                    "variable LogTill:3",
+                    "variable LogBox:5",
+                    "variable a:6",
+                    "function run:7",
+                ],
+            ),
+            (
+                "PRAGMA_DISABLE_WARNINGS\n\nDECLARE_DELEGATE_OneParam(FShut, int32);\nPRAGMA_ENABLE_WARNINGS\nclass Till\n{\n\tDEFINE_GAME_DELEGATE(OpenDelegate);\n\tDEFINE_GAME_DELEGATE_TYPED(ShutDelegate, FShut);\n};\n",
+                &[
+                    "type FShut:3",
+                    "class Till:5",
+                    "field OpenDelegate:7",
+                    "field ShutDelegate:8",
+                ],
+            ),
             // No such macro, and one that is only used or defined.
             (
                 "#define DECLARE_DELEGATE(Name) typedef int Name\nDECLARE_DELEGATE_Other(FShut);\nvoid run()\n{\n\tDECLARE_DELEGATE(FShut);\n}\n",
@@ -1654,6 +1815,33 @@ mod tests {
             ),
         ] {
             assert_defined(text, expected);
+        }
+    }
+
+    #[test]
+    fn a_pointer_to_a_member_is_defined_and_its_class_is_not() {
+        assert_defined(
+            "struct Row\n{\n\tint32 Till::* coin;\n\tfloat shop::Till::*rate = nullptr;\n\tint ::shop::Till<int, Box<int>>::* const box;\n\tvoid (Till::*shut)(int);\n\tint size;\n};\nint Till::* total;\nvoid (Till::*open)(int) = nullptr;\n",
+            &[
+                "struct Row:1",
+                "field coin:3",
+                "field rate:4",
+                "field box:5",
+                "field shut:6",
+                "field size:7",
+                "variable total:9",
+                "variable open:10",
+            ],
+        );
+        for text in [
+            "a = b ? c::d : *e;",
+            "int a = shop::b * c;",
+            "::*",
+            "a>::*b",
+            "struct Box { void run(int Till::* a, int (Till::*b)(int)); };",
+            "void run() { int Till::* a; }",
+        ] {
+            assert_eq!(misread(text), [], "{text:?}");
         }
     }
 

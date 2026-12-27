@@ -1106,6 +1106,24 @@ mod tests {
         );
     }
 
+    /// The class of a pointer to a member is one.
+    #[test]
+    fn cpp_names_are_also_those_of_a_pointer_to_a_member() {
+        let shop = ("shop.hpp", "struct Till {};\n");
+        for text in [
+            "int Till::* a;",
+            "struct Box { void run(int Till::* a); };",
+            "void run() { int Till::* a = nullptr; }",
+        ] {
+            let main = format!("#include \"shop.hpp\"\n{text}\n");
+            assert_eq!(
+                takes("main.cpp", &[("main.cpp", main.as_str()), shop]),
+                ["shop.hpp: Till"],
+                "{text}"
+            );
+        }
+    }
+
     /// A header can hold a function's prototype alone. A file that defines the
     /// function itself takes none.
     #[test]

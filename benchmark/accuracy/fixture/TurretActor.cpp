@@ -1,6 +1,11 @@
 #include "TurretActor.h"
 
 DEFINE_LOG_CATEGORY(LogTurret); //@ variable LogTurret
+static UE_DEFINE_GAMEPLAY_TAG(TAG_Turret_Fire, "Turret.Fire"); //@ variable TAG_Turret_Fire
+struct FTurretColumn
+{
+    float FTurretStats::* Value; //@ field Value
+};
 DECLARE_STATS_GROUP(TEXT("Turret"), STATGROUP_Turret, STATCAT_Advanced); //@ variable STATGROUP_Turret
 DECLARE_CYCLE_STAT(TEXT("Turret Aim"), STAT_TurretAim, STATGROUP_Turret); //@ variable STAT_TurretAim
 
