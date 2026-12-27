@@ -1,10 +1,12 @@
 //! The macros of C and C++ that their grammars misread: Unreal's annotations,
-//! and what exports a type or a function.
+//! what exports a type or a function, and what declares a name; and the
+//! conditionals in the head of a type.
 //!
 //! A grammar reads the `CORE_API` of `class CORE_API Till : public Box {` as
 //! the name of the class, and an error in place of the rest. How far such an
 //! error reaches depends on the code after it, so nothing can be repaired in
-//! the tree. The parser is given spaces for these macros instead.
+//! the tree. The parser is given spaces for these macros instead, and a
+//! declaration of the name for a macro that declares one.
 
 use std::ops::Range;
 
@@ -31,6 +33,38 @@ const INSIDE: &[&str] = &[
     "UE_EXPERIMENTAL",
     "UMETA",
     "UPARAM",
+];
+
+/// What the parser is given for a macro that declares a type, and a variable.
+const TYPE: &str = "typedef int";
+const VARIABLE: &str = "int";
+
+/// The macros of Unreal that declare a name: what for, and which argument it
+/// is. Each macro is longer than what stands for it.
+const NAMING: &[(&str, &str, usize)] = &[
+    ("DECLARE_LOG_CATEGORY_EXTERN", VARIABLE, 0),
+    ("DECLARE_LOG_CATEGORY_CLASS", VARIABLE, 0),
+    ("DEFINE_LOG_CATEGORY", VARIABLE, 0),
+    ("DEFINE_LOG_CATEGORY_STATIC", VARIABLE, 0),
+    ("DEFINE_LOG_CATEGORY_CLASS", VARIABLE, 1),
+    ("UE_DECLARE_GAMEPLAY_TAG_EXTERN", VARIABLE, 0),
+    ("UE_DEFINE_GAMEPLAY_TAG", VARIABLE, 0),
+    ("UE_DEFINE_GAMEPLAY_TAG_COMMENT", VARIABLE, 0),
+    ("UE_DEFINE_GAMEPLAY_TAG_STATIC", VARIABLE, 0),
+];
+
+/// Those that declare a type, and which argument its name is. What it calls
+/// follows: `DECLARE_DELEGATE_RetVal_TwoParams`, and a type returned comes
+/// before the name.
+const DELEGATES: &[(&str, usize)] = &[
+    ("DECLARE_DELEGATE", 0),
+    ("DECLARE_DERIVED_EVENT", 2),
+    ("DECLARE_DYNAMIC_DELEGATE", 0),
+    ("DECLARE_DYNAMIC_MULTICAST_DELEGATE", 0),
+    ("DECLARE_DYNAMIC_MULTICAST_SPARSE_DELEGATE", 0),
+    ("DECLARE_EVENT", 1),
+    ("DECLARE_MULTICAST_DELEGATE", 0),
+    ("DECLARE_TS_MULTICAST_DELEGATE", 0),
 ];
 
 /// No look ahead passes one of these, so none reads what the next one from
@@ -116,44 +150,108 @@ fn is_annotation(word: &str) -> bool {
 /// code's own with the name of one.
 pub(crate) fn is_annotated(text: &str) -> bool {
     let mut macros = misread(text).into_iter();
-    macros.any(|at| {
-        let name = text[at].split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    macros.any(|found| {
+        let name = text[found.at].split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
         name.into_iter().next().is_some_and(is_annotation)
     })
 }
 
-/// The bytes of each macro in `text` that the grammar misreads, with its
-/// arguments, in order. None is in a comment, a string or a directive.
-pub(crate) fn misread(text: &str) -> Vec<Range<usize>> {
+/// What the parser is given for macro `word` if it declares a name, and which
+/// argument that is.
+fn naming(word: &str) -> Option<(&'static str, usize)> {
+    if !word.starts_with(['D', 'U']) {
+        return None;
+    }
+    if let Some((_, kind, nth)) = NAMING.iter().find(|(name, ..)| *name == word) {
+        return Some((kind, *nth));
+    }
+    DELEGATES.iter().find_map(|(name, nth)| {
+        let calls = word.strip_prefix(name)?;
+        let returns = calls.starts_with("_RetVal");
+        let calls = calls.strip_prefix("_RetVal").unwrap_or(calls);
+        let takes = calls.ends_with("Param") || calls.ends_with("Params");
+        (calls.is_empty() || calls.starts_with('_') && takes)
+            .then_some((TYPE, nth + usize::from(returns)))
+    })
+}
+
+/// A part of a text that the grammar misreads.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Misread {
+    pub at: Range<usize>,
+    /// What the parser is given at its start, with spaces for the rest.
+    pub reads: &'static str,
+}
+
+impl Misread {
+    const fn blank(at: Range<usize>) -> Self {
+        Self { at, reads: "" }
+    }
+}
+
+/// Each macro in `text` that the grammar misreads, with its arguments, and
+/// each conditional in the head of a type, in order. None is in a comment or a
+/// string. One that declares a name is two or three parts around the name.
+pub(crate) fn misread(text: &str) -> Vec<Misread> {
     let mut found = Vec::new();
     let mut scanner = Scanner { text, at: 0 };
     let mut before: Option<Token> = None;
     let mut scopes = Scopes::default();
     // How far the looks ahead for a statement went that found none.
     let mut looked = 0;
+    // Where the head of a type ends of which all parts were found.
+    let mut head_end = 0;
     while let Some(token) = scanner.next() {
         let mut last = Some(token);
         scopes.pass(before, token);
+        if token.start < head_end {
+            before = last;
+            continue;
+        }
         if let Kind::Word(word) = token.kind {
             if TYPE_WORDS.contains(&word) {
-                if let Some(head) = scanner.head_macros(word) {
+                let macros = scanner.head_macros(word);
+                if let Some((conditionals, end)) = scanner.head_conditionals() {
+                    // A side left out goes whole, with its macros.
+                    let mut head = macros.unwrap_or_default();
+                    head.retain(|at| {
+                        let holds =
+                            |side: &Range<usize>| side.start <= at.start && at.end <= side.end;
+                        !conditionals.iter().any(holds)
+                    });
+                    head.extend(conditionals);
+                    head.sort_unstable_by_key(|at| at.start);
+                    found.extend(head.into_iter().map(Misread::blank));
+                    head_end = end;
+                } else if let Some(head) = macros {
                     scanner.at = head.last().map_or(scanner.at, |last| last.end);
-                    found.extend(head);
+                    found.extend(head.into_iter().map(Misread::blank));
                 }
+            } else if let Some((parts, end)) = naming(word)
+                .filter(|_| scopes.holds_declarations())
+                .and_then(|(reads, nth)| scanner.named(before, token, reads, nth))
+            {
+                found.extend(parts);
+                scanner.at = end;
+                last = Some(Token {
+                    kind: Kind::Sign(b';'),
+                    start: end,
+                    end,
+                });
             } else if is_annotation(word) {
                 if let Some(end) = scanner.annotation_end(before, token, word) {
-                    found.push(token.start..end);
+                    found.push(Misread::blank(token.start..end));
                     scanner.at = end;
                     // What stands before the macro stands before what follows.
                     last = before;
                 }
             } else if is_export(word) && scanner.exports(before) {
-                found.push(token.start..token.end);
+                found.push(Misread::blank(token.start..token.end));
             } else if token.start >= looked && scopes.holds_declarations() && is_macro_shaped(word)
             {
                 match scanner.statement_end(before, token, word, scopes.class()) {
                     Ok(end) => {
-                        found.push(token.start..end);
+                        found.push(Misread::blank(token.start..end));
                         scanner.at = end;
                         last = before;
                     }
@@ -166,13 +264,15 @@ pub(crate) fn misread(text: &str) -> Vec<Range<usize>> {
     found
 }
 
-/// `text` with spaces for `macros`. Lines keep their ends, so that every byte
-/// after them keeps its offset, its row and its column.
-pub(crate) fn blank(text: &str, macros: &[Range<usize>]) -> String {
+/// `text` with what each of `macros` reads as, and spaces for the rest of it.
+/// Lines keep their ends, so that every byte after them keeps its offset, its
+/// row and its column.
+pub(crate) fn blank(text: &str, macros: &[Misread]) -> String {
     let mut out = String::with_capacity(text.len());
-    for span in macros {
-        out.push_str(&text[out.len()..span.start]);
-        let bytes = text[span.clone()].bytes();
+    for Misread { at, reads } in macros {
+        out.push_str(&text[out.len()..at.start]);
+        out.push_str(reads);
+        let bytes = text[at.start + reads.len()..at.end].bytes();
         out.extend(bytes.map(|b| match b {
             b'\n' | b'\r' => char::from(b),
             _ => ' ',
@@ -430,6 +530,13 @@ impl<'t> Scanner<'t> {
         self.byte(0) == Some(b':')
     }
 
+    /// Whether `token` starts the marker of a merge conflict.
+    fn is_marker(&self, token: Token) -> bool {
+        let line = &self.text.as_bytes()[token.start..];
+        matches!(token.kind, Kind::Sign(b @ (b'<' | b'=' | b'>' | b'|'))
+            if line.len() >= 7 && line[..7].iter().all(|other| *other == b))
+    }
+
     /// Skips the parentheses that open next, with what is in them. `None`
     /// where none do, and where they do not close: a macro's arguments hold no
     /// `;` and no brace, and neither a type nor another of these macros. The
@@ -443,12 +550,7 @@ impl<'t> Scanner<'t> {
                 Kind::Sign(b')') if depth == 1 => return Some(()),
                 Kind::Sign(b')') => depth -= 1,
                 Kind::Sign(b';' | b'{' | b'}') => return None,
-                Kind::Sign(b @ (b'<' | b'=' | b'>' | b'|')) => {
-                    let line = &self.text.as_bytes()[token.start..];
-                    if line.len() >= 7 && line[..7].iter().all(|other| *other == b) {
-                        return None;
-                    }
-                }
+                Kind::Sign(_) if self.is_marker(token) => return None,
                 Kind::Word(word) if TYPE_WORDS.contains(&word) || is_annotation(word) => {
                     return None;
                 }
@@ -500,6 +602,67 @@ impl<'t> Scanner<'t> {
             }
         });
         (stands && after.peek() != Some(Kind::Sign(b'{')) && !declares()).then_some(after.at)
+    }
+
+    /// The parts around the name that macro `token` declares as its argument
+    /// `nth`, and where its statement ends. The parser reads `reads`, the name
+    /// and a semicolon.
+    fn named(
+        mut self,
+        before: Option<Token>,
+        token: Token,
+        reads: &'static str,
+        nth: usize,
+    ) -> Option<(Vec<Misread>, usize)> {
+        let starts = before.is_none_or(|before| {
+            matches!(before.kind, Kind::Sign(b';' | b'{' | b'}' | b':' | b')'))
+        });
+        if !starts || self.next()?.kind != Kind::Sign(b'(') {
+            return None;
+        }
+        // The one word that is argument `nth`. The types of the others are
+        // written as in a declaration: `class Till*`.
+        let mut name = None;
+        let (mut depth, mut argument, mut words) = (0_usize, 0_usize, 0_usize);
+        loop {
+            let token = self.next()?;
+            match token.kind {
+                Kind::Sign(b')') if depth == 0 => break,
+                Kind::Sign(b',') if depth == 0 => {
+                    argument += 1;
+                    continue;
+                }
+                Kind::Sign(b'(') => depth += 1,
+                Kind::Sign(b')') => depth -= 1,
+                Kind::Sign(b';' | b'{' | b'}') => return None,
+                Kind::Sign(_) if self.is_marker(token) => return None,
+                Kind::Word(word) if is_annotation(word) || naming(word).is_some() => return None,
+                _ => {}
+            }
+            if argument == nth {
+                words += 1;
+                name = Some(token);
+            }
+        }
+        let end = self.at;
+        let name = name.filter(|name| words == 1 && matches!(name.kind, Kind::Word(_)))?;
+        let head = Misread {
+            at: token.start..name.start,
+            reads,
+        };
+        let is_ended = self.peek() == Some(Kind::Sign(b';'));
+        let parts = if is_ended {
+            vec![head, Misread::blank(name.end..end)]
+        } else {
+            let sign = Misread {
+                at: end - 1..end,
+                reads: ";",
+            };
+            let mut parts = vec![head, Misread::blank(name.end..end - 1), sign];
+            parts.retain(|part| !part.at.is_empty());
+            parts
+        };
+        Some((parts, end))
     }
 
     /// Where the statement ends that macro `token`, which is `word`, is without
@@ -676,6 +839,65 @@ impl<'t> Scanner<'t> {
         defines.then_some(macros)
     }
 
+    /// The conditionals between the keyword just read and the brace of the
+    /// type it defines, each `#if` with its first side left standing, and
+    /// where that brace is. `None` where there are none, and where one also
+    /// holds the brace.
+    fn head_conditionals(mut self) -> Option<(Vec<Range<usize>>, usize)> {
+        let mut found = Vec::new();
+        // Of each open conditional, where the sides left out start.
+        let mut open: Vec<Option<usize>> = Vec::new();
+        let mut depth = 0_usize;
+        loop {
+            let from = self.at;
+            let token = self.next()?;
+            work::add(token.start - from);
+            let mut gap = Self { at: from, ..self };
+            while gap.at < token.start {
+                let start = gap.at;
+                match gap.byte(0)? {
+                    b'/' if gap.skip_comment() => {}
+                    b'#' => {
+                        gap.skip_directive();
+                        let line = self.text[start + 1..gap.at].trim_start();
+                        let end = line.find(|c: char| !c.is_ascii_alphabetic());
+                        let is_shown = open.iter().all(Option::is_none);
+                        match &line[..end.unwrap_or(line.len())] {
+                            "if" | "ifdef" | "ifndef" => {
+                                open.push(None);
+                                if is_shown {
+                                    found.push(start..gap.at);
+                                }
+                            }
+                            "elif" | "elifdef" | "elifndef" | "else" => {
+                                open.last_mut()?.get_or_insert(start);
+                            }
+                            "endif" => {
+                                let side = open.pop()?;
+                                if open.iter().all(Option::is_none) {
+                                    found.push(side.unwrap_or(start)..gap.at);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => gap.at += 1,
+                }
+            }
+            match token.kind {
+                Kind::Sign(b'{') => {
+                    return (open.is_empty() && !found.is_empty()).then_some((found, token.start));
+                }
+                Kind::Sign(b'(' | b'<') => depth += 1,
+                // `template <class T>`, and the type of a parameter.
+                Kind::Sign(b')' | b'>') => depth = depth.checked_sub(1)?,
+                Kind::Sign(b';' | b'=' | b'}') => return None,
+                Kind::Word(word) if TYPE_WORDS.contains(&word) => return None,
+                _ => {}
+            }
+        }
+    }
+
     /// Whether a `{` comes before the end of a declaration: `struct RECT r :
     /// 3;` is a bit-field.
     fn has_body(mut self) -> bool {
@@ -744,7 +966,7 @@ mod tests {
         let masked = blank(text, &misread(text));
         assert_eq!(masked.len(), text.len(), "{text:?}");
         for (was, is) in text.bytes().zip(masked.bytes()) {
-            assert!(was == is || (is == b' ' && !b"\r\n".contains(&was)));
+            assert!(was == is || (is >= b' ' && !b"\r\n".contains(&was)));
         }
         masked
     }
@@ -823,7 +1045,7 @@ mod tests {
             ("#error don't\r\nCORE_API int f();", &["CORE_API"]),
             ("// größe\nCORE_API Größe f();", &["CORE_API"]),
         ] {
-            let found: Vec<&str> = misread(text).into_iter().map(|at| &text[at]).collect();
+            let found: Vec<&str> = misread(text).into_iter().map(|m| &text[m.at]).collect();
             assert_eq!(found, macros, "{text:?}");
             let mut rest = masked(text);
             rest.retain(|c| !c.is_whitespace());
@@ -897,7 +1119,7 @@ mod tests {
             for text in [text.to_owned(), text.replace('\n', "\r\n")] {
                 let found: Vec<String> = misread(&text)
                     .into_iter()
-                    .map(|at| text[at].replace('\r', ""))
+                    .map(|found| text[found.at].replace('\r', ""))
                     .collect();
                 assert_eq!(found, macros, "{text:?}");
                 masked(&text);
@@ -988,13 +1210,62 @@ mod tests {
         assert_eq!(masked(nested), "UPROPERTY(A\n            \nint a;");
     }
 
+    /// What stands for a macro fits in its name, on one line.
+    #[test]
+    fn a_macro_is_longer_than_what_stands_for_it() {
+        let delegates = DELEGATES.iter().map(|(name, _)| (*name, TYPE));
+        for (name, reads) in NAMING
+            .iter()
+            .map(|(n, reads, _)| (*n, *reads))
+            .chain(delegates)
+        {
+            assert!(reads.len() < name.len(), "{name}");
+        }
+    }
+
     /// Any text is read to its end, and each macro is one of its words.
     #[test]
     fn any_text_keeps_its_length() {
         const PARTS: &[&str] = &[
-            "class ", "enum ", "A_API ", "Till", "UMETA", "UCLASS", "GONE", "(", ")", "{", "}",
-            "[", "]", ":", ";", ",", "<", "=", "\"", "'", "R\"x(", ")x\"", "\\", "\r\n", "\n",
-            "\t", "//", "/*", "*/", "#", "1", "ß", "final ",
+            "class ",
+            "enum ",
+            "A_API ",
+            "Till",
+            "UMETA",
+            "UCLASS",
+            "GONE",
+            "(",
+            ")",
+            "{",
+            "}",
+            "[",
+            "]",
+            ":",
+            ";",
+            ",",
+            "<",
+            "=",
+            "\"",
+            "'",
+            "R\"x(",
+            ")x\"",
+            "\\",
+            "\r\n",
+            "\n",
+            "\t",
+            "//",
+            "/*",
+            "*/",
+            "#",
+            "1",
+            "ß",
+            "final ",
+            "#if A\n",
+            "#else\n",
+            "#endif\n",
+            "DECLARE_EVENT",
+            "DECLARE_DELEGATE(",
+            "DEFINE_LOG_CATEGORY",
         ];
         let mut state = 0x2545_F491_4F6C_DD1D_u64;
         let mut next = |below: usize| {
@@ -1048,6 +1319,12 @@ mod tests {
             "{\nA_B(",
             "namespace a {\nA_B(:\n",
             "((((",
+            ";DECLARE_EVENT(",
+            ";DECLARE_EVENT(a, b)",
+            ";DECLARE_EVENT(class a, ",
+            "class A\n#if A\n",
+            "class A\n#if A\n: B\n#endif\n",
+            "\n#if A\n",
         ] {
             let text = part.repeat(100_000 / part.len());
             for text in [
@@ -1151,11 +1428,80 @@ mod tests {
                 &["class Till:1", "function all:3", "function Till:4"],
             ),
         ] {
-            for text in [text.to_owned(), text.replace('\n', "\r\n")] {
-                let (parsed, mut found) = (parse(&text, Lang::Cpp), Vec::new());
-                defined(parsed.root(), &parsed.lines(), &mut found);
-                assert_eq!(found, expected, "{text:?}");
-            }
+            assert_defined(text, expected);
+        }
+    }
+
+    /// Holds what `text` defines to `expected`, with either end of a line.
+    fn assert_defined(text: &str, expected: &[&str]) {
+        for text in [text.to_owned(), text.replace('\n', "\r\n")] {
+            let (parsed, mut found) = (parse(&text, Lang::Cpp), Vec::new());
+            defined(parsed.root(), &parsed.lines(), &mut found);
+            assert_eq!(found, expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_type_with_a_conditional_in_its_head_is_defined() {
+        for (text, expected) in [
+            // A base, or the export macro, inside a conditional.
+            (
+                "class Till\n#if A\n\t: public Box\n#endif\n{\n\tint a;\n\tvoid run() { go(); }\n};\nint b;\n",
+                &[
+                    "class Till:1",
+                    "field a:6",
+                    "function run:7",
+                    "variable b:9",
+                ][..],
+            ),
+            (
+                "class CORE_API Till : public Box\n#if A // one\n\t, public Lid\n#elif B\n\t, public Jar\n#else\n\t, public Pot<int>\n#endif\n{\n\tint a;\n};\n",
+                &["class Till:1", "field a:10"],
+            ),
+            (
+                "struct\n#if !A\nCORE_API\n#endif\nTill\n#if A\n#if B\n\t: Box\n#endif\n#endif\n{\n\tint a;\n};\n",
+                &["struct Till:5", "field a:12"],
+            ),
+        ] {
+            assert_defined(text, expected);
+        }
+    }
+
+    #[test]
+    fn a_name_that_a_macro_declares_is_defined() {
+        for (text, expected) in [
+            // The names that macros declare.
+            (
+                "DECLARE_DELEGATE(FShut);\nDECLARE_DELEGATE_RetVal_OneParam(TArray<int>, FCount, const class Till& /*a*/);\nUDELEGATE()\nDECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FMoved, int32, From,\n\tint32, To);\nDECLARE_LOG_CATEGORY_EXTERN(LogTill, Log, All);\nint a;\n",
+                &[
+                    "type FShut:1",
+                    "type FCount:2",
+                    "type FMoved:4",
+                    "variable LogTill:6",
+                    "variable a:7",
+                ][..],
+            ),
+            (
+                "class Till\n{\npublic:\n\tDECLARE_EVENT_OneParam(Till, FOpened, int32)\n\tDECLARE_DERIVED_EVENT(Till, Box::FShut, FShut);\n\tFOpened& opened();\n\tint a;\n};\n",
+                &[
+                    "class Till:1",
+                    "type FOpened:4",
+                    "type FShut:5",
+                    "function opened:6",
+                    "field a:7",
+                ],
+            ),
+            (
+                "namespace shop\n{\nUE_DEFINE_GAMEPLAY_TAG_COMMENT(TAG_Open, \"Till.Open\", \"(a, b)\")\nDEFINE_LOG_CATEGORY_CLASS(Till, LogTill);\n}\n",
+                &["module shop:1", "variable TAG_Open:3", "variable LogTill:4"],
+            ),
+            // No such macro, and one that is only used or defined.
+            (
+                "#define DECLARE_DELEGATE(Name) typedef int Name\nDECLARE_DELEGATE_Other(FShut);\nvoid run()\n{\n\tDECLARE_DELEGATE(FShut);\n}\n",
+                &["macro DECLARE_DELEGATE:1", "function run:3"],
+            ),
+        ] {
+            assert_defined(text, expected);
         }
     }
 

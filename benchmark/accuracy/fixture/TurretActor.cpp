@@ -1,6 +1,6 @@
 #include "TurretActor.h"
 
-DEFINE_LOG_CATEGORY(LogTurret);
+DEFINE_LOG_CATEGORY(LogTurret); //@ variable LogTurret
 
 static TAutoConsoleVariable<int32> CVarTurretDebug( //@ variable CVarTurretDebug
     TEXT("turret.Debug"), 0, TEXT("Draw turret debug info"));

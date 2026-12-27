@@ -1,4 +1,1 @@
-[
-  "grok TurretActor.h delegate FOnTurretFired",
-  "search TurretActor.h delegate FOnTurretFired"
-]
+[]
