@@ -30,7 +30,9 @@ const CALLEE_QUERY: &str = concat!(
 
 /// Whether `declaration` defines variables. A prototype defines nothing, nor
 /// does an `extern` that gives no value: another file defines the variable.
-/// One that does not parse is as a rule a macro and the code after it.
+/// One that does not parse is as a rule a macro and the code after it. One in
+/// a block is local, also where the grammar reads no function around it, as in
+/// `TEST_CASE("Till") { int coins; }`.
 pub(super) fn defines_variables(declaration: Node) -> bool {
     let is_extern = |node: &Node| {
         let word = node.child(0).map(|word| word.kind());
@@ -46,9 +48,18 @@ pub(super) fn defines_variables(declaration: Node) -> bool {
     let is_misread = parts
         .iter()
         .any(|part| part.is_error() || part.is_missing());
+    let is_local = || {
+        let mut around = std::iter::successors(declaration.parent(), Node::parent);
+        let holder = around.find(|node| !PASS_THROUGH_KINDS.contains(&node.kind()));
+        // A `compound_statement`, and `for (int coin = 0;;)` with no block.
+        holder.is_some_and(|node| {
+            node.kind().ends_with("_statement") || node.kind() == "condition_clause"
+        })
+    };
     !is_misread
         && !declares_function(declaration)
         && (has_child(declaration, "init_declarator") || !is_elsewhere())
+        && !is_local()
 }
 
 /// The names of the variables that `declaration` defines. `DEFINE_LOCK(till);`
@@ -132,11 +143,10 @@ const DEFINES: Definitions = Definitions::by_kind(&[
     Row::new("enumerator", Thing::Field),
     Row::new("declaration", Thing::Signature)
         .when_marked(is_prototype)
-        .differs(&[Difference::Prototype, Difference::FreeAtTop]),
+        .differs(&[Difference::Prototype]),
     Row::new("declaration", Thing::Variable)
         .when(defines_variables)
-        .binding(variables, |_, _| true)
-        .differs(&[Difference::FreeAtTop]),
+        .binding(variables, |_, _| true),
 ]);
 
 /// The entry rules of C and C++.

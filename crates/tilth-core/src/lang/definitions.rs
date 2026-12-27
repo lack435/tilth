@@ -276,10 +276,6 @@ pub(crate) enum Difference {
     /// It nests what it holds as a module does (see
     /// [`Definitions::is_module`]).
     NestsAsModule,
-    /// At the top of a file it nests nothing, as a statement there. Its node
-    /// need not define a name: it is a Ruby assignment, a C++ declaration or
-    /// an Elixir call.
-    FreeAtTop,
     /// It is the owner of the definitions in it, though its thing holds no
     /// members.
     Owns,
@@ -669,17 +665,9 @@ impl Definitions {
     /// Whether `node` is a module, a definition with a name that does not
     /// nest its members the way a type does.
     #[must_use]
-    pub fn is_module(&self, node: Node, lines: &[&str]) -> bool {
+    pub(crate) fn is_module(&self, node: Node, lines: &[&str]) -> bool {
         let nests = |row: &Row| row.thing == Thing::Module || row.has(Difference::NestsAsModule);
         self.row_that(node, lines, nests).is_some()
-    }
-
-    /// Whether `node` nests what it holds at the top of a file, where a
-    /// statement that defines nothing does not.
-    #[must_use]
-    pub fn nests_at_top(&self, node: Node, lines: &[&str]) -> bool {
-        self.row_of(node, lines)
-            .is_some_and(|row| !row.has(Difference::FreeAtTop))
     }
 }
 

@@ -40,7 +40,7 @@ struct absent *named(struct absent *a);     named 50                    -       
 // function_definition
 int locals(void) {                          locals 100                  function locals                 Function locals
 int local_var = 1;                          -                           function locals                 -
-struct nested { int inner; };               nested 100                  struct nested                   -
+struct nested { int inner; };               inner 70, nested 100        struct nested                   -
 }                                           -                           function locals                 -
 
 // enum_specifier

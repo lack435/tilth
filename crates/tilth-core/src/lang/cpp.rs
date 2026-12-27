@@ -146,17 +146,15 @@ const DEFINES: Definitions = Definitions::by_kind(&[
     Row::new("enumerator", Thing::Field),
     Row::new("declaration", Thing::Signature)
         .when(is_member)
-        .named(member_name)
-        .differs(&[Difference::FreeAtTop]),
+        .named(member_name),
     Row::new("declaration", Thing::Signature)
         .when_marked(|node, lines| is_prototype(node, lines) && !may_be_variable(node, lines))
-        .differs(&[Difference::Prototype, Difference::FreeAtTop]),
+        .differs(&[Difference::Prototype]),
     // Elsewhere it can also be a `friend` that names a function of another
     // scope.
     Row::new("declaration", Thing::Variable)
         .when(defines_variables)
-        .binding(variables, |_, _| true)
-        .differs(&[Difference::FreeAtTop]),
+        .binding(variables, |_, _| true),
 ]);
 
 /// Whether function `node` is a constructor. A destructor and a conversion

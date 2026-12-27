@@ -134,7 +134,7 @@ pub(crate) fn is_type_reference(node: tree_sitter::Node) -> bool {
 /// `extern "C" { ... }` blocks and `template <...>` prefixes, and an error,
 /// which holds a whole header where one `#if` in it opens a brace twice. The
 /// definitions inside count as if the wrapper were not there.
-pub const PASS_THROUGH_KINDS: &[&str] = &[
+pub(crate) const PASS_THROUGH_KINDS: &[&str] = &[
     "ERROR",
     "preproc_if",
     "preproc_ifdef",
@@ -149,7 +149,7 @@ pub const PASS_THROUGH_KINDS: &[&str] = &[
 /// `parent` is `node`'s parent; a caller walking down the tree passes the
 /// one it holds, since `Node::parent` walks from the root.
 #[must_use]
-pub fn is_or_body_of(
+pub(crate) fn is_or_body_of(
     node: tree_sitter::Node,
     parent: Option<tree_sitter::Node>,
     kinds: &[&str],
@@ -163,7 +163,7 @@ pub fn is_or_body_of(
 /// `extern "C" { ... }`, `module Shop ... end`). A body that is itself a
 /// function is none: `extern "C" int f(void) { ... }` holds `f`.
 #[must_use]
-pub fn is_body_of(node: tree_sitter::Node, parent: tree_sitter::Node) -> bool {
+pub(crate) fn is_body_of(node: tree_sitter::Node, parent: tree_sitter::Node) -> bool {
     matches!(node.kind(), "declaration_list" | "do_block")
         || (parent.child_by_field_name("body") == Some(node)
             && !FUNCTION_KINDS.contains(&node.kind()))

@@ -65,7 +65,7 @@ var coins = 1                               coins 70                    property
 func locals() {                             locals 100                  function locals                 Function locals
 let localLet =                              -                           function locals                 -
 1                                           -                           function locals                 -
-func nested() {                             -                           function nested                 -
+func nested() {                             nested 100                  function nested                 -
 }                                           -                           function nested                 -
 }                                           -                           function locals                 -
 

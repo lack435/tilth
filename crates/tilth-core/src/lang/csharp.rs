@@ -38,6 +38,7 @@ const SIBLING_QUERY: &str = concat!(
 const DEFINES: Definitions = Definitions::by_kind(&[
     Row::new("method_declaration", Thing::Signature).when(is_bodiless),
     Row::new("method_declaration", Thing::Function),
+    Row::new("local_function_statement", Thing::Function),
     Row::new("constructor_declaration", Thing::Constructor),
     Row::new("destructor_declaration", Thing::Function)
         .named(|node, lines| Some(format!("~{}", extract_definition_name(node, lines)?))),

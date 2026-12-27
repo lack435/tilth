@@ -44,7 +44,7 @@ trait Report {}                             Report 100                  trait Re
 // impl_item
 impl Report for Ledger {                    -                           -                               Impl Ledger
 fn print() {                                print 100                   function Ledger.print           Function print
-fn deep() {}                                -                           function Ledger.deep            -
+fn deep() {}                                deep 100                    function Ledger.deep            -
 }                                           -                           function Ledger.print           -
 }                                           -                           -                               -
 

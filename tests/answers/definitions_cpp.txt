@@ -90,7 +90,7 @@ work();                                     -                           function
 // function_definition
 void locals() {                             locals 100                  function locals                 Function locals
 int local_var = 1;                          -                           function locals                 -
-struct Nested { int inner; };               Nested 100                  struct Nested                   -
+struct Nested { int inner; };               Nested 100, inner 70        struct Nested                   -
 }                                           -                           function locals                 -
 
 // template_declaration

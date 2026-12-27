@@ -1,10 +1,12 @@
 //! What in one file defines the names looked for: the declarations of its syntax tree, or
 //! the headings of a Markdown text.
 
+use std::collections::HashSet;
+use std::ops::Range;
 use std::path::Path;
 use std::time::SystemTime;
 
-use tilth_core::program::definitions::{Definitions, Name, Reader, Thing};
+use tilth_core::program::definitions::{Name, Reader, Thing};
 use tilth_core::program::lines::{line_of, lines_between};
 use tilth_core::program::markdown::Markdown;
 use tilth_core::program::scope::{
@@ -13,8 +15,7 @@ use tilth_core::program::scope::{
 };
 use tilth_core::program::table::spec;
 use tilth_core::program::treesitter::{
-    PASS_THROUGH_KINDS, WRAPPER_KINDS, decorators_start, extract_impl_type, is_body_of,
-    is_or_body_of, rebinds,
+    WRAPPER_KINDS, decorators_start, extract_impl_type, rebinds,
 };
 use tilth_core::{FileType, Lang, LineRange, Parsed, detect_file_type_with_content};
 
@@ -94,12 +95,14 @@ pub(super) fn find_defs_treesitter(
                 root: parsed.root(),
                 text: parsed.text(),
                 lines,
+                spelled: &spellings(wanted.name, parsed.text()),
+                assigned: HashSet::new(),
                 lang: parsed.lang(),
                 file_lines,
                 mtime,
                 found: FileDefs::default(),
             };
-            walk.visit(parsed.root(), None, 0, None);
+            walk.visit();
             walk.found
         };
         wanted.iter().map(of_one).collect()
@@ -126,6 +129,10 @@ struct DefinitionWalk<'a> {
     root: tree_sitter::Node<'a>,
     text: &'a str,
     lines: &'a [&'a str],
+    /// See [`spellings`].
+    spelled: &'a [Range<usize>],
+    /// The blocks in which an assignment of the name was met, by their node.
+    assigned: HashSet<usize>,
     lang: Lang,
     file_lines: u32,
     mtime: SystemTime,
@@ -133,38 +140,52 @@ struct DefinitionWalk<'a> {
 }
 
 impl DefinitionWalk<'_> {
-    /// Read `node` and what is in it.
-    ///
-    /// `depth` counts nesting levels, and the walk stops below three: a
-    /// declaration nested deeper is a local, not a definition. Only levels that
-    /// nest count, so wrappers, namespaces and type bodies are free (see
-    /// [`adds_nesting`]). `parent` is `node`'s parent, passed down because
-    /// tree-sitter finds a parent by walking from the root. `wrapper_start` is
-    /// the start of the `export` or `declare` wrapper around `node`, which a
+    /// Read the whole tree, however deep: a function in a method is a
+    /// definition, and so is a field of a class in a class. What a function binds
+    /// for itself alone is none (see `Definition::is_local`). A node that does
+    /// not spell the name holds nothing that defines it. Each node
+    /// goes with the start of the `export` or `declare` wrapper around it, which a
     /// definition's range covers.
-    fn visit(
+    fn visit(&mut self) {
+        // No recursion, which would take stack for each level of the tree.
+        let mut pending = vec![(self.root, None)];
+        while let Some((node, wrapper_start)) = pending.pop() {
+            if !self.spells_name(node) {
+                continue;
+            }
+            let start = self.read(node, wrapper_start);
+            let mut cursor = node.walk();
+            let first = pending.len();
+            pending.extend(node.children(&mut cursor).map(|child| (child, start)));
+            pending[first..].reverse();
+        }
+    }
+
+    fn spells_name(&self, node: tree_sitter::Node) -> bool {
+        let range = node.byte_range();
+        let first = self.spelled.partition_point(|at| at.start < range.start);
+        self.spelled
+            .get(first)
+            .is_some_and(|at| at.end <= range.end)
+    }
+
+    /// Record what `node` defines or implements, and give the wrapper start of
+    /// its children.
+    fn read(
         &mut self,
         node: tree_sitter::Node,
-        parent: Option<tree_sitter::Node>,
-        depth: usize,
         wrapper_start: Option<tree_sitter::Point>,
-    ) {
-        if depth > 3 {
-            return;
-        }
-
-        // A wrapper is not a definition of its own: the declaration it wraps is,
-        // at the same depth. An `export` or `declare` keyword shares the
-        // declaration's line, and the range starts at it. A Python decorator is
-        // beside the `def` inside its wrapper, so `range` takes it in.
+    ) -> Option<tree_sitter::Point> {
+        // A wrapper is not a definition of its own: the declaration it wraps is.
+        // An `export` or `declare` keyword shares the declaration's line, and the
+        // range starts at it. A Python decorator is beside the `def` inside its
+        // wrapper, so `range` takes it in.
         if WRAPPER_KINDS.contains(&node.kind()) {
-            let start = if node.kind() == "decorated_definition" {
+            return if node.kind() == "decorated_definition" {
                 wrapper_start
             } else {
                 Some(wrapper_start.unwrap_or_else(|| node.start_position()))
             };
-            self.visit_children(node, depth, start);
-            return;
         }
 
         self.add_definition(node, wrapper_start);
@@ -172,26 +193,7 @@ impl DefinitionWalk<'_> {
         if self.wanted.owner.is_none() {
             self.add_implementation(node, wrapper_start);
         }
-
-        let nests = adds_nesting(
-            node,
-            (parent, self.root),
-            self.lines,
-            &spec(self.lang).defines,
-        );
-        self.visit_children(node, depth + usize::from(nests), None);
-    }
-
-    fn visit_children(
-        &mut self,
-        node: tree_sitter::Node,
-        depth: usize,
-        wrapper_start: Option<tree_sitter::Point>,
-    ) {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.visit(child, Some(node), depth, wrapper_start);
-        }
+        None
     }
 
     /// Record `node` when it defines the wanted name.
@@ -210,6 +212,15 @@ impl DefinitionWalk<'_> {
         let Some(name) = names.find(|name| last_segment(&name.text) == query) else {
             return;
         };
+        // The next assignment of the block is what the first is, local to its
+        // function, or it binds the name anew. To ask that of each would climb
+        // a deep tree again and again.
+        if node.kind() == "assignment"
+            && let Some(block) = node.parent().and_then(|statement| statement.parent())
+            && !self.assigned.insert(block.id())
+        {
+            return;
+        }
         let binds = |n: tree_sitter::Node| {
             let definition = defines.read(n, lines, Reader::Search);
             definition.is_some_and(|definition| definition.defines(&name.text))
@@ -319,31 +330,13 @@ fn range(node: tree_sitter::Node, wrapper_start: Option<tree_sitter::Point>) -> 
     lines_between(start, node.end_position())
 }
 
-/// Whether the children of `node` sit one nesting level deeper than `node`,
-/// in a file whose language `defines` what it says. The file's root nests its
-/// top-level declarations. A statement at the top that defines nothing (`if`,
-/// `try`, `with`) opens no scope, so it adds no nesting. Nor do namespaces,
-/// modules, pass-through wrappers (`#ifdef`, `extern "C"`, `template <...>`)
-/// or a type's body: a method of a class in a namespace, or of a class nested
-/// in another class, is found like one in a top-level class, while a
-/// declaration in a function body stays a level deeper.
-fn adds_nesting(
-    node: tree_sitter::Node,
-    (parent, root): (Option<tree_sitter::Node>, tree_sitter::Node),
-    lines: &[&str],
-    defines: &Definitions,
-) -> bool {
-    let Some(parent) = parent else {
-        return true;
-    };
-    // The parent of `parent` would say so too, but it is found from the root.
-    let at_top = parent == root;
-    let free = (at_top && !defines.nests_at_top(node, lines))
-        || defines.is_module(node, lines)
-        || (defines.is_module(parent, lines) && is_body_of(node, parent))
-        || is_or_body_of(node, Some(parent), PASS_THROUGH_KINDS)
-        || defines.is_type(parent, lines);
-    !free
+/// Where `text` has the longest word of `name`. A definition of the name spells
+/// that word, while the rest can be spaced in another way: `operator ==`.
+fn spellings(name: &str, text: &str) -> Vec<Range<usize>> {
+    let words = name.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let word = words.max_by_key(|word| word.len()).unwrap_or_default();
+    let starts = memchr::memmem::find_iter(text.as_bytes(), word);
+    starts.map(|start| start..start + word.len()).collect()
 }
 
 /// The last segment of a name a definition carries: `User` for Ruby's

@@ -89,6 +89,6 @@ val localVal =                              -                           function
 1                                           -                           function locals                 -
 var localVar =                              -                           function locals                 -
 1                                           -                           function locals                 -
-def nested() =                              -                           function nested                 -
+def nested() =                              nested 100                  function nested                 -
 1                                           -                           function nested                 -
 }                                           -                           function locals                 -

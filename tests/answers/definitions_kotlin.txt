@@ -58,7 +58,7 @@ var coins = 1                               coins 70                    property
 // property_declaration
 fun locals() {                              locals 100                  function locals                 Function locals
 val localVal = 1                            -                           function locals                 -
-fun nested() {}                             -                           function nested                 -
+fun nested() {}                             nested 100                  function nested                 -
 }                                           -                           function locals                 -
 
 // property_declaration
