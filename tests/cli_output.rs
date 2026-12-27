@@ -15,7 +15,9 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{PipeWriter, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use tilth_core::program::{canonical, shown};
 
