@@ -218,7 +218,21 @@ impl ParallelWalk {
     ///
     /// Once the flag is set, every visitor quits at its next entry: the filter
     /// cannot stop the files the walk has already queued.
-    pub fn collect<T, V>(self, mut visitors: impl FnMut() -> V) -> Vec<(DirEntry, T)>
+    pub fn collect<T, V>(self, visitors: impl FnMut() -> V) -> Vec<(DirEntry, T)>
+    where
+        T: Send,
+        V: FnMut(&Path) -> ControlFlow<Option<T>, Option<T>> + Send,
+    {
+        self.collect_with_folders(|_| {}, visitors)
+    }
+
+    /// [`collect`](Self::collect), with each folder the walk comes to, the
+    /// root included, given to `folder`.
+    pub fn collect_with_folders<T, V>(
+        self,
+        folder: impl Fn(&DirEntry) + Sync,
+        mut visitors: impl FnMut() -> V,
+    ) -> Vec<(DirEntry, T)>
     where
         T: Send,
         V: FnMut(&Path) -> ControlFlow<Option<T>, Option<T>> + Send,
@@ -226,7 +240,7 @@ impl ParallelWalk {
         let Self { walk, cancel } = self;
         let (sender, receiver) = mpsc::channel();
         walk.run(|| {
-            let (cancel, sender) = (&cancel, sender.clone());
+            let (cancel, folder, sender) = (&cancel, &folder, sender.clone());
             let mut visit = visitors();
             Box::new(move |entry| {
                 if cancel.is_set() {
@@ -236,6 +250,9 @@ impl ParallelWalk {
                     return WalkState::Continue;
                 };
                 if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                        folder(&entry);
+                    }
                     return WalkState::Continue;
                 }
                 let (found, next) = match visit(entry.path()) {

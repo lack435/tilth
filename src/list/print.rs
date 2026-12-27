@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use super::fit::{Count, LeftOut};
-use super::{File, Files, Folder, Level, MAX_FILES, Tree};
+use super::{Cut, File, Files, Folder, Level, MAX_FILES, Tree};
 use crate::fit::{counted, left_out};
 use crate::format::{self, IGNORED, fmt_tokens, noun, rel, span, unread_sides_note};
 use crate::types::estimate_tokens;
@@ -83,6 +83,13 @@ pub(super) fn tree(tree: &Tree, kept: &[Count], left: Option<&LeftOut>) -> Strin
     folder_line(&mut out, &tree.root);
     inside(&mut out, &tree.root, &tree.levels, kept, "");
     out.push_str(&no_match(tree));
+    if let Some(Cut { depth, folders }) = tree.cut {
+        let _ = writeln!(
+            out,
+            "\n> Not looked into: {folders} {} at `depth: {depth}`. Leave `depth` out to search below.",
+            noun(folders, "folder", "folders")
+        );
+    }
     if let Some(LeftOut { count, budget }) = left {
         let what = counted([
             (count.files, ("file", "files")),
