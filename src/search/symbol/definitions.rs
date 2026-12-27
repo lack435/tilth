@@ -1,4 +1,4 @@
-//! What in one file defines a name: the declarations of its syntax tree, or
+//! What in one file defines the names looked for: the declarations of its syntax tree, or
 //! the headings of a Markdown text.
 
 use std::path::Path;
@@ -50,58 +50,70 @@ impl FileDefs {
     }
 }
 
-/// The definitions of `query` in one file's content.
+/// The definitions of each of `wanted` in one file's content, in their order.
+/// The content is parsed once.
 pub(super) fn definitions_in(
     path: &Path,
-    wanted: Wanted,
+    wanted: &[Wanted],
     content: &str,
     file_lines: u32,
     mtime: SystemTime,
-) -> FileDefs {
+) -> Vec<FileDefs> {
+    let none = || wanted.iter().map(|_| FileDefs::default()).collect();
     match detect_file_type_with_content(path, content) {
         // A language without a grammar has no tree, and no definitions.
-        FileType::Code(lang) => Parsed::new(content.to_owned(), lang)
-            .map(|parsed| find_defs_treesitter(path, wanted, &parsed, file_lines, mtime))
-            .unwrap_or_default(),
+        FileType::Code(lang) => Parsed::new(content.to_owned(), lang).map_or_else(none, |parsed| {
+            find_defs_treesitter(path, wanted, &parsed, file_lines, mtime)
+        }),
         // A heading has no owner, so the query is matched as written.
-        FileType::Markdown => FileDefs {
-            matches: headings_naming(wanted.query, path, content, file_lines, mtime),
-            ..FileDefs::default()
-        },
-        _ => FileDefs::default(),
+        FileType::Markdown => {
+            let naming = |wanted: &Wanted| FileDefs {
+                matches: headings_naming(wanted.query, path, content, file_lines, mtime),
+                ..FileDefs::default()
+            };
+            wanted.iter().map(naming).collect()
+        }
+        _ => none(),
     }
 }
 
-/// Tree-sitter structural definition detection.
+/// Tree-sitter structural definition detection, for each of `wanted`.
 pub(super) fn find_defs_treesitter(
     path: &Path,
-    wanted: Wanted,
+    wanted: &[Wanted],
     parsed: &Parsed,
     file_lines: u32,
     mtime: SystemTime,
-) -> FileDefs {
-    let definitions = |parsed: &Parsed| {
-        let mut walk = DefinitionWalk {
-            wanted,
-            path,
-            root: parsed.root(),
-            text: parsed.text(),
-            lines: &parsed.text().lines().collect::<Vec<_>>(),
-            lang: parsed.lang(),
-            file_lines,
-            mtime,
-            found: FileDefs::default(),
+) -> Vec<FileDefs> {
+    let definitions = |parsed: &Parsed| -> Vec<FileDefs> {
+        let lines: &[&str] = &parsed.text().lines().collect::<Vec<_>>();
+        let of_one = |wanted: &Wanted| {
+            let mut walk = DefinitionWalk {
+                wanted: *wanted,
+                path,
+                root: parsed.root(),
+                text: parsed.text(),
+                lines,
+                lang: parsed.lang(),
+                file_lines,
+                mtime,
+                found: FileDefs::default(),
+            };
+            walk.visit(parsed.root(), None, 0, None);
+            walk.found
         };
-        walk.visit(parsed.root(), None, 0, None);
-        walk.found
+        wanted.iter().map(of_one).collect()
     };
 
     let mut found = definitions(parsed);
-    if let Some((other, mut sides)) = parsed.unread_sides() {
-        let mut unread = definitions(&other).matches;
-        unread.retain(|m| matches!(m.kind, HitKind::Definition { .. }));
-        sides.retain(|side| unread.iter().any(|m| side.holds(m.line)));
-        found.unread_sides = sides;
+    if let Some((other, sides)) = parsed.unread_sides() {
+        for (found, unread) in found.iter_mut().zip(definitions(&other)) {
+            let mut unread = unread.matches;
+            unread.retain(|m| matches!(m.kind, HitKind::Definition { .. }));
+            let mut sides = sides.clone();
+            sides.retain(|side| unread.iter().any(|m| side.holds(m.line)));
+            found.unread_sides = sides;
+        }
     }
     found
 }
