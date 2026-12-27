@@ -238,6 +238,7 @@ fn innermost_owner(changes: &[SymbolChange], kind: DiffLineKind, line: u32) -> O
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     use tilth_core::OutlineKind;
@@ -246,12 +247,17 @@ mod tests {
     use super::*;
     use crate::diff::change::ChangeType;
     use crate::diff::parse::DiffLine;
-    use crate::diff::sides::{Source, resolve_sides, run_git_diff};
+    use crate::diff::sides::Source;
     use crate::diff::tests::{
         commit_all, diff_at, diff_from, last_commit, repo_with, repo_with_two_runs_changed,
-        setup_test_repo, write_files,
+        write_files,
     };
-    use crate::git::tests::git;
+    #[cfg(unix)]
+    use crate::{
+        diff::sides::{resolve_sides, run_git_diff},
+        diff::tests::setup_test_repo,
+        git::tests::git,
+    };
 
     #[test]
     fn invalid_utf8_does_not_hide_changed_symbols() {
@@ -392,6 +398,7 @@ mod tests {
     /// Each file's path, why it has no symbols if a side could not be read,
     /// and the names of its changed symbols, from the diff git runs for
     /// `source` in `dir`.
+    #[cfg(unix)]
     fn changed_symbols(source: &Source, dir: &Path) -> Vec<(PathBuf, Option<String>, Vec<String>)> {
         let sides = resolve_sides(source, dir).unwrap();
         let raw = run_git_diff(source, &sides, dir).unwrap();

@@ -258,6 +258,10 @@ fn refuse_symlink_target(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "by design: the Unix version can refuse"
+)]
 fn refuse_symlink_target(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }

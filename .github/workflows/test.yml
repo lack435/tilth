@@ -7,12 +7,13 @@ name: Test
 # manifests or a workflow.
 on:
   push:
-    branches: [main]
+    branches: [main, next]
     paths: &paths
       - "src/**"
       - "crates/**"
       - "tests/**"
       - "fuzz/**"
+      - "benchmark/**"
       - "prompts/**"
       - "**.md"
       - "garden.json"
@@ -48,3 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # ratchet:Swatinem/rust-cache@v2
       # Every failing test, not only the first failing test binary's.
       - run: cargo test --locked --workspace --no-fail-fast
+      # The tests have just built the target/debug/tilth this reads.
+      - run: python3 -m unittest discover -s benchmark -p 'test_*.py'
+        shell: bash
+      - run: python3 benchmark/accuracy/accuracy.py fixture --check
+        shell: bash

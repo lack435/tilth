@@ -223,7 +223,11 @@ fn content_search_finds_symbol_through_symlink() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&real_dir, tmp.path().join("linked")).unwrap();
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&real_dir, tmp.path().join("linked")).unwrap();
+    match std::os::windows::fs::symlink_dir(&real_dir, tmp.path().join("linked")) {
+        // Windows lets an account make links only in developer mode or elevated.
+        Err(error) if error.raw_os_error() == Some(1314) => return,
+        made => made.unwrap(),
+    }
 
     let result = content::search(
         "unique_symlink_test_symbol",

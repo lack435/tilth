@@ -68,11 +68,15 @@ jobs:
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
       # The version also covers what changed in the library's public API
       # since the last one published. semver.yml holds it on pull requests.
-      - run: rustup toolchain install --no-self-update
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # ratchet:taiki-e/install-action@v2
+      # A fork publishes no library, so its version promises nothing.
+      - if: github.repository == 'jahala/tilth'
+        run: rustup toolchain install --no-self-update
+      - if: github.repository == 'jahala/tilth'
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # ratchet:taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@0.52.0
-      - run: cargo semver-checks -p tilth-core
+      - if: github.repository == 'jahala/tilth'
+        run: cargo semver-checks -p tilth-core
 
   build:
     needs: version-check
@@ -230,7 +234,8 @@ jobs:
   # registry serves it before the binary's publish resolves the dependency.
   publish-crate:
     needs: github-release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A fork owns neither the crates nor the npm names.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'jahala/tilth'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -249,7 +254,8 @@ jobs:
   # binary from them on install.
   publish-npm:
     needs: github-release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A fork owns neither the crates nor the npm names.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'jahala/tilth'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Trusted publishing (OIDC): no NPM_TOKEN needed; provenance is automatic.

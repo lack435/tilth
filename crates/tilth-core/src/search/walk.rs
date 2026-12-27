@@ -812,8 +812,14 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(real_dir.join("hello.rs"), link_dir.join("hello.rs")).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(real_dir.join("hello.rs"), link_dir.join("hello.rs"))
-            .unwrap();
+        match std::os::windows::fs::symlink_file(
+            real_dir.join("hello.rs"),
+            link_dir.join("hello.rs"),
+        ) {
+            // Windows lets an account make links only in developer mode or elevated.
+            Err(error) if error.raw_os_error() == Some(1314) => return,
+            made => made.unwrap(),
+        }
 
         let paths = walk_paths(tmp.path(), None);
         let names: Vec<&str> = paths
@@ -840,7 +846,11 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real_dir, tmp.path().join("deps_link")).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&real_dir, tmp.path().join("deps_link")).unwrap();
+        match std::os::windows::fs::symlink_dir(&real_dir, tmp.path().join("deps_link")) {
+            // Windows lets an account make links only in developer mode or elevated.
+            Err(error) if error.raw_os_error() == Some(1314) => return,
+            made => made.unwrap(),
+        }
 
         let paths = walk_paths(tmp.path(), None);
         let link_files: Vec<_> = paths

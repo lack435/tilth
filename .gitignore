@@ -22,6 +22,14 @@ Thumbs.db
 __pycache__/
 *.pyc
 
+# Probes and details of real source trees, which are private
+/benchmark/accuracy/local/
+
+# Cross-review binary (downloaded, see tools/cross-review/README.md) and agent worktrees
+/tools/cross-review/cross-review.exe
+/.claude/worktrees/
+/.claude/settings.local.json
+
 # Brand (petals) — pulled from the plotplot umbrella, kept local (never committed)
 .petalsrc
 .brand/
