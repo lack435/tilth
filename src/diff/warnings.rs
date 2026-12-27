@@ -47,7 +47,8 @@ pub(super) fn signature_warnings<'a>(
         for change in &overlay.symbol_changes {
             // The file a symbol moved from shows the change a second time.
             let signature = change.change.edit() == Some(Edit::Signature);
-            if signature && !change.change.moved_away() {
+            // A prototype changes with the function it is of.
+            if signature && !change.change.moved_away() && !change.is_prototype {
                 *counts.entry(change.qualified_name()).or_default() += 1;
             }
         }

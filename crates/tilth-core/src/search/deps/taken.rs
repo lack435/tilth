@@ -580,7 +580,7 @@ impl Defined {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     let mut within = around.clone();
-                    match defines.read(child, &lines, Reader::Search) {
+                    match defines.read(child, &lines, Reader::Code) {
                         Some(definition) if definition.thing() == Thing::Module => {
                             defined.modules.extend(parts(definition.name()));
                             within.module = Some(definition.name().into());

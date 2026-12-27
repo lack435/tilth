@@ -275,7 +275,7 @@ impl Openings {
                 openings.in_any_type = true;
             }
             let definition = ancestors(node).take(3).find(|around| {
-                let definition = defines.read(*around, lines, Reader::Search);
+                let definition = defines.read(*around, lines, Reader::Code);
                 definition.is_some_and(|definition| definition.defines(name))
             });
             // An import gives the name to its file alone.

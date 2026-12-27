@@ -101,6 +101,9 @@ pub struct OutlineEntry {
     /// method, an overload or an Elixir `@callback`. A call that names it runs
     /// the body of another definition of the same name.
     pub bodiless: bool,
+    /// A C or C++ prototype outside any class: the function is defined apart,
+    /// often in another file.
+    pub is_prototype: bool,
     /// For an entry exported under another name (`export { readPlan as
     /// parsePlan }`, whose `name` is `parsePlan`), the name it refers to:
     /// `readPlan`. `None` where the two are the same, and for every other

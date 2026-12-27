@@ -985,13 +985,13 @@ fn definition_lines(file: &str, fixture: &str, query: &str) -> Vec<u32> {
 #[test]
 fn c_definitions_are_found_by_their_bare_name() {
     // Each function is a definition on its own line, whatever wraps the
-    // name: a plain, pointer, or function-pointer return type. The
-    // prototype of `add` (line 9) is not a definition, nor is the forward
-    // `struct point;` (line 3) or the bodiless `struct point` return type
-    // of `origin` (line 17).
+    // name: a plain, pointer, or function-pointer return type. So is the
+    // prototype of `add` (line 9), but not the forward `struct point;`
+    // (line 3) or the bodiless `struct point` return type of `origin`
+    // (line 17).
     let fixture = tilth_core::program::fixtures::C_DEFINITIONS_FIXTURE;
     for (query, expected) in [
-        ("add", vec![11]),
+        ("add", vec![9, 11]),
         ("make", vec![14]),
         ("label", vec![15]),
         ("pick", vec![16]),
@@ -1044,9 +1044,9 @@ fn cpp_definitions_are_found_by_their_bare_name() {
     // In-class methods, out-of-class `Type::name` definitions, functions
     // in nested namespaces, templates and their specialisations, and
     // `extern "C"` functions are definitions under their bare name, and
-    // so are members declared in a class without a body (lines 4, 8).
-    // The namespace-level prototype (line 14) and the forward
-    // `class Forward;` (line 12) are not. A constructor defines its
+    // so are members declared in a class without a body (lines 4, 8) and
+    // a prototype in a namespace (line 14). The forward `class Forward;`
+    // (line 12) is not. A constructor defines its
     // class's name too (lines 4, 10).
     let fixture = tilth_core::program::fixtures::CPP_DEFINITIONS_FIXTURE;
     for (query, expected) in [
@@ -1056,7 +1056,7 @@ fn cpp_definitions_are_found_by_their_bare_name() {
         ("sides", vec![8, 11]),
         ("Forward", vec![]),
         ("geo", vec![13]),
-        ("helper", vec![15]),
+        ("helper", vec![14, 15]),
         ("biggest", vec![16, 21]),
         ("Box", vec![17]),
         ("volume", vec![18]),
@@ -1400,9 +1400,7 @@ export default abstract class Fallback {}
 fn declarations_of_every_language_are_definitions() {
     // One line per declaration kind the 17-language probe found reported
     // as a usage. A member declared without a body (a trait or
-    // interface method) is a definition, as Java's and C#'s already are;
-    // only C and C++ prototypes, which repeat a definition found
-    // elsewhere, are not.
+    // interface method) is a definition, as Java's and C#'s already are.
     let rs = "macro_rules! shout { () => {} }
 pub union Bits { a: u32 }
 pub trait Speak {
@@ -1669,7 +1667,7 @@ int area() { return 1; }
     assert_definitions(
         "shapes.h",
         c,
-        &[("add", &[11]), ("point", &[4]), ("compare_fn", &[8])],
+        &[("add", &[9, 11]), ("point", &[4]), ("compare_fn", &[8])],
     );
 }
 
@@ -2266,7 +2264,7 @@ fn members_declared_in_a_type_are_definitions() {
             ("operator==", &[9]),
             ("tmpl", &[10]),
             ("pal", &[]),
-            ("add", &[]),
+            ("add", &[13]),
         ],
     );
 }
@@ -2411,6 +2409,10 @@ fn a_field_ranks_below_a_function_of_the_same_name() {
     let defined = weight("x.hpp", cpp, "run", 5).expect("definition");
     let field = weight("x.hpp", cpp, "limit", 3).expect("field");
     assert!(declared < defined, "declared {declared}, defined {defined}");
+
+    let cpp = "namespace a {\nint run(int b);\nint run(int b) { return b; }\n}\n";
+    let prototype = weight("x.hpp", cpp, "run", 2).expect("prototype");
+    assert_eq!(prototype, declared);
     assert!(field < defined, "field {field}, defined {defined}");
 }
 

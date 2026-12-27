@@ -10,12 +10,13 @@ use crate::lang::entries::{DocMarks, header, header_end, header_start};
 use crate::lang::import_rules::{
     Binding, Import, ImportRules, Reference, Resolver, Statements, Target, module_by_stem, text,
 };
-use crate::lang::macros::{TYPE_WORDS, is_annotated, is_export, misread, work};
+use crate::lang::macros::{TYPE_WORDS, is_annotated, is_export, is_macro_shaped, misread, work};
 use crate::lang::spec::{
     CallForms, EntryRules, LangSpec, NameRule, OutlineWords, StdlibRule, StripFamily, TestRules,
 };
 use crate::lang::treesitter::{
-    PASS_THROUGH_KINDS, declarators, declares_function, extract_definition_name, has_child,
+    PASS_THROUGH_KINDS, declarators, declares_function, extract_definition_name, first_line,
+    has_child,
 };
 use crate::lines::line_of;
 use crate::manifests::Manifests;
@@ -60,6 +61,63 @@ pub(super) fn variables(declaration: Node) -> Vec<Node> {
     names
 }
 
+/// Whether `declaration` is the prototype of a function, outside any class or
+/// function. `static DEFINE_LOCK(till);` calls a macro.
+pub(super) fn is_prototype(declaration: Node, lines: &[&str]) -> bool {
+    let Some(name) = function_name(declaration) else {
+        return false;
+    };
+    let mut around = declaration.parent();
+    while let Some(node) = around.filter(|node| {
+        let kind = node.kind();
+        kind != "ERROR" && PASS_THROUGH_KINDS.contains(&kind)
+            || matches!(kind, "declaration_list" | "namespace_definition")
+    }) {
+        around = node.parent();
+    }
+    let is_macro = || is_macro_shaped(first_line(name, lines)) && takes_names(declaration);
+    around.is_some_and(|node| node.kind() == "translation_unit")
+        && declaration.child_by_field_name("type").is_some()
+        && !is_macro()
+}
+
+/// The function declarator of `declaration`, if it declares a function.
+fn function_declarator(declaration: Node) -> Option<Node> {
+    let declarator = declaration.child_by_field_name("declarator");
+    let mut parts = std::iter::successors(declarator, |part| {
+        let inner = part.child_by_field_name("declarator");
+        inner.or_else(|| part.named_child(0))
+    });
+    declares_function(declaration)
+        .then(|| parts.find(|part| part.kind() == "function_declarator"))?
+}
+
+/// The name of the function that `declaration` declares. None in `int
+/// DECLARE(run)(int a);`, in `int Till::run(int a);`, which names a member
+/// declared elsewhere, and in `coin DECL run (IN coin a);`, where the grammar has
+/// `run` in an error.
+fn function_name(declaration: Node) -> Option<Node> {
+    let declarator = function_declarator(declaration)?;
+    let name = declarator.child_by_field_name("declarator")?;
+    let is_own = !matches!(name.kind(), "function_declarator" | "qualified_identifier");
+    (is_own && !has_child(declarator, "ERROR")).then_some(name)
+}
+
+/// Whether all that the function of `declaration` takes are names, or nothing:
+/// types without a name for the value read as the values of a call do.
+pub(super) fn takes_names(declaration: Node) -> bool {
+    let parameters =
+        function_declarator(declaration).and_then(|d| d.child_by_field_name("parameters"));
+    parameters.is_some_and(|parameters| {
+        let mut cursor = parameters.walk();
+        parameters.named_children(&mut cursor).all(|parameter| {
+            let kind = parameter.named_child(0).map(|only| only.kind());
+            parameter.named_child_count() == 1
+                && matches!(kind, Some("type_identifier" | "qualified_identifier"))
+        })
+    })
+}
+
 /// A `struct point` with no body defines nothing.
 const DEFINES: Definitions = Definitions::by_kind(&[
     Row::new("function_definition", Thing::Function),
@@ -71,6 +129,9 @@ const DEFINES: Definitions = Definitions::by_kind(&[
     Row::new("preproc_function_def", Thing::Macro),
     Row::new("field_declaration", Thing::Field).binding(declarators, |_, _| true),
     Row::new("enumerator", Thing::Field),
+    Row::new("declaration", Thing::Signature)
+        .when_marked(is_prototype)
+        .differs(&[Difference::Prototype, Difference::FreeAtTop]),
     Row::new("declaration", Thing::Variable)
         .when(defines_variables)
         .binding(variables, |_, _| true)
@@ -592,10 +653,11 @@ fn included_file(reference: &Reference, file: &Path, _: &Manifests) -> Option<Ta
 
 /// C definitions of every shape the outline, symbol search and grok must see,
 /// next to the declarations that must not count as definitions: a forward
-/// `struct point;` (line 3), a prototype (line 9) and a bodiless
-/// `struct point` used as a return type (line 17). The include guard wraps the
-/// type definitions, as it does in a header. Shared by the C tests in
-/// `outline`, `search::symbol` and `search::scope`.
+/// `struct point;` (line 3) and a bodiless `struct point` used as a return type
+/// (line 17). The prototype (line 9) is one to a search, and the outline leaves
+/// it to the body beside it. The include guard wraps the type definitions, as it
+/// does in a header. Shared by the C tests in `outline`, `search::symbol` and
+/// `search::scope`.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub const C_DEFINITIONS_FIXTURE: &str = "#ifndef SHAPES_H
 #define SHAPES_H

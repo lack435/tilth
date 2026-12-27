@@ -35,7 +35,7 @@ typedef int money;                          money 100                   type mon
 #define SUM(a, b) a + b                     SUM 80                      macro SUM                       Function SUM
 
 // struct_specifier
-struct absent *named(struct absent *a);     -                           -                               -
+struct absent *named(struct absent *a);     named 50                    -                               Function named, bodiless
 
 // function_definition
 int locals(void) {                          locals 100                  function locals                 Function locals
@@ -66,7 +66,7 @@ PENNY, DIME = 2                             DIME 70, PENNY 70           enum coi
 static int opened = 0, *last;               last 40, opened 40          variable opened                 Variable opened, last
 extern int elsewhere;                       -                           -                               -
 extern int here = 1;                        here 40                     variable here                   Variable here
-int shut(void);                             -                           -                               -
+int shut(void);                             shut 50                     -                               Function shut, bodiless
 static const struct purse purses[] = {      purses 40                   variable purses                 Variable purses
 { .coins = 1 },                             -                           variable purses                 -
 };                                          -                           variable purses                 -

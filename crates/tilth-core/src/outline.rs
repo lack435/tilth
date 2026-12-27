@@ -69,7 +69,7 @@ pub fn walk_top_level<'t>(
         }
     }
 
-    entries.listed
+    entries.finish()
 }
 
 /// The entries of a file or a type, and the names they define.
@@ -89,6 +89,18 @@ impl<'t> Entries<'t> {
         if is_first || declared.statement.kind() != "assignment" {
             self.listed.push(declared);
         }
+    }
+
+    /// What is listed, without the prototypes of the functions beside them.
+    fn finish(mut self) -> Vec<Declared<'t>> {
+        let entries = || self.listed.iter().map(|declared| &declared.entry);
+        if entries().any(|entry| entry.is_prototype) {
+            let bodied = entries().filter(|e| e.kind == OutlineKind::Function && !e.bodiless);
+            let bodied: HashSet<String> = bodied.map(|entry| entry.name.clone()).collect();
+            self.listed
+                .retain(|d| !(d.entry.is_prototype && bodied.contains(&d.entry.name)));
+        }
+        self.listed
     }
 }
 
@@ -176,6 +188,7 @@ fn node_to_entry<'t>(
         entry: OutlineEntry {
             binds,
             bodiless,
+            is_prototype: definition.is_prototype(),
             implements: implemented.map(|name| statement_on_one_line(name, lines)),
             ..declared.entry
         },
@@ -241,6 +254,7 @@ fn entry_of<'t>(
         children: Vec::new(),
         doc: (rules.doc)(node, lines, &rules.doc_marks),
         bodiless: false,
+        is_prototype: false,
         local_name: None,
         implements: None,
     };
@@ -315,7 +329,7 @@ fn collect_children<'t>(
         push_entries(child, parent, lines, lang, depth, &mut children);
     }
 
-    children.listed
+    children.finish()
 }
 
 /// Get the text of a node, truncated to the first line.
@@ -374,6 +388,7 @@ fn export_clause_entries<'t>(
             children: Vec::new(),
             doc: doc.clone(),
             bodiless: false,
+            is_prototype: false,
             local_name,
             implements: None,
         };
@@ -900,7 +915,13 @@ mod outline_tree_tests {
                 13,
                 20,
                 vec![
-                    leaf("detail", Module, 14, 14),
+                    Node(
+                        "detail".into(),
+                        Module,
+                        14,
+                        14,
+                        vec![leaf("helper", Function, 14, 14)],
+                    ),
                     leaf("helper", Function, 15, 15),
                     leaf("biggest", Function, 16, 16),
                     Node(

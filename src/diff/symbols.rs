@@ -17,6 +17,8 @@ pub(crate) struct DiffSymbol {
     pub identity: SymbolIdentity,
     /// As [`OutlineEntry::binds`].
     pub binds: Vec<String>,
+    /// As [`OutlineEntry::is_prototype`].
+    pub is_prototype: bool,
     pub span: LineRange,
     pub signature: Option<String>,
     /// The enclosing types and modules as shown, such as
@@ -141,6 +143,7 @@ fn push_symbols(
                 name,
             },
             binds: entry.binds,
+            is_prototype: entry.is_prototype,
             span,
             signature,
             parent: parent.display.clone(),
@@ -810,6 +813,7 @@ pub(super) mod tests {
                 name: name.to_string(),
             },
             binds: Vec::new(),
+            is_prototype: false,
             span: LineRange::one(1),
             signature: sig.map(str::to_owned),
             parent: String::new(),

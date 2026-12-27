@@ -238,7 +238,7 @@ impl<'t> Names<'t> {
             }
             let defines = &spec(self.parsed.lang()).defines;
             let definition = holds(&["name", "left", "declarator"])
-                .then(|| defines.read(outer, self.lines(), Reader::Search))
+                .then(|| defines.read(outer, self.lines(), Reader::Code))
                 .flatten();
             let scope = match kind {
                 _ if definition.as_ref().is_some_and(|d| self.is_open(d)) => None,
