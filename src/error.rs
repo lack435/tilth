@@ -83,9 +83,6 @@ pub enum QueryFault {
     NoName,
     #[error("a search takes at most {most} names, got {given}")]
     TooManyNames { most: usize, given: usize },
-    /// Names joined as a regex joins them, where a list of names is taken.
-    #[error("callers are found by name, and commas list several: `{names}`")]
-    NamesAsPattern { names: String },
     #[error(
         "read as /pattern/flags, `{unknown}` is no flag: the flags are {}",
         known.chars().map(String::from).collect::<Vec<_>>().join(", ")
@@ -195,7 +192,6 @@ impl QueryFault {
             Self::Syntax(_)
             | Self::NoName
             | Self::TooManyNames { .. }
-            | Self::NamesAsPattern { .. }
             | Self::UnknownFlag { .. }
             | Self::PatternForName
             | Self::NameInAnyCase
@@ -348,6 +344,7 @@ mod tests {
             let request = grok::Request {
                 target: target.to_owned(),
                 scope: Scope::Dir(self.dir.path().to_path_buf()),
+                project: self.dir.path().to_path_buf(),
                 full: false,
                 budget: None,
             };

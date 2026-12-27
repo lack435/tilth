@@ -30,12 +30,9 @@ pub(super) fn log(
     let repo = top.as_path();
     let scope = scope.map(|s| ScopeSpec::new(s, base, Some(repo)));
     let scope = scope.as_ref();
-    // A directory known before any commit is read is refused once, here,
-    // whether or not the range touched it.
-    if let Some(spec) = scope
-        && (spec.is_dir || spec.is_dir_on_disk)
-    {
-        spec.refuse_function()?;
+    // Before any commit is read, whether or not the range touched the folder.
+    if let Some(spec) = scope {
+        spec.refuse_function_of_folder()?;
     }
 
     // Fields end in NUL so a subject may hold any other character; the
@@ -48,23 +45,22 @@ pub(super) fn log(
     let empty = git::empty_tree(repo)?;
     // Each commit is read on its own. All are read before the first error is
     // looked for, so a range fails with the same one each time.
-    let changed: Vec<Result<Changed, DiffError>> = commits
+    let changed: Vec<Result<Vec<FileOverlay>, DiffError>> = commits
         .par_iter()
         .map(|commit| commit.changed(&empty, repo, scope))
         .collect();
-    let changed = changed.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let is_named = changed.iter().any(|changed| changed.is_in_scope);
+    let mut changed = changed.into_iter().collect::<Result<Vec<_>, _>>()?;
+    if let Some(spec) = scope {
+        keep_named(spec, &mut changed)?;
+    }
     let summaries: Vec<CommitSummary> = commits
         .iter()
         .zip(changed)
-        .filter(|(_, changed)| scope.is_none() || !changed.overlays.is_empty())
-        .map(|(commit, changed)| commit.summary(changed.overlays))
+        .filter(|(_, overlays)| scope.is_none() || !overlays.is_empty())
+        .map(|(commit, overlays)| commit.summary(overlays))
         .collect();
 
     if summaries.is_empty() {
-        if let Some(spec) = scope.filter(|_| !is_named) {
-            spec.without_a_hit()?;
-        }
         return Ok(Answer::Nothing(Nothing::Commits));
     }
 
@@ -76,6 +72,34 @@ pub(super) fn log(
     })
 }
 
+/// Keep of what each commit changed what `spec` names. Only the best kind of
+/// [`Hit`] in the whole range counts, so a path that one commit has is not a
+/// trailing part of another's.
+fn keep_named(spec: &ScopeSpec, changed: &mut [Vec<FileOverlay>]) -> Result<(), DiffError> {
+    let Some(best) = spec.best(changed.iter().flatten()) else {
+        return spec.without_a_hit();
+    };
+    // A directory that is gone from disk shows only in the commits that
+    // touched it.
+    if best == Hit::Under {
+        spec.refuse_function()?;
+    }
+    for overlays in changed {
+        overlays.retain(|o| spec.hit(o) == Some(best));
+        // `file:function` keeps the commits that changed the function, and
+        // names only it in them.
+        if let Some(function) = &spec.function {
+            for overlay in &mut *overlays {
+                overlay
+                    .symbol_changes
+                    .retain(|c| c.is_changed() && c.answers_to(function));
+            }
+            overlays.retain(|o| !o.symbol_changes.is_empty());
+        }
+    }
+    Ok(())
+}
+
 /// A line of `git log`: one commit.
 struct Commit<'a> {
     hash: &'a str,
@@ -84,14 +108,6 @@ struct Commit<'a> {
     timestamp: Option<i64>,
     author: &'a str,
     message: &'a str,
-}
-
-/// What a commit changed in the scope.
-struct Changed {
-    overlays: Vec<FileOverlay>,
-    /// Whether the commit changed a file of the scope, though maybe not the
-    /// function the scope names.
-    is_in_scope: bool,
 }
 
 impl<'a> Commit<'a> {
@@ -108,44 +124,20 @@ impl<'a> Commit<'a> {
     }
 
     /// What this commit changed since its first parent, or since the `empty`
-    /// tree for a root commit.
+    /// tree for a root commit: the files `scope` may name.
     fn changed(
         &self,
         empty: &str,
         repo: &Path,
         scope: Option<&ScopeSpec>,
-    ) -> Result<Changed, DiffError> {
+    ) -> Result<Vec<FileOverlay>, DiffError> {
         let parent = self.parent.unwrap_or(empty);
         let source = Source::Rev(format!("{parent}..{}", self.hash));
         let sides = resolve_sides(&source, repo)?;
         let raw = run_git_diff(&source, &sides, repo)?;
         let mut overlays = cross_file_matching(patch_overlays(&raw, &sides, repo));
-        let Some(spec) = scope else {
-            return Ok(Changed {
-                overlays,
-                is_in_scope: false,
-            });
-        };
-        overlays.retain(|o| spec.hit(o).is_some());
-        let is_in_scope = !overlays.is_empty();
-        // `file:function` keeps the commits that changed the function, and
-        // names only it in them. A directory that is gone from disk shows
-        // only in the commits that touched it.
-        if let Some(function) = &spec.function {
-            if overlays.iter().any(|o| spec.hit(o) == Some(Hit::Under)) {
-                spec.refuse_function()?;
-            }
-            for overlay in &mut overlays {
-                overlay
-                    .symbol_changes
-                    .retain(|c| c.is_changed() && c.answers_to(function));
-            }
-            overlays.retain(|o| !o.symbol_changes.is_empty());
-        }
-        Ok(Changed {
-            overlays,
-            is_in_scope,
-        })
+        overlays.retain(|o| scope.is_none_or(|spec| spec.hit(o).is_some()));
+        Ok(overlays)
     }
 
     fn summary(&self, overlays: Vec<FileOverlay>) -> CommitSummary {
@@ -168,7 +160,9 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::diff::tests::{commit_all, log_at, repo_with, setup_test_repo, write_files};
+    use crate::diff::tests::{
+        commit_all, file_then_folder, log_at, repo_with, setup_test_repo, write_files,
+    };
     use crate::git::tests::git;
 
     #[test]
@@ -230,6 +224,42 @@ mod tests {
             result.contains("second commit"),
             "expected commit message in:\n{result}"
         );
+    }
+
+    /// A file the range deletes is itself in every commit, though another's
+    /// path ends in its own.
+    #[test]
+    fn a_log_of_a_path_leaves_out_one_that_only_ends_the_same() {
+        let dir = repo_with(&[("m.rs", "fn m() {}\n"), ("d/m.rs", "fn m() {}\n")]);
+        write_files(dir.path(), &[("d/m.rs", "fn m() { 1; }\n")]);
+        commit_all(dir.path(), "other");
+        let there = log_at(dir.path(), "HEAD", Some("m.rs")).unwrap();
+        git(dir.path(), &["rm", "-q", "m.rs"]);
+        commit_all(dir.path(), "delete");
+        let gone = log_at(dir.path(), "HEAD", Some("m.rs")).unwrap();
+        for out in [&there, &gone] {
+            assert!(
+                out.contains("\n  m.rs (") && !out.contains("d/m.rs"),
+                "{out}"
+            );
+            assert!(!out.contains("\"other\""), "{out}");
+        }
+    }
+
+    /// A folder that replaced a file holds no function to look up, though the
+    /// range changed the file alone.
+    #[test]
+    fn a_log_of_a_folder_in_the_place_of_a_file_refuses_a_function() {
+        let dir = file_then_folder();
+        let log = |scope| log_at(dir.path(), "HEAD", Some(scope));
+        assert!(log("item").unwrap().contains("2 commits"));
+        for scope in ["item:a", "item/:a"] {
+            let err = log(scope).unwrap_err();
+            assert!(
+                matches!(err, DiffError::FunctionInDirectory { .. }),
+                "{scope}: {err}"
+            );
+        }
     }
 
     #[test]

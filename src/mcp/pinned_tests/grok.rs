@@ -141,6 +141,7 @@ fn request(root: &Path, target: &str, full: bool) -> grok::Request {
     grok::Request {
         target: target.to_owned(),
         scope: Scope::Dir(root.to_path_buf()),
+        project: root.to_path_buf(),
         full,
         budget: None,
     }

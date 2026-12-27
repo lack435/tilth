@@ -297,6 +297,29 @@ impl Scope {
         }
     }
 
+    /// The folder to look through for what one file does not hold. For a
+    /// directory it is the directory. For a file it is the first of `root`,
+    /// its checkout and its package that holds it and is not too [`Wide`], or
+    /// else its directory.
+    #[must_use]
+    pub fn project(&self, root: Option<&Path>) -> PathBuf {
+        let Self::File(file) = self else {
+            return self.dir().to_path_buf();
+        };
+        let root = root.and_then(|root| canonical::path(root).ok());
+        let root = root.filter(|root| file.starts_with(root) && wide(root).is_none());
+        let checkout = || {
+            let mut above = file.ancestors().skip(1);
+            above.find(|dir| dir.join(".git").exists() && wide(dir).is_none())
+        };
+        root.unwrap_or_else(|| {
+            checkout()
+                .or_else(|| package_of(file))
+                .unwrap_or_else(|| self.dir())
+                .to_path_buf()
+        })
+    }
+
     /// `file`, an absolute path, as a walk of this scope would name it. The
     /// two may be written through different links to one folder, as `/tmp` and
     /// `/private/tmp` are on macOS, so the path is taken from the nearest

@@ -55,15 +55,24 @@ pub(super) fn parse_target_spec(s: &str) -> TargetSpec {
     TargetSpec::Symbol(s.to_string())
 }
 
-/// Resolve a target spec.
-pub(super) fn resolve(spec: &str, walk: Walk<'_>, config: &Config) -> Result<Resolved, Error> {
+/// Resolve a target spec: a name among the files `walk` visits, and a relative
+/// path from the folder it starts in, or else from `project`, as the answer
+/// shows paths.
+pub(super) fn resolve(
+    spec: &str,
+    walk: Walk<'_>,
+    project: &Path,
+    config: &Config,
+) -> Result<Resolved, Error> {
     match parse_target_spec(spec) {
         TargetSpec::Symbol(name) => resolve_by_name(&name, walk, config),
         TargetSpec::PathLine { path, line } => {
-            let path = if path.is_absolute() {
-                path
+            let placed = walk.scope.join(&path);
+            let from_project = project.join(&path);
+            let path = if !placed.exists() && from_project.exists() {
+                from_project
             } else {
-                walk.scope.join(path)
+                placed
             };
             resolve_by_path_line(&path, line, config.full_size_cap)
         }

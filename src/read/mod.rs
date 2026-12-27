@@ -30,6 +30,7 @@ use answer::{Batch, Body, FileAnswer};
 use file::answer_file;
 use related::related_units;
 use sections::{answer_ranges, answer_section};
+pub(crate) use sections::{is_heading, is_line_range};
 use tilth_core::program::cache::OutlineCache;
 
 /// One read, as both doors ask it.

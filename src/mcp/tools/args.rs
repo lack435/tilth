@@ -137,6 +137,21 @@ impl<'a> Args<'a> {
             .transpose()
     }
 
+    /// The array of strings `name`, or a string that `read` finds as clear as
+    /// one: a weaker model writes the array as text.
+    pub(super) fn strings_or_text(
+        &self,
+        name: &'static str,
+        read: fn(&str) -> Option<Vec<String>>,
+    ) -> Result<Option<Vec<String>>, String> {
+        if let Some(value @ Value::String(text)) = self.given(name) {
+            let items = read(text).ok_or_else(|| refusal(name, "an array of strings", value))?;
+            return Ok(Some(items).filter(|items| !items.is_empty()));
+        }
+        let items = self.strings(name)?;
+        Ok(items.map(|items| items.into_iter().map(str::to_owned).collect()))
+    }
+
     /// The array of objects `name`.
     pub(super) fn objects(&self, name: &'static str) -> Result<Option<&'a [Value]>, String> {
         self.given(name)

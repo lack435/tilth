@@ -15,10 +15,21 @@ use crate::format::{calls_by_name_note, elsewhere_note};
 /// `answer`, found in `dir`, printed whole.
 fn whole(answer: &Answer, dir: &Path) -> String {
     let request = Request {
-        scope: Scope::Dir(dir.to_path_buf()),
+        project: dir.to_path_buf(),
         ..fit::tests::request(u64::MAX)
     };
     print::print(answer, &request)
+}
+
+/// What a grok of `spec` gathers where `walk` goes.
+pub(super) fn gather(
+    spec: &str,
+    walk: Walk<'_>,
+    bloom: &BloomFilterCache,
+    caps: GrokCaps,
+    config: &Config,
+) -> Result<Answer, Error> {
+    super::gather(resolve(spec, walk, walk.scope, config)?, walk, bloom, caps)
 }
 
 /// The outline's entry of an empty function, made into this one.
@@ -1530,6 +1541,7 @@ impl OutlineCache {
         let Resolved { target, .. } = resolve(
             spec,
             Walk::new(tmp.path(), WalkConfig::default()),
+            tmp.path(),
             &Config::default(),
         )
         .unwrap_or_else(|e| panic!("`{spec}` must resolve, got: {e}"));

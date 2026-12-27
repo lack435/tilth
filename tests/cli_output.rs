@@ -704,7 +704,6 @@ fn a_command_line_tilth_cannot_take_exits_3() {
         "/(/",
         "a,b,c,d,e,f",
         "a,b,c,d,e,f --callers",
-        "main|shared_helper --callers",
     ];
     let a_bad_diff = [
         "diff HEAD^@",

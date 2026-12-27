@@ -9,7 +9,7 @@ use tilth_core::{Lang, Parsed, WalkConfig};
 use super::definitions::{find_defs_treesitter, headings_naming};
 use super::*;
 
-/// The definitions of bare `name` the tree-sitter walker finds in `code`.
+/// The definitions of `name` the tree-sitter walker finds in `code`.
 fn ts_defs(
     path: &Path,
     name: &str,
@@ -2586,5 +2586,29 @@ fn a_common_name_lists_the_first_of_all_its_matches_on_any_threads() {
         assert_eq!((found.definitions, found.usages), (15, 180));
         assert_eq!(found.facet_totals, all.facet_totals);
         assert_eq!(shown(&found), shown(&all)[..most], "{threads} threads");
+    }
+}
+
+/// An operator has a name of more than letters, and its qualified name found
+/// only usages.
+#[test]
+fn a_qualified_operator_is_found_where_its_owner_defines_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = "struct A {\n  operator bool() const { return true; }\n  bool operator==(A o);\n  \
+                  operator ns::B() const;\n};\nstruct C {\n  operator bool() const;\n};\n\
+                  bool A::operator==(A o) { return true; }\nA::operator ns::B() const { return {}; }\n";
+    std::fs::write(tmp.path().join("a.cpp"), source).unwrap();
+    let walk = Walk::new(tmp.path(), WalkConfig::default());
+    for (query, lines) in [
+        ("A::operator bool", &[2][..]),
+        ("C::operator bool", &[7]),
+        ("operator bool", &[2, 7]),
+        ("A::operator==", &[3, 9]),
+        ("A::operator ns::B", &[4, 10]),
+    ] {
+        let found = definitions(query, walk).unwrap();
+        let mut at: Vec<u32> = found.matches.iter().map(|hit| hit.line).collect();
+        at.sort_unstable();
+        assert_eq!(at, lines, "{query}");
     }
 }

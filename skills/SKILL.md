@@ -113,7 +113,7 @@ When tilth runs as an MCP server (`tilth --mcp`), the tools are `tilth_search`, 
 Paths and scope:
 
 - The server cannot see your shell's working directory. Pass absolute paths, or set `root` to the absolute project root whenever a `path` or `scope` is relative.
-- `scope` is an existing directory or file. A file scope searches, lists or groks that file alone and takes no `glob`; `tilth_deps` takes a directory only.
+- `scope` is an existing directory or file. A file scope searches or lists that file alone and takes no `glob`; `tilth_grok` finds the target in it, and callers in the whole project; `tilth_deps` takes a directory only.
 - Omitting `scope` searches `root` when it is set, and otherwise the directory the server was started in. In a worktree, set `root` so the search runs in the right checkout.
 - `context` names the file you are working on. It boosts nearby results and does not narrow the search.
 
