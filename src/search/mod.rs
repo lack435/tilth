@@ -21,6 +21,7 @@ pub(crate) mod window;
 
 use std::borrow::Cow;
 use std::fmt::Write;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -133,13 +134,12 @@ pub(crate) fn owner_candidates(
     format::capped_list(listed, SHOWN)
 }
 
-/// Get `file_lines` estimate and mtime from metadata. One `stat()` per file.
-pub(crate) fn file_metadata(path: &Path) -> (u32, SystemTime) {
-    std::fs::metadata(path).map_or((0, SystemTime::UNIX_EPOCH), |meta| {
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let est_lines = (meta.len() / 40).max(1) as u32;
-        (est_lines, mtime)
-    })
+/// An estimate of a file's lines, and when it was last changed, from the
+/// metadata of its open handle.
+pub(crate) fn file_metadata(meta: &Metadata) -> (u32, SystemTime) {
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let est_lines = (meta.len() / 40).max(1) as u32;
+    (est_lines, mtime)
 }
 
 /// How many matches a search of any kind lists.

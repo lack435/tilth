@@ -1766,3 +1766,57 @@ fn an_imported_file_over_the_size_limit_is_named_under_the_callees() {
     );
     assert!(!rendered.contains("unused.js"), "{rendered}");
 }
+
+/// A target found by its name is told of by the files that search named, and
+/// one found by its line by every file: both must say the same. A minified
+/// file is one the search did not read, though its calls count.
+#[test]
+fn a_target_found_by_name_has_what_one_found_by_line_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let cart = "class Cart {\n  settle() { return 1; }\n  renew() { return 2; }\n}\n";
+    write_fixture(dir, "cart.js", cart);
+    write_fixture(dir, "shop.js", "function shop(c) { return c.settle(); }\n");
+    write_fixture(dir, "shop.min.js", "function m(c){return c.settle()}\n");
+    write_fixture(
+        dir,
+        "cart.test.js",
+        "test('settles', () => cart.settle());\n",
+    );
+    write_fixture(dir, "none.js", "function none() { return unsettled; }\n");
+    write_fixture(dir, "table.js", "const fns = [cart.renew];\n// renew it\n");
+    let huge = format!(
+        "function h(c) {{ c.settle(); }}\n{}",
+        "// x\n".repeat(250_000)
+    );
+    write_fixture(dir, "huge.js", &huge);
+
+    let walk = Walk::new(dir, WalkConfig::default());
+    let bloom = BloomFilterCache::new();
+    let told = |spec: &str| {
+        let found = gather(spec, walk, &bloom, GrokCaps::full(), &Config::default()).unwrap();
+        let callers: Vec<_> = found
+            .callers
+            .rows
+            .iter()
+            .map(|c| (&c.path, c.line))
+            .collect();
+        let tests = found.tests.found;
+        format!("{callers:?} {tests} {} {:?}", found.named_on, found.skipped)
+    };
+    let settle = told("cart.js:2");
+    assert!(
+        settle.contains("shop.min.js") && settle.contains("huge.js"),
+        "{settle}"
+    );
+    let renew = told("cart.js:3");
+    assert!(renew.starts_with("[] 0 2 "), "{renew}");
+    for (spec, by_line) in [
+        ("settle", &settle),
+        ("Cart.settle", &settle),
+        ("renew", &renew),
+        ("Cart.renew", &renew),
+    ] {
+        assert_eq!(&told(spec), by_line, "{spec}");
+    }
+}

@@ -33,8 +33,8 @@ pub mod detection {
 }
 pub mod lang {
     pub use crate::lang::{
-        is_generated, is_too_large, outline_language, package_root, refine_lang, test_convention,
-        test_dir,
+        Whole, is_generated, is_too_large, outline_language, package_root, read_whole, refine_lang,
+        test_convention, test_dir,
     };
 }
 pub mod lines {

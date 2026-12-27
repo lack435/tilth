@@ -151,6 +151,7 @@ impl BlastQuery {
             limits: None,
             defined_in: &names.iter().map(here).collect(),
             before: Some((&self.file, &self.before)),
+            held_in: None,
         };
         let limits = self.limits(sought, bloom, walk)?;
         let sought = Sought {

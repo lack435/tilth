@@ -1,5 +1,5 @@
 //! Structural call-site detection: every place a target symbol is called,
-//! found with one parallel walk, a bloom and byte pre-filter, and a
+//! found with one parallel walk, a byte and bloom pre-filter, and a
 //! tree-sitter pass over the files that survive.
 
 use std::borrow::Cow;
@@ -18,11 +18,13 @@ use crate::error::TilthError;
 use crate::lang::table::spec;
 use crate::lang::treesitter::{FUNCTION_KINDS, nodes};
 use crate::lang::{
-    detect_file_type, detect_file_type_with_content, is_test_file, outline_language,
+    Whole, detect_file_type, detect_file_type_with_content, is_test_file, outline_language,
+    read_whole,
 };
 use crate::lines::{LineRange, line_of, lines_of};
 use crate::parsed::Parsed;
 use crate::search::walk::{Walk, WalkConfig, read_each, rounds, walker};
+use crate::source::into_source;
 use crate::types::{FileType, Lang};
 
 /// A single caller match — a call site of a target symbol.
@@ -152,7 +154,7 @@ where
     let named = walk_until_spent(
         &tally,
         walk,
-        |_| {},
+        |_| true,
         bloom,
         |path, parsed, live| {
             let sites = call_sites(path, live, parsed);
@@ -293,11 +295,11 @@ where
 /// What `per_file` gives of each code file `walk` visits whose text holds a
 /// target of `tally`, in path order, each target looked for until it has its
 /// limit of call sites. A file is parsed once. `visit` is given every file the
-/// walk comes by.
+/// walk comes by, and says whether to read it.
 pub(super) fn walk_until_spent<T, F>(
     tally: &Tally,
     walk: Walk<'_>,
-    visit: impl Fn(&Path) + Sync,
+    visit: impl Fn(&Path) -> bool + Sync,
     bloom: &crate::bloom::BloomFilterCache,
     per_file: F,
 ) -> Result<Named<T>, TilthError>
@@ -306,8 +308,8 @@ where
     F: Fn(&Path, &Parsed, &HashSet<String>) -> Option<T> + Sync,
 {
     let read = |path: &Path, live: &HashSet<String>| {
-        visit(path);
-        read_naming(path, live, bloom, &per_file)
+        let is_wanted = visit(path);
+        is_wanted.then(|| read_naming(path, live, bloom, &per_file))?
     };
     if tally.limits.is_none() {
         let files = walker(walk)?
@@ -370,22 +372,20 @@ fn read_naming<T>(
     if !matches!(detect_file_type(path), FileType::Code(_)) {
         return None;
     }
-    if crate::lang::is_too_large(path, std::fs::metadata(path).ok()?.len()) {
+    let Whole::Read(bytes, _) = read_whole(path).ok()?? else {
         let any_of: Vec<&str> = words.iter().map(String::as_str).collect();
         return oversized_code_holding(path, &any_of).then_some(Scan::TooLarge);
-    }
+    };
 
-    let content = crate::source::read_source(path).ok().flatten()?;
-    if !bloom.contains_any(path, &content, words) {
+    // The bytes are searched first: most files hold none of the words, and to
+    // look for one costs far less than to list every name for the filter.
+    let mut sought = words.iter().map(String::as_bytes);
+    if !sought.any(|word| memchr::memmem::find(&bytes, word).is_some()) {
         return None;
     }
-
-    // Fast byte check via memchr::memmem (SIMD) — cheap second pass that
-    // eliminates bloom false positives before tree-sitter parses.
-    if !words
-        .iter()
-        .any(|word| memchr::memmem::find(content.as_bytes(), word.as_bytes()).is_some())
-    {
+    // The filter then leaves out what holds a word only inside longer names.
+    let content = into_source(bytes)?;
+    if !bloom.contains_any(path, &content, words) {
         return None;
     }
 

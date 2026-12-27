@@ -51,8 +51,9 @@ tree-sitter-toml-ng = "0.7"
 # The shared directory walker (ripgrep's ignore rules)
 ignore = { workspace = true }
 
-# Byte scanning (SIMD-accelerated)
+# Byte scanning (SIMD-accelerated), for one word and for any of many
 memchr = { workspace = true }
+aho-corasick = "1"
 
 # Concurrent cache
 dashmap = "6"

@@ -154,13 +154,16 @@ pub fn into_text(bytes: Vec<u8>) -> Option<String> {
 ///
 /// Returns the open's or the read's I/O error.
 pub fn read_source(path: &Path) -> io::Result<Option<String>> {
-    let Some(mut text) = into_text(read(path)?) else {
-        return Ok(None);
-    };
+    Ok(into_source(read(path)?))
+}
+
+/// The text of a file's `bytes`, as [`read_source`] gives it.
+pub(crate) fn into_source(bytes: Vec<u8>) -> Option<String> {
+    let mut text = into_text(bytes)?;
     if text.starts_with(BOM) {
         text.drain(..BOM.len());
     }
-    Ok(Some(text))
+    Some(text)
 }
 
 /// The bytes of the file at `path`, as [`std::fs::read`] gives them, but

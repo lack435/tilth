@@ -834,6 +834,7 @@ dependencies = [
 name = "tilth-core"
 version = "0.18.0-lack.2"
 dependencies = [
+ "aho-corasick",
  "dashmap",
  "fastbloom",
  "globset",
