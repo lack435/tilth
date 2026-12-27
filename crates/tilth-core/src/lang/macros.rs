@@ -43,7 +43,8 @@ const RETURNING: &str = "typedef";
 const VARIABLE: &str = "int";
 
 /// The macros of Unreal that declare a name: what for, and which argument it
-/// is. Each macro is longer than what stands for it.
+/// is. Each macro is longer than what stands for it. Code that defines one of
+/// these names itself is taken to mean the same by it.
 const NAMING: &[(&str, &str, usize)] = &[
     ("DECLARE_LOG_CATEGORY_EXTERN", VARIABLE, 0),
     ("DECLARE_LOG_CATEGORY_CLASS", VARIABLE, 0),
@@ -179,26 +180,6 @@ fn naming(word: &str) -> Option<(&'static str, usize)> {
     })
 }
 
-/// The macros of [`naming`] that `text` itself defines, and where: what they
-/// declare from there on is its own affair.
-fn defined_anew(text: &str) -> Vec<(&str, usize)> {
-    let mut found = Vec::new();
-    let mut scanner = Scanner { text, at: 0 };
-    loop {
-        let gap = scanner;
-        let Some(token) = scanner.next() else {
-            return found;
-        };
-        for Directive { word, rest, at } in gap.directives(token.start) {
-            let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-            let name = &rest[..end.unwrap_or(rest.len())];
-            if word == "define" && naming(name).is_some() {
-                found.push((name, at.start));
-            }
-        }
-    }
-}
-
 /// A part of a text that the grammar misreads.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Misread {
@@ -225,8 +206,6 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
     let mut looked = 0;
     // Where the head of a type ends of which all parts were found.
     let mut head_end = 0;
-    // The macros that declare a name in Unreal and that the text defines anew.
-    let mut own: Option<Vec<(&str, usize)>> = None;
     while let Some(token) = scanner.next() {
         let mut last = Some(token);
         scopes.pass(before, token);
@@ -264,11 +243,6 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
                 }
             } else if let Some((parts, end)) = naming(word)
                 .filter(|_| scopes.holds_declarations())
-                .filter(|_| {
-                    let own = own.get_or_insert_with(|| defined_anew(text));
-                    !own.iter()
-                        .any(|(name, at)| *name == word && *at < token.start)
-                })
                 .and_then(|(reads, nth)| scanner.named(before, token, reads, nth))
             {
                 found.extend(parts);
@@ -341,7 +315,6 @@ struct Token<'t> {
 /// A line for the preprocessor: `#define TILL 1`.
 struct Directive<'t> {
     word: &'t str,
-    rest: &'t str,
     at: Range<usize>,
 }
 
@@ -578,11 +551,9 @@ impl<'t> Scanner<'t> {
                     b'#' => {
                         self.skip_directive();
                         let line = self.text[start + 1..self.at].trim_start();
-                        let word = line.find(|c: char| !c.is_ascii_alphabetic());
-                        let (word, rest) = line.split_at(word.unwrap_or(line.len()));
+                        let end = line.find(|c: char| !c.is_ascii_alphabetic());
                         return Some(Directive {
-                            word,
-                            rest: rest.trim_start(),
+                            word: &line[..end.unwrap_or(line.len())],
                             at: start..self.at,
                         });
                     }
@@ -960,7 +931,7 @@ impl<'t> Scanner<'t> {
             let from = self.at;
             let token = self.next()?;
             let gap = Self { at: from, ..self };
-            for Directive { word, at, .. } in gap.directives(token.start) {
+            for Directive { word, at } in gap.directives(token.start) {
                 let is_shown = open.iter().all(Option::is_none);
                 match word {
                     "if" | "ifdef" | "ifndef" => {
@@ -1615,19 +1586,6 @@ mod tests {
             (
                 "DECLARE_DELEGATE_OneParam(\n\tFShut\n\t,\n\tint32\n);\nDECLARE_DELEGATE_RetVal(\n\tbool\n,\nFCount\n);\nint a;\n",
                 &["type FShut:2", "type FCount:9", "variable a:11"],
-            ),
-            // One that the text defines anew, and one that a comment does.
-            (
-                "/*\n#define DECLARE_DELEGATE(Name) int Name\n*/\nDECLARE_DELEGATE(FShut);\n",
-                &["type FShut:4"],
-            ),
-            (
-                "auto text = R\"(\n#define DECLARE_DELEGATE(Name) int Name\n)\";\nDECLARE_DELEGATE(FShut);\n",
-                &["variable text:1", "type FShut:4"],
-            ),
-            (
-                "#define DECLARE_DELEGATE(Name) int Name\nDECLARE_DELEGATE(shut);\nDECLARE_EVENT(Till, FOpened);\n",
-                &["macro DECLARE_DELEGATE:1", "type FOpened:3"],
             ),
             // No such macro, and one that is only used or defined.
             (
