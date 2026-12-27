@@ -16,8 +16,14 @@
    (Get-FileHash tools/cross-review/cross-review.exe).Hash -eq '8482851d742ae8e736d8344c9eccb63e9bea449aacc883f03cc2c61f2d1ca23a'
    ```
 
-3. Start Claude Code in the main checkout and approve the `cross-review` server.
-4. Ask Claude to run `cross_model_setup_profile`, and approve the Codex sign-in for the `tilth` profile.
+3. The reviewer compares a branch with `origin/HEAD`. Point it at `next`; once `next` has replaced `main`, undo it with `git remote set-head origin --auto`.
+
+   ```powershell
+   git remote set-head origin next
+   ```
+
+4. Start Claude Code in the main checkout and approve the `cross-review` server.
+5. Ask Claude to run `cross_model_setup_profile`, and approve the Codex sign-in for the `tilth` profile.
 
 Agent worktrees need no setup: the main checkout's server reviews them when given their path as `root`. They must be inside the checkout, as `.claude/worktrees/` is.
 
