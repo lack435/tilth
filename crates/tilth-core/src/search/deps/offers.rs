@@ -17,7 +17,8 @@ use crate::types::{Lang, OutlineEntry, OutlineKind};
 /// is searched for every name. Past this many, the file's types come first in a
 /// language that names another file's types without an import of the file;
 /// then the names other files import by name, the most imported first; then
-/// the longest, with the methods an interface only declares last. A short
+/// the longest, with the methods an interface only declares, and the variables
+/// of C and C++, last. A short
 /// name (`new`, `fmt`) is one other files define too, so its calls say least
 /// about this file.
 pub const MAX_EXPORTED_SYMBOLS: usize = 25;
@@ -28,8 +29,9 @@ pub(super) struct Offers<'a> {
     names: Vec<String>,
     /// Those whose calls say less of the file, the least telling last: an
     /// interface's methods, since a call by name may run any implementation;
-    /// what the file only declares; and what a class in a namespace holds.
-    weaker: [HashSet<&'a str>; 3],
+    /// what the file only declares; what a class in a namespace holds; and a
+    /// header's variables, as few are called: `LogTill`.
+    weaker: [HashSet<&'a str>; 4],
 }
 
 impl<'a> Offers<'a> {
@@ -47,12 +49,19 @@ impl<'a> Offers<'a> {
         let names = parsed.map_or_else(Vec::new, |parsed| {
             exported_names(entries, &prototypes, parsed.lang())
         });
+        let has_prototypes =
+            header.is_some_and(|header| spec(header.lang()).imports.prototypes.is_some());
         Self {
             names: names.into_iter().map(str::to_owned).collect(),
             weaker: [
                 declared_only(entries),
                 prototypes.into_iter().collect(),
                 held_by_members(entries),
+                if has_prototypes {
+                    variables(entries)
+                } else {
+                    HashSet::new()
+                },
             ],
         }
     }
@@ -159,6 +168,16 @@ fn declared_only(entries: &[OutlineEntry]) -> HashSet<&str> {
     let bodied: HashSet<&str> = bodied.iter().flat_map(|entry| entry.names()).collect();
     let declared = declared.iter().flat_map(|entry| entry.names());
     declared.filter(|name| !bodied.contains(name)).collect()
+}
+
+/// The names that only variables and fields of `entries` have.
+fn variables(entries: &[OutlineEntry]) -> HashSet<&str> {
+    let (variables, others): (Vec<_>, Vec<_>) = with_members(entries)
+        .into_iter()
+        .partition(|entry| matches!(entry.kind, OutlineKind::Variable | OutlineKind::Property));
+    let others: HashSet<&str> = others.into_iter().flat_map(OutlineEntry::names).collect();
+    let names = variables.into_iter().flat_map(OutlineEntry::names);
+    names.filter(|name| !others.contains(name)).collect()
 }
 
 /// The names that only what the members of `entries` hold has: a method of a

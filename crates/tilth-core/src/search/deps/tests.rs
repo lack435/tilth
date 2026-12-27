@@ -1040,6 +1040,27 @@ fn past_the_cap_the_members_of_a_nested_type_come_last() {
     );
 }
 
+/// Past the cap, a variable of a header takes no place from a function that
+/// the header only declares: calls are looked for.
+#[test]
+fn past_the_cap_the_variables_of_a_header_come_last() {
+    let mut target = String::from("int open();\n");
+    for i in 0..MAX_EXPORTED_SYMBOLS {
+        let _ = writeln!(
+            target,
+            "SHOP_API DECLARE_LOG_CATEGORY_EXTERN(LogTheTill{i:02}, Log, All);"
+        );
+    }
+    let files = [
+        ("till.h", target.as_str()),
+        ("app.cc", "int run() { return open(); }\n"),
+    ];
+    assert_eq!(
+        calls_of(&files, "till.h"),
+        owned(&[("app.cc", 1, "open", Link::ByName)])
+    );
+}
+
 /// The parse has one side of a merge conflict, and either may be kept.
 #[test]
 fn an_import_on_either_side_of_a_merge_conflict_ties() {
