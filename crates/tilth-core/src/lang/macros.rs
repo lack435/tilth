@@ -338,6 +338,23 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
     found
 }
 
+/// `text` with nothing but the classes of the fields that point to a member,
+/// each a statement at its own offset, which [`blank`] leaves out: `Till;`.
+/// `None` where `macros` holds none.
+pub(crate) fn member_classes(text: &str, macros: &[Misread]) -> Option<String> {
+    let ends = macros.iter().filter_map(|Misread { at, .. }| {
+        let class = text[at.clone()].trim_end().strip_suffix("::")?;
+        Some(at.start..at.start + class.len())
+    });
+    let mut out = String::new();
+    for class in ends {
+        out.extend(text[out.len()..class.start].bytes().map(spaced));
+        out.push_str(&text[class]);
+        out.push(';');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// `text` with what each of `macros` reads as, and spaces for the rest of it.
 /// Lines keep their ends, so that every byte after them keeps its offset, its
 /// row and its column.
@@ -347,13 +364,18 @@ pub(crate) fn blank(text: &str, macros: &[Misread]) -> String {
         out.push_str(&text[out.len()..at.start]);
         out.push_str(reads);
         let bytes = text[at.start + reads.len()..at.end].bytes();
-        out.extend(bytes.map(|b| match b {
-            b'\n' | b'\r' => char::from(b),
-            _ => ' ',
-        }));
+        out.extend(bytes.map(spaced));
     }
     out.push_str(&text[out.len()..]);
     out
+}
+
+/// What stands for byte `b` of what is left out: a space, or its line's end.
+fn spaced(b: u8) -> char {
+    match b {
+        b'\n' | b'\r' => char::from(b),
+        _ => ' ',
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -778,15 +800,19 @@ impl<'t> Scanner<'t> {
             // `int ::Till::*`: a space there ends the class.
             let mut name_end = if start.is_none() { back(at) } else { at };
             if bytes[..name_end].ends_with(b">") {
-                let mut depth = 0_usize;
+                // `Till<(1 < 2)>`: what parentheses hold is no bracket.
+                let (mut depth, mut parentheses) = (0_usize, 0_usize);
                 loop {
                     if name_end == earliest {
                         return None;
                     }
                     name_end -= 1;
                     match bytes[name_end] {
-                        b'>' => depth += 1,
-                        b'<' => depth -= 1,
+                        b')' => parentheses += 1,
+                        b'(' if parentheses == 0 => return None,
+                        b'(' => parentheses -= 1,
+                        b'>' if parentheses == 0 => depth += 1,
+                        b'<' if parentheses == 0 => depth -= 1,
                         b';' | b'{' | b'}' => return None,
                         _ => {}
                     }
@@ -1576,6 +1602,7 @@ mod tests {
             ";static inline extern A_API DECLARE_EVENT(a, b)",
             "a::*",
             "a<b::*>",
+            "struct A { int a<(b<c)>::* ",
             "class A\n#if A\n",
             "class A\n#if A\n: B\n#endif\n",
             "\n#if A\n",
@@ -1821,7 +1848,7 @@ mod tests {
     #[test]
     fn a_pointer_to_a_member_is_defined_and_its_class_is_not() {
         assert_defined(
-            "struct Row\n{\n\tint32 Till::* coin;\n\tfloat shop::Till::*rate = nullptr;\n\tint ::shop::Till<int, Box<int>>::* const box;\n\tvoid (Till::*shut)(int);\n\tint size;\n};\nint Till::* total;\nvoid (Till::*open)(int) = nullptr;\n",
+            "struct Row\n{\n\tint32 Till::* coin;\n\tfloat shop::Till::*rate = nullptr;\n\tint ::shop::Till<int, Box<(1 < 2)>>::* const box;\n\tvoid (Till::*shut)(int);\n\tint size;\n};\nint Till::* total;\nvoid (Till::*open)(int) = nullptr;\n",
             &[
                 "struct Row:1",
                 "field coin:3",

@@ -709,6 +709,7 @@ fn words<'t>(parsed: &'t Parsed, names: &Names) -> HashMap<&'t str, Vec<Word<'t>
     let mut found = Vec::new();
     let mut variables = HashSet::new();
     let mut nodes = vec![(parsed.root(), None, None)];
+    nodes.extend(parsed.member_classes().map(|root| (root, None, None)));
     while let Some((node, parent, function)) = nodes.pop() {
         let is_function = FUNCTION_KINDS.contains(&node.kind());
         let function = function.or_else(|| is_function.then(|| node.id()));
@@ -1113,6 +1114,9 @@ mod tests {
         for text in [
             "int Till::* a;",
             "struct Box { void run(int Till::* a); };",
+            "struct Box { int Till::* a; };",
+            "struct Box { int b; void (Till::*a)(int); };",
+            "struct Box { int Lid<Till>::* a; };",
             "void run() { int Till::* a = nullptr; }",
         ] {
             let main = format!("#include \"shop.hpp\"\n{text}\n");
