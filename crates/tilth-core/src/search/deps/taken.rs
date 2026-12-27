@@ -1086,22 +1086,23 @@ mod tests {
         );
     }
 
-    /// The types a delegate of Unreal is called with, and the one it returns.
+    /// The types a delegate of Unreal is called with, and the one it returns. A
+    /// dynamic one also names each parameter.
     #[test]
     fn cpp_names_are_also_those_in_a_macro_that_declares_a_name() {
         let files = [
             (
                 "main.hpp",
-                "#include \"shop.hpp\"\n\nDECLARE_DELEGATE_TwoParams(FShut, const FTill&, ESide);\nDECLARE_DELEGATE_RetVal_OneParam(TArray<FCoin>, FCount, class FLid*);\n",
+                "#include \"shop.hpp\"\n\nDECLARE_DELEGATE_TwoParams(FShut, const FTill&, ESide);\nDECLARE_DELEGATE_RetVal_OneParam(TArray<FCoin>, FCount, class FLid*);\nDECLARE_DYNAMIC_DELEGATE_TwoParams(FMoved, FFrom, FOther, const FTo&, FOther);\n",
             ),
             (
                 "shop.hpp",
-                "struct FTill {};\nenum class ESide { L };\nstruct FCoin {};\nclass FLid {};\nclass FOther {};\n",
+                "struct FTill {};\nenum class ESide { L };\nstruct FCoin {};\nclass FLid {};\nclass FOther {};\nstruct FFrom {};\nstruct FTo {};\n",
             ),
         ];
         assert_eq!(
             takes("main.hpp", &files),
-            ["shop.hpp: ESide FCoin FLid FTill"]
+            ["shop.hpp: ESide FCoin FFrom FLid FTill FTo"]
         );
     }
 

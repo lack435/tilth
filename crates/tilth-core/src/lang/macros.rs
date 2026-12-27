@@ -179,16 +179,33 @@ fn naming(word: &str) -> Option<(&'static str, usize)> {
     })
 }
 
-/// The macros of [`naming`] that `text` itself defines: what they declare is
-/// its own affair.
-fn defined_anew(text: &str) -> Vec<&str> {
-    let defined = text.lines().filter_map(|line| {
-        let line = line.trim_start().strip_prefix('#')?;
-        let line = line.trim_start().strip_prefix("define")?.trim_start();
-        let end = line.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        Some(&line[..end.unwrap_or(line.len())])
-    });
-    defined.filter(|word| naming(word).is_some()).collect()
+/// The macros of [`naming`] that `text` itself defines, and where: what they
+/// declare from there on is its own affair.
+fn defined_anew(text: &str) -> Vec<(&str, usize)> {
+    let mut found = Vec::new();
+    let mut scanner = Scanner { text, at: 0 };
+    while let Some(b) = scanner.byte(0) {
+        let start = scanner.at;
+        match b {
+            b'/' if scanner.skip_comment() => {}
+            b'"' | b'\'' => scanner.skip_quoted(b),
+            b'#' => {
+                scanner.skip_directive();
+                let line = text[start + 1..scanner.at].trim_start();
+                let Some(line) = line.strip_prefix("define") else {
+                    continue;
+                };
+                let line = line.trim_start();
+                let end = line.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                let word = &line[..end.unwrap_or(line.len())];
+                if naming(word).is_some() {
+                    found.push((word, start));
+                }
+            }
+            _ => scanner.at += 1,
+        }
+    }
+    found
 }
 
 /// A part of a text that the grammar misreads.
@@ -218,7 +235,7 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
     // Where the head of a type ends of which all parts were found.
     let mut head_end = 0;
     // The macros that declare a name in Unreal and that the text defines anew.
-    let mut own: Option<Vec<&str>> = None;
+    let mut own: Option<Vec<(&str, usize)>> = None;
     while let Some(token) = scanner.next() {
         let mut last = Some(token);
         scopes.pass(before, token);
@@ -229,7 +246,16 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
         if let Kind::Word(word) = token.kind {
             if TYPE_WORDS.contains(&word) {
                 let macros = scanner.head_macros(word);
-                if let Some((conditionals, end)) = scanner.head_conditionals() {
+                // `auto run() -> struct Till requires A<T> {`
+                let is_returned = before.is_some_and(|before| {
+                    before.kind == Kind::Sign(b'>') && text[..before.start].ends_with('-')
+                });
+                let conditionals = if is_returned {
+                    None
+                } else {
+                    scanner.head_conditionals()
+                };
+                if let Some((conditionals, end)) = conditionals {
                     // A side left out goes whole, with its macros.
                     let mut head = macros.unwrap_or_default();
                     head.retain(|at| {
@@ -248,8 +274,9 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
             } else if let Some((parts, end)) = naming(word)
                 .filter(|_| scopes.holds_declarations())
                 .filter(|_| {
-                    !own.get_or_insert_with(|| defined_anew(text))
-                        .contains(&word)
+                    let own = own.get_or_insert_with(|| defined_anew(text));
+                    !own.iter()
+                        .any(|(name, at)| *name == word && *at < token.start)
                 })
                 .and_then(|(reads, nth)| scanner.named(before, token, reads, nth))
             {
@@ -648,6 +675,10 @@ impl<'t> Scanner<'t> {
         // The preprocessor parts `TMap<int, int>` at its comma too.
         let (mut name, mut words) = (None, 0_usize);
         let (mut comma_before, mut comma_after) = (None, None);
+        // A dynamic one is called with a type, a name, a type, a name: no comma
+        // stands between the two in a declaration.
+        let is_dynamic = self.text[token.start..token.end].contains("_DYNAMIC_");
+        let mut commas_within = Vec::new();
         let (mut depth, mut argument) = (0_usize, 0_usize);
         loop {
             let token = self.next()?;
@@ -659,6 +690,8 @@ impl<'t> Scanner<'t> {
                         comma_before = Some(token);
                     } else if argument == nth + 1 {
                         comma_after = Some(token);
+                    } else if is_dynamic && argument > nth && (argument - nth).is_multiple_of(2) {
+                        commas_within.push(Misread::blank(token.start..token.end));
                     }
                     continue;
                 }
@@ -699,6 +732,7 @@ impl<'t> Scanner<'t> {
                     at: comma.start..comma.end,
                     reads: "(",
                 });
+                parts.extend(commas_within);
             }
             _ if is_ended => parts.push(Misread::blank(name.end..end)),
             _ => {
@@ -1529,8 +1563,12 @@ mod tests {
     /// Both sides of a conditional stay where the brace is that of a function.
     #[test]
     fn a_conditional_in_the_head_of_a_function_stays() {
-        let text = "struct Till\n#if A\n*\n#else\n&\n#endif\nrun()\n{\n}\n";
-        assert_eq!(misread(text), []);
+        for text in [
+            "struct Till\n#if A\n*\n#else\n&\n#endif\nrun()\n{\n}\n",
+            "auto run(T a) -> struct Till\n#if A\nrequires B<T>\n#else\nrequires C<T>\n#endif\n{\n}\n",
+        ] {
+            assert_eq!(misread(text), [], "{text:?}");
+        }
     }
 
     #[test]
@@ -1565,7 +1603,11 @@ mod tests {
                 "DECLARE_DELEGATE_OneParam(\n\tFShut\n\t,\n\tint32\n);\nDECLARE_DELEGATE_RetVal(\n\tbool\n,\nFCount\n);\nint a;\n",
                 &["type FShut:2", "type FCount:9", "variable a:11"],
             ),
-            // One that the text defines anew.
+            // One that the text defines anew, and one that a comment does.
+            (
+                "/*\n#define DECLARE_DELEGATE(Name) int Name\n*/\nDECLARE_DELEGATE(FShut);\n",
+                &["type FShut:4"],
+            ),
             (
                 "#define DECLARE_DELEGATE(Name) int Name\nDECLARE_DELEGATE(shut);\nDECLARE_EVENT(Till, FOpened);\n",
                 &["macro DECLARE_DELEGATE:1", "type FOpened:3"],
