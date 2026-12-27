@@ -35,8 +35,9 @@ def main():
     try:
         payload = json.load(sys.stdin)
         head, description = request(payload)
-        # From origin, not from `gh repo view`: in a fork that can answer with the upstream.
-        origin = run("git", "remote", "get-url", "origin", cwd=payload["repo_root"])
+        # Where the branch is pushed. `gh repo view` can answer with a fork's upstream, and origin's
+        # fetch URL can differ from its push URL.
+        origin = run("git", "remote", "get-url", "--push", "origin", cwd=payload["repo_root"])
         match = re.search(r"github\.com[/:]([^/]+/[^/]+?)(?:\.git)?/?$", origin)
         if not match:
             raise ValueError(f"origin is not on github.com: {origin}")
