@@ -361,6 +361,18 @@ fn foreign_code_does_not_name_the_language() {
     assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Python, 3)));
 }
 
+/// One folder of many files used up the cap before those beside it counted.
+#[test]
+fn a_huge_folder_leaves_room_for_those_beside_it() {
+    let mut files: Vec<String> = (0..500).map(|n| format!("Assets/s{n}.py")).collect();
+    for module in 0..4 {
+        files.extend((0..20).map(|n| format!("Source{module}/f{n}.cpp")));
+    }
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let tmp = tree_of_files(&files);
+    assert_eq!(primary_of(tmp.path(), 120), Some((Lang::Cpp, 80)));
+}
+
 /// Two languages with as many of the project's own files each were told apart
 /// by the files of third parties.
 #[test]

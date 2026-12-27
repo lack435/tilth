@@ -211,13 +211,11 @@ fn visit(
             return WalkEnd::Finished;
         }
         let paths: Vec<&Path> = round.iter().map(|&at| &*tree.folders[at].path).collect();
-        let listed = lister.list(&paths, deadline);
+        let mut listed = lister.list(&paths, deadline);
+        let is_cut = share_out(&mut listed.entries, cap - seen);
         for (at, entries) in round.into_iter().zip(listed.entries) {
             let is_own = tree.folders[at].is_own;
             for entry in entries {
-                if seen == cap {
-                    return WalkEnd::Cap;
-                }
                 seen += 1;
                 tree.count(at);
                 if entry.is_dir {
@@ -229,10 +227,32 @@ fn visit(
                 }
             }
         }
+        if is_cut {
+            return WalkEnd::Cap;
+        }
         if !listed.is_whole {
             return WalkEnd::Deadline;
         }
     }
+}
+
+/// Cuts the entries of a round's folders to `left` in all, and says whether it
+/// had to. Each folder has an equal share, and what a small one does not use
+/// goes to the larger ones, so one of thousands of files leaves room for the
+/// rest.
+fn share_out(folders: &mut [Vec<Entry>], mut left: usize) -> bool {
+    let is_over = folders.iter().map(Vec::len).sum::<usize>() > left;
+    if is_over {
+        let mut by_size: Vec<&mut Vec<Entry>> = folders.iter_mut().collect();
+        by_size.sort_by_key(|entries| entries.len());
+        let mut waiting = by_size.len();
+        for entries in by_size {
+            entries.truncate(left / waiting);
+            left -= entries.len();
+            waiting -= 1;
+        }
+    }
+    is_over
 }
 
 /// Whether the file at `path` tells Unreal how to build a module or a program:
