@@ -778,8 +778,9 @@ impl<'t> Scanner<'t> {
     }
 
     /// Where the class of a pointer to a member starts, if `token` is the `*`
-    /// of one with a name: `shop::Till<int>::* coin`. One with a comment or a
-    /// quote in it is left as it is, as no look back can tell where it starts.
+    /// of one with a name: `shop::Till<int>::* coin`. One with a comment, a
+    /// quote or a line's end in it is left as it is, as no look back can tell
+    /// where it starts.
     fn member_class(mut self, before: Option<Token>, token: Token) -> Option<usize> {
         let before = before.filter(|before| before.kind == Kind::Sign(b':'))?;
         if token.kind != Kind::Sign(b'*') || !matches!(self.next()?.kind, Kind::Word(_)) {
@@ -838,8 +839,13 @@ impl<'t> Scanner<'t> {
             start = Some(name);
             at = back(name);
         }
-        // Behind a comment the class can go on: `shop /* a */ ::Till::*`.
-        let is_whole = |start: &usize| !bytes[..back(*start)].ends_with(b"*/");
+        // Behind a comment the class can go on: `shop /* a */ ::Till::*`. One
+        // to the end of a line stands on a line above.
+        let is_whole = |start: &usize| {
+            let front = back(*start);
+            let is_on_one_line = !self.text[front..token.start].contains('\n');
+            is_on_one_line && !bytes[..front].ends_with(b"*/")
+        };
         start
             .filter(|start| *start > earliest || earliest == 0)
             .filter(is_whole)
@@ -1877,6 +1883,8 @@ mod tests {
             "struct Box { int Till:: /* a */ * b; };",
             "struct Box { int shop /* a */ ::Till::* b; };",
             "struct Box { int shop:: /* a */ Till::* b; };",
+            "struct Box { int shop:: // a\nTill::* b; };",
+            "struct Box { int shop // a\n::Till::* b; };",
             "struct Box { int Till</* < */ int>::* a; };",
             "struct Box { int Till<'<'>::* a; };",
             "struct Box { void run(int Till::* a, int (Till::*b)(int)); };",
