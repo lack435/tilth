@@ -55,6 +55,8 @@ pub(super) enum Side {
     Index,
     /// The file in the working tree.
     WorkingTree,
+    /// The revision a Perforce workspace has, which `perforce` reads.
+    Workspace,
     /// A file named outside git (`a`/`b` file-to-file diffs).
     File(PathBuf),
     /// No content to read (a patch file names no revisions).
@@ -62,11 +64,13 @@ pub(super) enum Side {
 }
 
 impl Side {
-    /// How git is asked for the file at `path` here, where git holds it.
+    /// How git is asked for the file at `path` here, where git holds it, or
+    /// what a Perforce workspace's is known by.
     fn spec(&self, path: &Path) -> Option<String> {
         match self {
             Self::Rev(rev) => Some(in_revision(rev, path)),
             Self::Index => Some(in_revision("", path)),
+            Self::Workspace => Some(in_revision("#have", path)),
             Self::WorkingTree | Self::File(_) | Self::Unavailable => None,
         }
     }
@@ -242,8 +246,8 @@ pub(super) fn source_label(source: &Source) -> String {
 pub(super) struct Texts<'a> {
     pub sides: &'a Sides,
     repo: &'a Path,
-    /// Those git has given so far, by [`Side::spec`].
-    from_git: HashMap<String, String>,
+    /// Those git or Perforce has given so far, by [`Side::spec`].
+    given: HashMap<String, String>,
 }
 
 impl<'a> Texts<'a> {
@@ -252,7 +256,17 @@ impl<'a> Texts<'a> {
         Self {
             sides,
             repo,
-            from_git: HashMap::new(),
+            given: HashMap::new(),
+        }
+    }
+
+    /// Has the old text of one file, by its path, and reads the new one when
+    /// it is asked for.
+    pub fn with_old(sides: &'a Sides, repo: &'a Path, old: Option<(&Path, String)>) -> Self {
+        let given = old.and_then(|(path, text)| Some((sides.old.spec(path)?, text)));
+        Self {
+            given: given.into_iter().collect(),
+            ..Self::new(sides, repo)
         }
     }
 
@@ -266,7 +280,7 @@ impl<'a> Texts<'a> {
             old.into_iter().chain(new)
         });
         Self {
-            from_git: git::texts(repo, specs).unwrap_or_default(),
+            given: git::texts(repo, specs).unwrap_or_default(),
             ..Self::new(sides, repo)
         }
     }
@@ -284,7 +298,7 @@ impl<'a> Texts<'a> {
     }
 
     fn read(&self, side: &Side, path: &Path) -> Result<Cow<'_, str>, Unread> {
-        let given = side.spec(path).and_then(|spec| self.from_git.get(&spec));
+        let given = side.spec(path).and_then(|spec| self.given.get(&spec));
         given.map_or_else(
             || read_side(side, path, self.repo).map(Cow::Owned),
             |text| Ok(Cow::Borrowed(text.as_str())),
@@ -295,7 +309,7 @@ impl<'a> Texts<'a> {
 /// Read the file the patch names `path` from one side of a diff. Git runs
 /// in `repo` and names a file from there: from the repository top, or for
 /// a file pair from the side's own root.
-fn read_side(side: &Side, path: &Path, repo: &Path) -> Result<String, Unread> {
+pub(super) fn read_side(side: &Side, path: &Path, repo: &Path) -> Result<String, Unread> {
     // With its byte-order mark, as git gives the other side: a mark that only
     // one side keeps would be a change.
     let read = |file: &Path| {
@@ -311,6 +325,9 @@ fn read_side(side: &Side, path: &Path, repo: &Path) -> Result<String, Unread> {
         Side::Rev(rev) => Ok(git_show(&in_revision(rev, path), repo)?),
         Side::Index => Ok(git_show(&in_revision("", path), repo)?),
         Side::WorkingTree => read(path),
+        Side::Workspace => Err(Unread::NoRevision {
+            path: path.to_path_buf(),
+        }),
         Side::File(root) => read(&file_under(root, path).ok_or_else(|| Unread::Outside {
             path: path.to_path_buf(),
             root: root.clone(),
@@ -371,7 +388,7 @@ mod tests {
             let sides = resolve_sides(&source, dir.path()).unwrap();
             let raw = run_git_diff(&source, &sides, dir.path()).unwrap();
             let texts = Texts::of(&parse_unified_diff(&raw), &sides, dir.path());
-            let mut given: Vec<&str> = texts.from_git.keys().map(String::as_str).collect();
+            let mut given: Vec<&str> = texts.given.keys().map(String::as_str).collect();
             let mut expected = expected.to_vec();
             given.sort_unstable();
             expected.sort_unstable();

@@ -275,7 +275,7 @@ fn diff_definition() -> Value {
     serde_json::json!({
         "name": "tilth_diff",
         "annotations": { "readOnlyHint": true },
-        "description": "Structural diff showing function-level changes. Replaces git diff. Call with no args for uncommitted changes overview.",
+        "description": "Structural diff showing function-level changes. Replaces git diff and p4 diff. Call with no args for uncommitted changes overview.",
         "inputSchema": {
             "type": "object",
             "properties": {

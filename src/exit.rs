@@ -22,7 +22,9 @@ impl Exit {
     #[must_use]
     pub const fn meaning(self) -> &'static str {
         match self {
-            Self::Failed => "it failed on the way: git, the system, the output or the MCP server",
+            Self::Failed => {
+                "it failed on the way: git, Perforce, the system, the output or the MCP server"
+            }
             Self::Missing => {
                 "something it names is not there: a file, a folder, a symbol, a definition, \
                  a heading or lines of a file, a revision"

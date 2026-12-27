@@ -12,6 +12,7 @@ pub(crate) mod matching;
 mod moves;
 mod overlay;
 pub(crate) mod parse;
+mod perforce;
 mod scope;
 mod sides;
 pub(crate) mod symbols;
@@ -33,11 +34,12 @@ use self::log::log;
 use self::moves::cross_file_matching;
 use self::overlay::patch_overlays;
 use self::parse::FileStatus;
-use self::scope::{ScopeSpec, View, checkout, function};
+use self::scope::{Repository, ScopeSpec, View, function, repository};
 pub use self::sides::Source;
 use self::sides::{Side, expand_parent_shorthand, resolve_sides, run_git_diff, source_label};
 use self::warnings::{Warning, compute_blast, signature_warnings};
 pub use crate::fit::DEFAULT_BUDGET;
+use crate::p4::Workspace;
 
 /// One question to [`diff`], as both doors ask it.
 #[derive(Debug)]
@@ -195,6 +197,28 @@ fn changes(source: &Source, repo: &Path, scope: Option<&ScopeSpec>) -> Result<Ch
     })
 }
 
+/// The files opened in `workspace` that `scope` names, with moves matched
+/// across them. A file on disk that is not opened is not looked for: Perforce
+/// finds one only by comparing the whole tree with the server.
+fn opened(
+    source: &Source,
+    workspace: &Workspace,
+    scope: Option<&ScopeSpec>,
+) -> Result<Changes, DiffError> {
+    if *source != Source::Uncommitted {
+        let asked = source_label(source);
+        return Err(DiffError::GitOnly { asked });
+    }
+    let named = |path: &Path, old: Option<&Path>| {
+        scope.is_none_or(|spec| spec.hit_path(path, old).is_some())
+    };
+    Ok(Changes {
+        files: cross_file_matching(perforce::opened(workspace, named)?),
+        untracked_left_out: 0,
+        new_side: Side::WorkingTree,
+    })
+}
+
 /// Answer `request` and print the answer.
 pub fn diff(request: &Request) -> Result<String, DiffError> {
     answer(request).map(|answer| format::print(&answer, request.budget))
@@ -203,8 +227,8 @@ pub fn diff(request: &Request) -> Result<String, DiffError> {
 /// Answer `request`: parse → overlay → answer, or a log of commits. Every
 /// read of git, the disk and the clock happens here, none in the printer.
 ///
-/// `base` picks the repository every git command and working-tree read
-/// runs in, a file pair or patch diff runs git there too, and a relative
+/// `base` picks the repository, git's or a Perforce workspace, every command
+/// and working-tree read runs in, a file pair or patch diff runs git there too, and a relative
 /// `scope` resolves against it. A `scope` outside that repository diffs the
 /// repository it lies in.
 ///
@@ -227,24 +251,41 @@ pub(crate) fn answer(request: &Request) -> Result<Answer, DiffError> {
         Ask::Log { range, scope, now } => return log(range, base, scope.as_deref(), *now),
     };
     // Git prints paths from the top of the repository, so every git command
-    // and working-tree read runs there, even from a subdirectory.
-    let (callers_root, toplevel) = match from {
+    // and working-tree read runs there, even from a subdirectory. Paths in a
+    // Perforce workspace start at its root.
+    let (callers_root, found) = match from {
         Source::Files(..) | Source::Patch(_) => (Ok(base.clone()), None),
         _ => {
-            let (callers_root, top) = checkout(base, scope)?;
-            (callers_root, Some(top))
+            let (callers_root, found) = repository(base, scope)?;
+            (callers_root, Some(found))
         }
     };
-    let repo = toplevel.as_deref().unwrap_or(base);
-    let scope = scope.map(|s| ScopeSpec::new(s, base, toplevel.as_deref()));
+    let toplevel = found.as_ref().map(Repository::top);
+    let repo = toplevel.unwrap_or(base);
+    let scope = scope.map(|s| ScopeSpec::new(s, base, toplevel));
 
     let Changes {
         mut files,
         untracked_left_out,
         new_side,
-    } = changes(from, repo, scope.as_ref())?;
+    } = match &found {
+        Some(Repository::Perforce(workspace)) => opened(from, workspace, scope.as_ref())?,
+        _ => changes(from, repo, scope.as_ref())?,
+    };
+    // Another client than the one meant may have been found, so it is named.
+    let client = match &found {
+        Some(Repository::Perforce(workspace)) => Some(&workspace.client),
+        _ => None,
+    };
+    let nothing = |scope: Option<String>| {
+        Answer::Nothing(match (client.cloned(), scope) {
+            (Some(client), scope) => Nothing::Opened { client, scope },
+            (None, Some(scope)) => Nothing::InScope(scope),
+            (None, None) => Nothing::Changes,
+        })
+    };
     if files.is_empty() && scope.is_none() {
-        return Ok(Answer::Nothing(Nothing::Changes));
+        return Ok(nothing(None));
     }
 
     // Moves were matched across every file first, so a symbol moved in from
@@ -252,7 +293,7 @@ pub(crate) fn answer(request: &Request) -> Result<Answer, DiffError> {
     let mut view = View::Overview;
     if let Some(spec) = &scope {
         let Some(selected) = spec.select(files)? else {
-            return Ok(Answer::Nothing(Nothing::InScope(spec.raw.clone())));
+            return Ok(nothing(Some(spec.raw.clone())));
         };
         (view, files) = selected;
     }
@@ -281,7 +322,7 @@ pub(crate) fn answer(request: &Request) -> Result<Answer, DiffError> {
     if new_side == Side::WorkingTree {
         for file in files
             .iter_mut()
-            .filter(|f| f.status != FileStatus::Untracked)
+            .filter(|f| f.status != FileStatus::Untracked && !f.is_binary)
         {
             file.conflicts = detect_conflicts(&file.path, repo);
         }
@@ -290,7 +331,10 @@ pub(crate) fn answer(request: &Request) -> Result<Answer, DiffError> {
     // Only an overview shows more than one file.
     Ok(match view {
         View::Overview => Answer::Overview {
-            label: source_label(from),
+            label: client.map_or_else(
+                || source_label(from),
+                |client| format!("uncommitted (p4 client {client})"),
+            ),
             expanded: expanded(&files, expand),
             files,
             warnings,

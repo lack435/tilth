@@ -13,15 +13,15 @@
 //! come from what was asked and how git exited.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Instant;
 
 use thiserror::Error;
 
 use crate::exit::Exit;
+use crate::process;
 
 /// Settings pinned on every command, most to git's own default, so the
 /// reader's config never changes an answer: which lines a patch holds, which
@@ -45,9 +45,6 @@ const PINNED: [&str; 14] = [
     "log.showSignature=false",
     "i18n.logOutputEncoding=UTF-8",
 ];
-
-/// How often a command with a deadline checks whether git has exited.
-const POLL: Duration = Duration::from_millis(5);
 
 /// One git command, built up and then run.
 #[derive(Debug)]
@@ -132,7 +129,7 @@ impl<'a> Git<'a> {
 
     /// Run git and return what it printed on stdout.
     pub(crate) fn run(&self) -> Result<String, GitError> {
-        self.run_for_bytes().map(|printed| as_text(&printed))
+        self.run_for_bytes().map(|printed| process::text(&printed))
     }
 
     fn run_for_bytes(&self) -> Result<Vec<u8>, GitError> {
@@ -147,25 +144,15 @@ impl<'a> Git<'a> {
             return Err(GitError::TimedOut { command });
         }
         let io = |source| GitError::Io { command, source };
-        let mut child = self.to_command().spawn().map_err(io)?;
-        if let Some((pipe, input)) = child.stdin.take().zip(self.input.clone())
-            && let Err(source) = feed(pipe, input)
-        {
-            stop(&mut child);
-            return Err(io(source));
-        }
-        let output = match self.deadline {
-            None => child.wait_with_output().map_err(io)?,
-            Some(deadline) => wait_until(child, deadline)
-                .map_err(io)?
-                .ok_or(GitError::TimedOut { command })?,
-        };
+        let output = process::run(self.to_command(), self.input.clone(), self.deadline)
+            .map_err(io)?
+            .ok_or(GitError::TimedOut { command })?;
         if !(output.status.success() || output.status.code() == self.also_success) {
             let mut ranges = self.ranges.iter();
             let refused = ranges.find_map(|range| refused_range(self.dir, range));
             return Err(refused.unwrap_or_else(|| GitError::Failed {
                 command,
-                stderr: as_text(&output.stderr).trim().to_string(),
+                stderr: process::text(&output.stderr).trim().to_string(),
             }));
         }
         Ok(output.stdout)
@@ -195,102 +182,8 @@ impl<'a> Git<'a> {
         if !self.paths.is_empty() {
             cmd.arg("--").args(&self.paths);
         }
-        let has_input = self.input.is_some();
-        cmd.stdin(if has_input {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
         cmd
     }
-}
-
-/// Wait for `child` until `deadline`, and return what it printed. `None`
-/// when it was still running and has been stopped.
-///
-/// Its output is read while it runs. A pipe holds only 64 KiB, and git waits
-/// on a full pipe, so a git that printed more would otherwise never exit
-/// before the deadline (#356).
-fn wait_until(mut child: Child, deadline: Instant) -> io::Result<Option<Output>> {
-    let readers = child
-        .stdout
-        .take()
-        .map(drain)
-        .transpose()
-        .and_then(|stdout| {
-            let stderr = child.stderr.take().map(drain).transpose()?;
-            Ok((stdout, stderr))
-        });
-    let (stdout, stderr) = match readers {
-        Ok(readers) => readers,
-        Err(e) => {
-            stop(&mut child);
-            return Err(e);
-        }
-    };
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(Output {
-                status,
-                stdout: drained(stdout)?,
-                stderr: drained(stderr)?,
-            }));
-        }
-        if Instant::now() >= deadline {
-            // The readers are not joined: each ends when its pipe closes,
-            // and a process git started may hold a pipe open past the
-            // deadline.
-            stop(&mut child);
-            return Ok(None);
-        }
-        thread::sleep(POLL);
-    }
-}
-
-/// Kill `child` and reap it. Kill fails only if it exited in the meantime,
-/// and the wait then just reaps it, so neither result changes the outcome.
-fn stop(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Starts a thread that writes `input` to `pipe` and closes it. Git may print
-/// before it has read it all, and wait for a reader, so nothing waits for the
-/// thread. Git may also end first, and how it exits then says why.
-fn feed(mut pipe: ChildStdin, input: String) -> io::Result<()> {
-    let write = move || drop(pipe.write_all(input.as_bytes()));
-    thread::Builder::new().spawn(write).map(drop)
-}
-
-/// A thread that reads `pipe` to its end.
-fn drain(mut pipe: impl Read + Send + 'static) -> io::Result<JoinHandle<io::Result<Vec<u8>>>> {
-    thread::Builder::new().spawn(move || {
-        let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes).map(|_| bytes)
-    })
-}
-
-/// What a [`drain`] thread read, once its pipe has closed.
-fn drained(reader: Option<JoinHandle<io::Result<Vec<u8>>>>) -> io::Result<Vec<u8>> {
-    reader.map_or_else(
-        || Ok(Vec::new()),
-        |reader| {
-            reader
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        },
-    )
-}
-
-/// Text as git printed it.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "by design: git prints text, which every caller parses as it was printed"
-)]
-fn as_text(printed: &[u8]) -> String {
-    String::from_utf8_lossy(printed).into_owned()
 }
 
 /// The text of each file that one of `specs` names, as `<rev>:<path>` or, in
@@ -335,7 +228,7 @@ fn next_text(printed: &mut &[u8]) -> io::Result<Option<String>> {
     let mut object = vec![0; size];
     printed.read_exact(&mut object)?;
     printed.read_exact(&mut [0])?;
-    Ok((kind == "blob").then(|| as_text(&object)))
+    Ok((kind == "blob").then(|| process::text(&object)))
 }
 
 /// What is wrong with `range`, where a command failed on it: an end that
@@ -474,6 +367,8 @@ impl GitError {
     reason = "by design: tests read the files they check, and fixtures run git themselves so the runner is not testing itself"
 )]
 pub(crate) mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// tilth only reads a repository, so git must never take the index lock

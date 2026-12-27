@@ -218,6 +218,10 @@ fn run_at_home<S: AsRef<OsStr>>(
         .current_dir(cwd)
         .env("HOME", home)
         .env("USERPROFILE", home)
+        // A diff outside git asks p4 where there is one. It finds no server
+        // here, whatever this machine is set up for.
+        .env("P4PORT", "127.0.0.1:1")
+        .env("P4CONFIG", "tilth-test-no-such-file")
         .stdin(Stdio::null())
         .output()
         .expect("run tilth");

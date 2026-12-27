@@ -22,6 +22,8 @@ pub mod install;
 pub(crate) mod list;
 pub mod mcp;
 pub mod overview;
+pub(crate) mod p4;
+pub(crate) mod process;
 pub(crate) mod read;
 pub mod scope;
 pub(crate) mod search;
