@@ -11,7 +11,7 @@ use tilth_core::LineRange;
 
 use super::answer::{Answer, CommitSummary, Function, Nothing};
 use super::change::{
-    ChangeType, Edit, FileOverlay, MatchConfidence, OtherEnd, SymbolChange, qualified,
+    ChangeType, Edit, FileOverlay, MarkChange, MatchConfidence, OtherEnd, SymbolChange, qualified,
 };
 use super::fit::{Doc, Item, Part, Section};
 use super::gaps::{Gap, ViewLine};
@@ -226,6 +226,10 @@ fn what_happened(file: &FileOverlay) -> String {
     let mode = file
         .mode
         .map(|mode| format!("mode {:o}→{:o}", mode.old, mode.new));
+    let mark = file.mark.map(|mark| match mark {
+        MarkChange::Added => "byte-order mark added".to_string(),
+        MarkChange::Removed => "byte-order mark removed".to_string(),
+    });
     let unread = file
         .read_error
         .as_ref()
@@ -236,6 +240,7 @@ fn what_happened(file: &FileOverlay) -> String {
         file.is_generated.then(|| "generated".to_string()),
         status,
         mode,
+        mark,
         unread,
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")

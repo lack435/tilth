@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use ignore::DirEntry;
 use tree_sitter::Node;
 
 use super::bound::Names;
@@ -14,7 +15,6 @@ use super::taken::things_named;
 use super::{Call, Dependent, ImportLine, Link};
 use crate::bloom::BloomFilterCache;
 use crate::canonical;
-use crate::error::TilthError;
 use crate::imports::written_out;
 use crate::lang::definitions::Thing;
 use crate::lang::import_rules::{Binding, Members};
@@ -22,7 +22,7 @@ use crate::lang::table::spec;
 use crate::lang::{is_test_file, manifest_root};
 use crate::manifests::Manifests;
 use crate::parsed::Parsed;
-use crate::search::callers::{CallerMatch, call_sites_at, walk_naming};
+use crate::search::callers::{CallerMatch, call_sites_at, read_all_naming};
 use crate::search::form::{Form, first_name};
 use crate::search::scope::receiver;
 use crate::search::walk::Walk;
@@ -357,20 +357,21 @@ impl Dependent {
     }
 }
 
-/// The files `walk` finds that use one of the names of `target`, by path. A
-/// file it does not read for its size is added to `skipped_large` when its
-/// text holds one.
+/// Those of `files`, which `walk` found, that use one of the names of `target`,
+/// by path. A file it does not read for its size is added to `skipped_large`
+/// when its text holds one.
 pub(super) fn callers_of(
     target: &Target<'_>,
     importers: &[Importer],
+    files: &[DirEntry],
     walk: Walk<'_>,
     manifests: &Manifests,
     bloom: &BloomFilterCache,
     skipped_large: &mut Vec<PathBuf>,
-) -> Result<HashMap<PathBuf, Dependent>, TilthError> {
+) -> HashMap<PathBuf, Dependent> {
     let Wide { searched, every } = &target.names;
     if searched.is_empty() {
-        return Ok(HashMap::new());
+        return HashMap::new();
     }
     let importer_of: HashMap<&Path, &Importer> =
         importers.iter().map(|i| (i.path.as_path(), i)).collect();
@@ -383,19 +384,19 @@ pub(super) fn callers_of(
     let mut words: HashSet<String> = searched.iter().map(|name| word(name)).collect();
     let program_wide = exports.and_then(Exports::program_wide);
     let is_only_that = program_wide.is_some_and(|word| words.insert(word.to_string()));
-    let (found, mut skipped) = walk_naming(
+    let (found, mut skipped) = read_all_naming(
+        files,
         |path| {
             let is_importer = every.len() > searched.len() && importer_of.contains_key(path);
             if is_importer { every } else { &words }
         },
-        walk,
-        |_| {},
+        walk.config,
         bloom,
         |path, parsed, _| {
             let importer = importer_of.get(path).copied();
             target.dependent(path, parsed, importer, manifests, walk.scope)
         },
-    )?;
+    );
     if let Some(word) = program_wide.filter(|_| is_only_that) {
         words.remove(word);
         let names: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -414,10 +415,10 @@ pub(super) fn callers_of(
     let dependents = found
         .into_iter()
         .map(|found| found.settled(is_program_wide, &holding, &definers));
-    Ok(dependents
+    dependents
         .filter(|d| !d.calls.is_empty() || !d.import_lines.is_empty())
         .map(|d| (d.path.clone(), d))
-        .collect())
+        .collect()
 }
 
 /// Adds what each of `importers` imports to the dependents `found`, among

@@ -594,7 +594,7 @@ fn overview(query: &str, hits: &[Hit], walk: Walk<'_>, cache: &OutlineCache) -> 
 /// files, and those show only their line.
 fn within_parse_limit(path: &Path) -> bool {
     std::fs::metadata(path)
-        .is_ok_and(|meta| meta.len() <= tilth_core::program::source::MAX_FILE_SIZE)
+        .is_ok_and(|meta| !tilth_core::program::lang::is_too_large(path, meta.len()))
 }
 
 /// The parse of what the code file at `path` holds now. `None` for a file

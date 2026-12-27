@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use crate::folders::Holds;
@@ -88,109 +89,214 @@ impl Stratum {
     }
 }
 
-/// Sort matches by [`Stratum`], those in the query's own letter case first,
-/// then by score (highest first), ties by path then line. Each match is scored once. Deterministic: same inputs, same
-/// order. The order is total, so a match among the first `k` of a search is
-/// among the first `k` of its own file. `now` is the clock the recency boost
-/// reads; a search passes one value to every call so that its per-file bound
-/// and its final sort rank by the same scores. When `context` is provided,
-/// matches near the context file are boosted.
-pub fn sort(
-    matches: &mut Vec<Hit>,
-    query: &str,
-    scope: &Path,
-    context: Option<&Path>,
+/// What a hit is ranked by before its place in the tree: what is less comes
+/// first.
+type Key = (Stratum, bool, Reverse<i32>);
+
+/// The file the caller works in: hits near it rank higher. The searches of one
+/// walk share it, and what it has learned of the tree.
+pub(crate) struct Near<'a> {
+    /// Its directory.
+    parent: Option<&'a Path>,
+    /// Its package root.
+    pkg_root: Option<PathBuf>,
+    /// Whether each directory asked for is in that package: it takes a walk up
+    /// the tree to say.
+    in_pkg: Mutex<HashMap<PathBuf, bool>>,
+}
+
+impl<'a> Near<'a> {
+    pub(crate) fn to(context: Option<&'a Path>) -> Self {
+        let pkg_root = context.and_then(tilth_core::program::lang::package_root);
+        Self {
+            parent: context.and_then(Path::parent),
+            pkg_root: pkg_root.map(Path::to_path_buf),
+            in_pkg: Mutex::default(),
+        }
+    }
+
+    /// Whether `dir` has the file's package root.
+    fn is_in_pkg(&self, dir: &Path) -> bool {
+        let Some(root) = &self.pkg_root else {
+            return false;
+        };
+        let known = || self.in_pkg.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&is_in) = known().get(dir) {
+            return is_in;
+        }
+        // Read without the lock: other threads rank meanwhile.
+        let is_in = tilth_core::program::lang::package_root(dir) == Some(root);
+        known().insert(dir.to_path_buf(), is_in);
+        is_in
+    }
+}
+
+/// The order of one search's hits: by [`Stratum`], those in the query's own
+/// letter case first, then by score (highest first), ties by path then line.
+/// It is total, so a hit among the first `k` of a search is among the first `k`
+/// of its own file, and the threads of a walk can find hits in any order. One
+/// value serves a whole search: its clock, which the recency boost reads, is
+/// one for every hit.
+pub(crate) struct Ranking<'a> {
+    query: &'a str,
+    scope: &'a Path,
+    tests_wanted: bool,
+    near: &'a Near<'a>,
     now: SystemTime,
-) {
-    // Pre-compute context's package root once (same for entire batch)
-    let ctx_parent = context.and_then(|c| c.parent());
-    let ctx_pkg_root = context
-        .and_then(tilth_core::program::lang::package_root)
-        .map(std::path::Path::to_path_buf);
+}
 
-    let tests_wanted = asks_for_tests(query);
+impl<'a> Ranking<'a> {
+    pub(crate) fn new(
+        query: &'a str,
+        scope: &'a Path,
+        near: &'a Near<'a>,
+        now: SystemTime,
+    ) -> Self {
+        Self {
+            query,
+            scope,
+            tests_wanted: asks_for_tests(query),
+            near,
+            now,
+        }
+    }
 
-    // Cache package roots for match paths — avoids repeated stat walks
-    let mut pkg_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    /// Sorts `hits` into this order. Each is scored once.
+    pub(crate) fn sort(&self, hits: &mut Vec<Hit>) {
+        let mut keyed = self.keyed(std::mem::take(hits));
+        sort_keyed(&mut keyed);
+        hits.extend(keyed.into_iter().map(|(_, hit)| hit));
+    }
 
-    let mut scored: Vec<(_, Hit)> = std::mem::take(matches)
-        .into_iter()
-        .map(|m| {
-            let place = Place::of(&m.path, scope);
-            let s = score(
-                &m,
-                query,
-                scope,
-                ctx_parent,
-                ctx_pkg_root.as_ref(),
-                &mut pkg_cache,
-                now,
-            ) - place.penalty(tests_wanted);
-            ((Stratum::of(&m, place), m.other_case, Reverse(s)), m)
-        })
-        .collect();
-    // Stable, so matches equal on every key keep their input order.
-    scored.sort_by(|(ka, a), (kb, b)| {
+    /// Keeps the `k` highest-ranked of `hits` and drops the rest: exactly the
+    /// first `k` a full [`sort`](Self::sort) of them would give.
+    pub(crate) fn retain_top_k(&self, hits: &mut Vec<Hit>, k: usize) {
+        if hits.len() > k {
+            self.sort(hits);
+            hits.truncate(k);
+        }
+    }
+
+    fn keyed(&self, hits: Vec<Hit>) -> Vec<(Key, Hit)> {
+        let hits = hits.into_iter().map(|hit| {
+            let place = Place::of(&hit.path, self.scope);
+            let score = self.score(&hit) - place.penalty(self.tests_wanted);
+            let key = (Stratum::of(&hit, place), hit.other_case, Reverse(score));
+            (key, hit)
+        });
+        hits.collect()
+    }
+}
+
+/// Stable, so hits equal on every key keep their input order.
+fn sort_keyed(hits: &mut [(Key, Hit)]) {
+    hits.sort_by(|(ka, a), (kb, b)| {
         ka.cmp(kb)
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
     });
-    matches.extend(scored.into_iter().map(|(_, m)| m));
 }
 
-/// Keep the `k` highest-ranked matches and drop the rest: exactly the first
-/// `k` a full `sort` of the same matches would give.
-pub(crate) fn retain_top_k(
-    matches: &mut Vec<Hit>,
-    query: &str,
-    scope: &Path,
-    context: Option<&Path>,
-    now: SystemTime,
-    k: usize,
-) {
-    if matches.len() <= k {
-        return;
-    }
-    sort(matches, query, scope, context, now);
-    matches.truncate(k);
+/// The first `most` hits of a search, picked while the threads of its walk
+/// still find more, so a search holds as many hits of a common word as of a
+/// rare one. Which they are does not depend on the order the files come in:
+/// only hits of one file can be equal in the order, and a file's come together.
+pub(crate) struct Best<'a> {
+    ranking: Ranking<'a>,
+    most: usize,
+    held: Mutex<Vec<(Key, Hit)>>,
 }
 
-/// Ranking function, but for what a hit loses by its [`Place`]. Each match gets
-/// a score — no floating point, no randomness. All boosts are positive (added),
-/// all penalties are positive (subtracted).
-fn score(
-    m: &Hit,
-    query: &str,
-    scope: &Path,
-    ctx_parent: Option<&Path>,
-    ctx_pkg_root: Option<&PathBuf>,
-    pkg_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
-    now: SystemTime,
-) -> i32 {
-    let mut s = 0i32;
-    let path = below(scope, &m.path);
-
-    s += i32::from(m.weight()) * 10;
-    s += definition_name_boost(m, query);
-    s += query_intent_boost(m, query);
-    s += multi_word_boost(m, path, query);
-    s += scope_proximity(path) as i32;
-    s += recency(m.mtime, now) as i32;
-
-    if m.file_lines > 0 && m.file_lines < 200 {
-        s += 50;
+impl<'a> Best<'a> {
+    pub(crate) fn new(ranking: Ranking<'a>, most: usize) -> Self {
+        Self {
+            ranking,
+            most,
+            held: Mutex::default(),
+        }
     }
 
-    // Context-aware boosts
-    if ctx_parent.is_some() || ctx_pkg_root.is_some() {
-        s += context_proximity(&m.path, scope, ctx_parent, ctx_pkg_root, pkg_cache);
+    pub(crate) fn ranking(&self) -> &Ranking<'a> {
+        &self.ranking
     }
 
-    s += basename_boost(path, query);
-    s += exported_api_boost(m);
-    s -= incidental_text_penalty(m, query);
+    /// Takes in all the hits of one file that may be among the first.
+    pub(crate) fn offer(&self, hits: Vec<Hit>) {
+        if hits.is_empty() {
+            return;
+        }
+        let hits = self.ranking.keyed(hits);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.extend(hits);
+        // At twice as many, so that not every file costs a sort.
+        if held.len() / 2 >= self.most.max(1) {
+            sort_keyed(&mut held);
+            held.truncate(self.most);
+        }
+    }
 
-    s
+    /// The first `most` of all the hits offered, in order.
+    pub(crate) fn into_hits(self) -> Vec<Hit> {
+        let held = self.held.into_inner();
+        let mut held = held.unwrap_or_else(PoisonError::into_inner);
+        sort_keyed(&mut held);
+        held.truncate(self.most);
+        held.into_iter().map(|(_, hit)| hit).collect()
+    }
+}
+
+impl Ranking<'_> {
+    /// Ranking function, but for what a hit loses by its [`Place`]. Each match gets
+    /// a score — no floating point, no randomness. All boosts are positive (added),
+    /// all penalties are positive (subtracted).
+    fn score(&self, m: &Hit) -> i32 {
+        let query = self.query;
+        let mut s = 0i32;
+        let path = below(self.scope, &m.path);
+
+        s += i32::from(m.weight()) * 10;
+        s += definition_name_boost(m, query);
+        s += query_intent_boost(m, query);
+        s += multi_word_boost(m, path, query);
+        s += scope_proximity(path) as i32;
+        s += recency(m.mtime, self.now) as i32;
+
+        if m.file_lines > 0 && m.file_lines < 200 {
+            s += 50;
+        }
+
+        s += self.context_proximity(&m.path);
+        s += basename_boost(path, query);
+        s += exported_api_boost(m);
+        s -= incidental_text_penalty(m, query);
+
+        s
+    }
+
+    /// Context-aware proximity boost.
+    fn context_proximity(&self, match_path: &Path) -> i32 {
+        let mut score = 0;
+
+        // Same directory as context file
+        if let Some(cp) = self.near.parent {
+            let match_parent = match_path.parent().unwrap_or(match_path);
+            let scope = self.scope;
+            if match_parent == cp {
+                score += 100;
+            } else if shared_prefix_depth(below(scope, cp), below(scope, match_parent)) >= 2 {
+                score += 40;
+            }
+        }
+
+        if match_path
+            .parent()
+            .is_some_and(|dir| self.near.is_in_pkg(dir))
+        {
+            score += 75;
+        }
+
+        score
+    }
 }
 
 /// The part of `path` that says what its file is. The folders above `scope`
@@ -247,45 +353,6 @@ fn basename_boost(path: &Path, query: &str) -> i32 {
 fn scope_proximity(path: &Path) -> u32 {
     let depth = path.components().count();
     200u32.saturating_sub(depth as u32 * 20)
-}
-
-/// Context-aware proximity boost with cached package roots.
-fn context_proximity(
-    match_path: &Path,
-    scope: &Path,
-    ctx_parent: Option<&Path>,
-    ctx_pkg_root: Option<&PathBuf>,
-    pkg_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
-) -> i32 {
-    let mut score = 0;
-
-    // Same directory as context file
-    if let Some(cp) = ctx_parent {
-        let match_parent = match_path.parent().unwrap_or(match_path);
-        if match_parent == cp {
-            score += 100;
-        } else if shared_prefix_depth(below(scope, cp), below(scope, match_parent)) >= 2 {
-            score += 40;
-        }
-    }
-
-    // Same package root (cached)
-    if let Some(cp_root) = ctx_pkg_root {
-        let match_dir = match match_path.parent() {
-            Some(d) => d.to_path_buf(),
-            None => return score,
-        };
-        let match_root = pkg_cache.entry(match_dir).or_insert_with_key(|dir| {
-            tilth_core::program::lang::package_root(dir).map(std::path::Path::to_path_buf)
-        });
-        if let Some(mr) = match_root
-            && mr == cp_root
-        {
-            score += 75;
-        }
-    }
-
-    score
 }
 
 fn definition_name_boost(m: &Hit, query: &str) -> i32 {
@@ -495,10 +562,9 @@ fn recency(mtime: SystemTime, now: SystemTime) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Holds, Place, asks_for_tests, retain_top_k, sort};
+    use super::{Best, Holds, Near, Place, Ranking, asks_for_tests};
     use crate::folders;
     use crate::types::{Hit, HitKind};
-    use std::collections::HashMap;
     use std::path::Path;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -514,6 +580,17 @@ mod tests {
             linked: None,
         });
         Hit::new(Path::new(path), 1, text, 40, SystemTime::now(), kind)
+    }
+
+    /// `matches` in the order of a search for `query`.
+    fn sort(
+        matches: &mut Vec<Hit>,
+        query: &str,
+        scope: &Path,
+        context: Option<&Path>,
+        now: SystemTime,
+    ) {
+        Ranking::new(query, scope, &Near::to(context), now).sort(matches);
     }
 
     #[test]
@@ -863,7 +940,7 @@ mod tests {
             let hit = make_match(&format!("{scope}/a.rs"), "run()", None);
             let now = SystemTime::now();
             let scope = Path::new(scope);
-            super::score(&hit, query, scope, None, None, &mut HashMap::new(), now)
+            Ranking::new(query, scope, &Near::to(None), now).score(&hit)
                 - Place::of(&hit.path, scope).penalty(false)
         };
         let mut changed = Vec::new();
@@ -1037,14 +1114,9 @@ mod tests {
         };
 
         let mut bounded = build();
-        retain_top_k(
-            &mut bounded,
-            "handleAuth",
-            &scope,
-            None,
-            SystemTime::now(),
-            4,
-        );
+        let near = Near::to(None);
+        let ranking = Ranking::new("handleAuth", &scope, &near, SystemTime::now());
+        ranking.retain_top_k(&mut bounded, 4);
 
         let mut sorted = build();
         sort(&mut sorted, "handleAuth", &scope, None, SystemTime::now());
@@ -1066,18 +1138,55 @@ mod tests {
 
         // Under the cap it is a no-op, order included.
         let mut untouched = build();
-        retain_top_k(
-            &mut untouched,
-            "handleAuth",
-            &scope,
-            None,
-            SystemTime::now(),
-            99,
-        );
+        ranking.retain_top_k(&mut untouched, 99);
         assert_eq!(
             key(&untouched),
             key(&build()),
             "no reordering below the cap"
         );
+    }
+
+    /// [`Best`] holds what a full sort of every hit would put first, whatever
+    /// the order the files come in, hits equal in all but their text included.
+    #[test]
+    fn the_best_of_a_walk_are_those_a_full_sort_puts_first() {
+        let scope = PathBuf::from("/repo/src");
+        let now = SystemTime::now();
+        let file = |n: usize| -> Vec<Hit> {
+            let hits = (0..4).map(|i| {
+                let text = match (n + i) % 5 {
+                    0 => "// handleAuth mentioned".to_string(),
+                    1 => "pub fn handleAuth() {".to_string(),
+                    _ => format!("handleAuth({i})"),
+                };
+                let name = (n.is_multiple_of(7) && i == 3).then_some("handleAuth");
+                let mut hit = make_match(&format!("/repo/src/d{}/f{n}.rs", n % 3), &text, name);
+                // Two to a line, as two definitions can stand.
+                hit.line = i as u32 / 2 + 1;
+                hit.mtime = now;
+                hit
+            });
+            hits.collect()
+        };
+        let key = |hits: &[Hit]| -> Vec<(PathBuf, u32, String)> {
+            let hits = hits.iter();
+            hits.map(|m| (m.path.clone(), m.line, m.text.clone()))
+                .collect()
+        };
+        let near = Near::to(None);
+        let ranking = || Ranking::new("handleAuth", &scope, &near, now);
+        let mut all: Vec<Hit> = (0..40).flat_map(file).collect();
+        ranking().sort(&mut all);
+        for most in [0, 1, 3, 10, 159, 160, 500, usize::MAX] {
+            // Steps that have no divisor in common with 40 come by every file.
+            for step in [1, 7, 13, 39] {
+                let best = Best::new(ranking(), most);
+                for n in 0..40 {
+                    best.offer(file(n * step % 40));
+                }
+                let first = &all[..most.min(all.len())];
+                assert_eq!(key(&best.into_hits()), key(first), "{most} by {step}");
+            }
+        }
     }
 }

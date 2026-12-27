@@ -5,6 +5,7 @@
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use thiserror::Error;
+use tilth_core::program::source::strip_bom;
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
 /// How a host's config holds its MCP servers, and the key they are under.
@@ -36,12 +37,20 @@ pub enum ConfigError {
     NotAnObject(&'static str),
 }
 
-/// `text`, a config or nothing yet, with `server` in it as `tilth`.
+/// `text`, a config or nothing yet, with `server` in it as `tilth`. A
+/// byte-order mark, which Windows editors may write, is no JSON; it is kept
+/// in front, since the host has read the file with it so far.
 pub(super) fn with_tilth(
     text: &str,
     format: &Format,
     server: &Server,
 ) -> Result<String, ConfigError> {
+    let config = strip_bom(text);
+    let mark = &text[..text.len() - config.len()];
+    Ok(mark.to_owned() + &with_entry(config, format, server)?)
+}
+
+fn with_entry(text: &str, format: &Format, server: &Server) -> Result<String, ConfigError> {
     let command = CstInputValue::from(server.command.clone());
     let args = server.args.iter().map(|&arg| CstInputValue::from(arg));
     match format {
@@ -181,6 +190,19 @@ mod tests {
             .replace("[\"--old\"]", r#"["--mcp", "--edit"]"#);
         assert_eq!(added(text, &JSON), expected);
         assert_eq!(added(&expected, &JSON), expected);
+    }
+
+    /// Some Windows editors open a file with a byte-order mark.
+    #[test]
+    fn a_config_with_a_byte_order_mark_gains_tilth_and_keeps_the_rest() {
+        for (format, text) in [
+            (&JSON, "{\n  \"theme\": \"dark\"\n}\n"),
+            (&Format::Toml("mcp_servers"), "model = \"m\"\n"),
+        ] {
+            let expected = format!("\u{feff}{}", added(text, format));
+            assert_eq!(added(&format!("\u{feff}{text}"), format), expected);
+            assert!(expected.contains("tilth"), "{expected}");
+        }
     }
 
     /// `amp.mcpServers` is one key with a dot in it.

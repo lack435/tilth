@@ -57,6 +57,11 @@ impl<'a> Offers<'a> {
         }
     }
 
+    /// All of them, sorted.
+    pub(super) fn names(&self) -> &[String] {
+        &self.names
+    }
+
     /// How many there are.
     pub(super) fn count(&self) -> usize {
         self.names.len()

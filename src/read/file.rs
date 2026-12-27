@@ -17,6 +17,7 @@ use crate::format;
 use crate::types::{ViewMode, estimate_tokens};
 use tilth_core::program::cache::OutlineCache;
 use tilth_core::program::detection;
+use tilth_core::program::lang::is_generated;
 use tilth_core::program::source::{OpenFile, is_binary, strip_bom, strip_bom_bytes};
 use tilth_core::{FileType, detect_file_type, detect_file_type_with_content};
 
@@ -96,7 +97,7 @@ impl Asked<'_> {
         }
         let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let generated =
-            detection::is_generated_by_name(name) || detection::is_generated_by_content(head);
+            is_generated(self.path, byte_len) || detection::is_generated_by_content(head);
         let dense = byte_len >= detection::MINIFIED_CHECK_THRESHOLD
             && detection::is_minified_by_content(head);
         let mode = if generated {
@@ -224,9 +225,9 @@ impl Asked<'_> {
 
     /// Whether a file's outline lists at most `outline::OUTLINE_CAP` entries:
     /// one a full read shows for a file over its cap, and that of a file over
-    /// the size limit search and the parse cache skip.
+    /// `MAX_DATA_SIZE`.
     fn is_capped(&self, byte_len: u64) -> bool {
-        self.full_cap.is_some() || byte_len > tilth_core::program::source::MAX_FILE_SIZE
+        self.full_cap.is_some() || byte_len > tilth_core::program::source::MAX_DATA_SIZE
     }
 }
 
@@ -540,7 +541,7 @@ mod tests {
                 matches!(outline::View::of(&path, file_type), outline::View::Ends(_)),
                 "{name}"
             );
-            let capped = full || content.len() as u64 > tilth_core::program::source::MAX_FILE_SIZE;
+            let capped = full || content.len() as u64 > tilth_core::program::source::MAX_DATA_SIZE;
             let text = strip_bom(&content);
             let outline = outline::generate(&path, file_type, text, outline::max_lines(capped));
             let lines = count_lines(content.as_bytes());

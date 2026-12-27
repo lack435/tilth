@@ -12,6 +12,7 @@ fn make_overlay(path: &str, changes: Vec<SymbolChange>) -> FileOverlay {
         old_path: None,
         status: FileStatus::Modified,
         mode: None,
+        mark: None,
         symbol_changes: changes,
         other_lines: Vec::new(),
         lines: Some(LineCounts {

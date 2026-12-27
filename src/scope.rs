@@ -472,13 +472,39 @@ pub(crate) fn wide(dir: &Path) -> Option<Wide> {
 }
 
 /// Is `dir` inside a checkout: at or below a directory that holds `.git`
-/// or a package manifest, and that is not too [`Wide`] to be a project?
+/// or a package manifest, or itself a folder with a sign of an Unreal project
+/// or a Perforce workspace, and that is not too [`Wide`] to be a project?
 /// `dir` and `home` are canonical.
 pub(crate) fn in_a_checkout(dir: &Path, home: Option<&Path>) -> bool {
     let bounds = |d: &Path| Wide::of(d, home).is_none();
     dir.ancestors()
         .any(|d| bounds(d) && d.join(".git").exists())
         || tilth_core::program::lang::package_root(dir).is_some_and(bounds)
+        || bounds(dir) && (is_perforce(dir) || unreal_sign(dir).is_some())
+}
+
+/// Whether `dir` holds a file that Perforce users keep at the top of a
+/// workspace.
+fn is_perforce(dir: &Path) -> bool {
+    let mut signs = [".p4config", ".p4ignore", ".p4ignore.txt"].iter();
+    signs.any(|name| dir.join(name).is_file())
+}
+
+/// The name of the file in `dir` that shows an Unreal project, `Game.uproject`,
+/// or an engine that holds several, `Default.uprojectdirs`.
+pub(crate) fn unreal_sign(dir: &Path) -> Option<PathBuf> {
+    let engine = Path::new("Default.uprojectdirs");
+    if dir.join(engine).is_file() {
+        return Some(engine.to_path_buf());
+    }
+    let names = fs::read_dir(dir).ok()?.flatten();
+    let names = names.map(|entry| PathBuf::from(entry.file_name()));
+    let is_project = |name: &PathBuf| {
+        let ending = name.extension();
+        ending.is_some_and(|ending| ending.eq_ignore_ascii_case("uproject"))
+    };
+    let projects = names.filter(is_project);
+    projects.filter(|name| dir.join(name).is_file()).min()
 }
 
 /// A hint for a `scope` that is not an existing directory, usually a typo.
@@ -902,6 +928,25 @@ mod tests {
         }
         let close = close_directories_within(dir.path(), "srcc", WalkConfig::default(), 20);
         assert_eq!(close, [PathBuf::from("src")]);
+    }
+
+    /// An engine kept in Perforce has no `.git` and no manifest, so a server
+    /// started in it gave no overview.
+    #[test]
+    fn an_unreal_or_perforce_root_is_a_project() {
+        for sign in [
+            "Game.uproject",
+            "Default.uprojectdirs",
+            ".p4config",
+            ".p4ignore",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = canonical::path(tmp.path()).unwrap();
+            assert!(!in_a_checkout(&dir, None), "{sign}");
+            std::fs::write(dir.join(sign), "").unwrap();
+            assert!(in_a_checkout(&dir, None), "{sign}");
+            assert!(!in_a_checkout(&dir, Some(&dir)), "{sign} at home");
+        }
     }
 
     /// A directory `.gitignore` hides is a candidate only while the walk

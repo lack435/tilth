@@ -22,7 +22,7 @@ use crate::lang::{
 };
 use crate::lines::{LineRange, line_of, lines_of};
 use crate::parsed::Parsed;
-use crate::search::walk::{Walk, read_each, rounds, walker};
+use crate::search::walk::{Walk, WalkConfig, read_each, rounds, walker};
 use crate::types::{FileType, Lang};
 
 /// A single caller match — a call site of a target symbol.
@@ -272,32 +272,28 @@ pub(super) struct Named<T> {
     pub(super) retired: HashSet<String>,
 }
 
-/// What `per_file` gives of each code file `walk` visits whose text holds one
-/// of the words `words_in` gives for it, in path order, and the files that hold
-/// one and are over `MAX_FILE_SIZE`, sorted. A file is parsed once. `visit` is
-/// given every file the walk comes by.
-pub(super) fn walk_naming<'w, T, F>(
+/// What `per_file` gives of each code file among `files` whose text holds one
+/// of the words `words_in` gives for it, and those that hold one and are over
+/// `MAX_FILE_SIZE`, both in the order given. A file is parsed once.
+pub(super) fn read_all_naming<'w, T, F>(
+    files: &[DirEntry],
     words_in: impl Fn(&Path) -> &'w HashSet<String> + Sync,
-    walk: Walk<'_>,
-    visit: impl Fn(&Path) + Sync,
+    config: WalkConfig,
     bloom: &crate::bloom::BloomFilterCache,
     per_file: F,
-) -> Result<(Vec<T>, Vec<PathBuf>), TilthError>
+) -> (Vec<T>, Vec<PathBuf>)
 where
     T: Send,
     F: Fn(&Path, &Parsed, &HashSet<String>) -> Option<T> + Sync,
 {
-    let files = walker(walk)?.collect(|| {
-        |path: &Path| {
-            visit(path);
-            ControlFlow::Continue(read_naming(path, words_in(path), bloom, &per_file))
-        }
-    });
-    Ok(split_scans(files))
+    let read = |path: &Path| read_naming(path, words_in(path), bloom, &per_file);
+    split_scans(read_each(files, config, read))
 }
 
-/// What [`walk_naming`] finds for the targets of `tally`, each looked for until
-/// it has its limit of call sites.
+/// What `per_file` gives of each code file `walk` visits whose text holds a
+/// target of `tally`, in path order, each target looked for until it has its
+/// limit of call sites. A file is parsed once. `visit` is given every file the
+/// walk comes by.
 pub(super) fn walk_until_spent<T, F>(
     tally: &Tally,
     walk: Walk<'_>,
@@ -309,18 +305,20 @@ where
     T: Send,
     F: Fn(&Path, &Parsed, &HashSet<String>) -> Option<T> + Sync,
 {
+    let read = |path: &Path, live: &HashSet<String>| {
+        visit(path);
+        read_naming(path, live, bloom, &per_file)
+    };
     if tally.limits.is_none() {
-        let (files, skipped_large) = walk_naming(|_| tally.targets, walk, visit, bloom, per_file)?;
+        let files = walker(walk)?
+            .collect(|| |path: &Path| ControlFlow::Continue(read(path, tally.targets)));
+        let (files, skipped_large) = split_scans(files);
         return Ok(Named {
             files,
             skipped_large,
             retired: HashSet::new(),
         });
     }
-    let read = |path: &Path, live: &HashSet<String>| {
-        visit(path);
-        read_naming(path, live, bloom, &per_file)
-    };
     let mut live = Cow::Borrowed(tally.targets);
     let mut files = Vec::new();
     for round in rounds(walk)? {
@@ -368,14 +366,19 @@ fn read_naming<T>(
     bloom: &crate::bloom::BloomFilterCache,
     per_file: impl Fn(&Path, &Parsed, &HashSet<String>) -> Option<T>,
 ) -> Option<Scan<T>> {
-    let any_of: Vec<&str> = words.iter().map(String::as_str).collect();
-    if oversized_code_holding(path, &any_of) {
-        return Some(Scan::TooLarge);
+    // The path alone says what is no code, so no such file is read.
+    if !matches!(detect_file_type(path), FileType::Code(_)) {
+        return None;
+    }
+    if crate::lang::is_too_large(path, std::fs::metadata(path).ok()?.len()) {
+        let any_of: Vec<&str> = words.iter().map(String::as_str).collect();
+        return oversized_code_holding(path, &any_of).then_some(Scan::TooLarge);
     }
 
-    // Read + size-gate + bloom prefilter in one shared step.
-    let content =
-        super::bloom_walk::read_with_bloom_check(path, words, bloom, crate::source::MAX_FILE_SIZE)?;
+    let content = crate::source::read_source(path).ok().flatten()?;
+    if !bloom.contains_any(path, &content, words) {
+        return None;
+    }
 
     // Fast byte check via memchr::memmem (SIMD) — cheap second pass that
     // eliminates bloom false positives before tree-sitter parses.
@@ -425,7 +428,7 @@ pub(super) fn owners_in_file(parsed: &Parsed, names: &HashSet<String>) -> Vec<(S
 /// `new`. The check streams the file, so any size costs a few chunks.
 #[must_use]
 pub fn oversized_code_holding(path: &Path, words: &[&str]) -> bool {
-    let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > crate::source::MAX_FILE_SIZE);
+    let too_big = std::fs::metadata(path).is_ok_and(|m| crate::lang::is_too_large(path, m.len()));
     if !too_big {
         return false;
     }
