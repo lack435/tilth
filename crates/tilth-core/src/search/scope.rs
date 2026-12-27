@@ -239,28 +239,40 @@ pub(super) fn after_qualifier(name: &str) -> &str {
 /// Split a qualified name into its owner and its bare name, at the last `::`,
 /// `.` or `\`: `B::run` and `B.run` give `(Some("B"), "run")`, and
 /// `crate::m::B::run` gives `(Some("B"), "run")` too, since the owner is the
-/// type that holds the name. A name without a qualifier, or with an empty
-/// segment on either side of the last separator, is returned whole with no
-/// owner.
+/// type that holds the name. An operator is a name too, whatever it is
+/// written with: `B::operator bool` gives `(Some("B"), "operator bool")`. A
+/// name without a qualifier, or with an empty segment on either side of the
+/// last separator, is returned whole with no owner.
 #[must_use]
 pub fn split_qualified(name: &str) -> (Option<&str>, &str) {
-    let Some(cut) = name.rfind(separates) else {
-        return (None, name);
-    };
+    split_last(name).map_or((None, name), |(head, bare)| {
+        (Some(after_qualifier(head)), bare)
+    })
+}
+
+/// What stands before the last separator in a qualified `name`, and its bare
+/// name after it.
+fn split_last(name: &str) -> Option<(&str, &str)> {
+    let operator = operator_start(name);
+    let cut = name[..operator.unwrap_or(name.len())].rfind(separates)?;
     let bare = &name[cut + 1..];
-    let head = if name[..=cut].ends_with("::") {
-        &name[..cut - 1]
-    } else if name[..=cut].ends_with(NAME_SEPARATORS) {
-        &name[..cut]
-    } else {
-        return (None, name);
-    };
-    let owner = after_qualifier(head);
-    if is_word(owner) && is_member_name(bare) && !head.ends_with(':') {
-        (Some(owner), bare)
-    } else {
-        (None, name)
-    }
+    let head = name[..=cut]
+        .strip_suffix("::")
+        .or_else(|| name[..=cut].strip_suffix(NAME_SEPARATORS))?;
+    let is_name = operator == Some(cut + 1) || is_member_name(bare);
+    (is_word(after_qualifier(head)) && is_name).then_some((head, bare))
+}
+
+/// Where an operator's name starts in `name`: `operator bool`, `operator+`. A
+/// type it converts to may be qualified itself, as in `operator std::string`.
+fn operator_start(name: &str) -> Option<usize> {
+    const KEYWORD: &str = "operator";
+    let mut starts = name.match_indices(KEYWORD).map(|(at, _)| at);
+    starts.find(|&at| {
+        let next = name[at + KEYWORD.len()..].chars().next();
+        (at == 0 || name[..at].ends_with(separates))
+            && next.is_some_and(|c| !is_word_char(c) && !separates(c))
+    })
 }
 
 /// An identifier: letters, digits, `_` and `$`.
@@ -292,11 +304,12 @@ fn names_own(word: &str) -> bool {
 /// `crate::m::A::run` gives `crate`, `m`, `A`, `run`. A name
 /// [`split_qualified`] does not split is one segment.
 fn segments(name: &str) -> Vec<&str> {
-    if split_qualified(name).0.is_none() {
+    let Some((head, bare)) = split_last(name) else {
         return vec![name];
-    }
-    name.split("::")
+    };
+    head.split("::")
         .flat_map(|part| part.split(NAME_SEPARATORS))
+        .chain([bare])
         .collect()
 }
 
@@ -947,6 +960,14 @@ mod tests {
             ("a..b", None, "a..b"),
             (r"\method", None, r"\method"),
             (r"a\", None, r"a\"),
+            ("A::operator bool", Some("A"), "operator bool"),
+            ("a::A::operator==", Some("A"), "operator=="),
+            ("A.operator +", Some("A"), "operator +"),
+            ("A::operator a::B", Some("A"), "operator a::B"),
+            ("operator a::B", None, "operator a::B"),
+            ("::operator+", None, "::operator+"),
+            ("operator.add", Some("operator"), "add"),
+            ("A::operator", Some("A"), "operator"),
         ] {
             assert_eq!(split_qualified(name), (owner, bare), "{name}");
         }

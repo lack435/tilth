@@ -668,3 +668,37 @@ fn tool_read_refusals_say_exactly_what_is_wrong() {
 fn tail(out: &str) -> &str {
     &out[out.floor_char_boundary(out.len().saturating_sub(400))..]
 }
+
+/// Weaker models write the array of `sections` as text. Where it is clear
+/// what the text names, it reads as the array does, and else it is refused.
+#[test]
+fn sections_written_as_text_read_as_the_array() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.md");
+    std::fs::write(&path, "# One, two\nb\nc\n# Three\ne\nf\n").unwrap();
+    let read = |sections: Value| {
+        let args = serde_json::json!({ "path": path, "sections": sections });
+        tool_read(&args, &OutlineCache::new(), false, &Config::default())
+    };
+    for (text, array) in [
+        ("2-3", serde_json::json!(["2-3"])),
+        (" 5 ", serde_json::json!(["5"])),
+        ("# One, two", serde_json::json!(["# One, two"])),
+        ("2-3, 5-6", serde_json::json!(["2-3", "5-6"])),
+        (
+            r##"["2-3", "# Three"]"##,
+            serde_json::json!(["2-3", "# Three"]),
+        ),
+        ("[]", serde_json::json!([])),
+    ] {
+        let as_array = read(array).unwrap();
+        assert_eq!(read(text.into()).unwrap(), as_array, "{text}");
+    }
+    for text in ["Three", "2-3, Three", "[2, 3]", "[\"2-3\"", ","] {
+        let refused = read(text.into()).unwrap_err();
+        assert!(
+            refused.starts_with("sections must be an array of strings, got "),
+            "{refused}"
+        );
+    }
+}

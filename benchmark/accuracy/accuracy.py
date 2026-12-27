@@ -128,7 +128,8 @@ class Server:
         return parse_search(text)
 
     def grok(self, name, path):
-        return parse_grok(*self.call("tilth_grok", target=name, scope=path.as_posix()))
+        # Without a root, callers are looked for in all of the server's folder.
+        return parse_grok(*self.call("tilth_grok", target=name, scope=path.as_posix(), root=path.parent.as_posix()))
 
 
 ENTRY = re.compile(r"^#+ .*?:(\d+)(?:-(\d+))?[\d,-]* \[([^\]]+)\]", re.M)

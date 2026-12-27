@@ -115,8 +115,13 @@ fn block(range: &str, lines: LineRange, selected: &[u8], total: u32) -> Result<B
 }
 
 /// Whether `range` is a heading, and no line range.
-fn is_heading(range: &str) -> bool {
+pub(crate) fn is_heading(range: &str) -> bool {
     range.starts_with('#')
+}
+
+/// Whether `range` is a line range or a line number.
+pub(crate) fn is_line_range(range: &str) -> bool {
+    parse_range(range).is_some()
 }
 
 /// A line range or line number, or the error that names the accepted forms.

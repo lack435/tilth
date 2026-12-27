@@ -108,11 +108,11 @@ pub(super) fn resolve_sides(source: &Source, repo: &Path) -> Result<Sides, GitEr
     };
     Ok(match source {
         Source::Uncommitted => Sides {
-            old: Side::Rev(head_or_empty_tree(repo)?),
+            old: Side::Rev(git::head_or_empty_tree(repo)?),
             new: Side::WorkingTree,
         },
         Source::Staged => Sides {
-            old: Side::Rev(head_or_empty_tree(repo)?),
+            old: Side::Rev(git::head_or_empty_tree(repo)?),
             new: Side::Index,
         },
         Source::Rev(r) => {
@@ -143,17 +143,6 @@ pub(super) fn resolve_sides(source: &Source, repo: &Path) -> Result<Sides, GitEr
             new: Side::Unavailable,
         },
     })
-}
-
-/// `HEAD`, or the empty tree in a repository with no commit yet.
-fn head_or_empty_tree(repo: &Path) -> Result<String, GitError> {
-    let head = Git::new(repo, "rev-parse")
-        .args(&["--verify", "--quiet", "HEAD^{commit}"])
-        .run();
-    match head {
-        Ok(_) => Ok("HEAD".to_string()),
-        Err(_) => git::empty_tree(repo),
-    }
 }
 
 /// Execute a git diff command and return raw unified diff output.

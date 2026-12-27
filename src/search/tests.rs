@@ -35,6 +35,26 @@ fn names_are_trimmed_kept_in_order_and_counted_once() {
     assert_eq!(*Names::parse("a,a,a,a,a,a").unwrap(), ["a"]);
 }
 
+/// An agent joins names as a regex does, and the whole was searched as one
+/// name that nothing has.
+#[test]
+fn names_may_be_joined_as_a_regex_joins_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = "fn alpha() {}\nfn beta() {}\nfn both() { alpha(); beta(); }\n";
+    std::fs::write(tmp.path().join("lib.rs"), source).unwrap();
+    let walk = Walk::new(tmp.path(), WalkConfig::default());
+    for kind in [Kind::Symbol, Kind::Callers] {
+        let ask = |query| answer_to(kind.find(query).unwrap(), walk, 0, DEFAULT_BUDGET);
+        let listed = ask("alpha,beta");
+        assert!(listed.contains("lib.rs"), "{listed}");
+        assert_eq!(ask("alpha|beta"), listed);
+        assert_eq!(ask("alpha | beta"), listed);
+    }
+    for one in ["operator|", "operator||", "S::operator|=", "alpha.*|beta"] {
+        assert_eq!(*Names::parse(one).unwrap(), [one]);
+    }
+}
+
 #[test]
 fn names_refuse_none_and_more_than_five() {
     for query in [",", " , ", "a,b,c,d,e,f"] {
@@ -887,6 +907,7 @@ fn caller_walks_name_a_big_file_that_holds_the_target() {
     let request = crate::grok::Request {
         target: "big_callee".to_owned(),
         scope: crate::scope::Scope::Dir(tmp.path().to_path_buf()),
+        project: tmp.path().to_path_buf(),
         full: false,
         budget: None,
     };

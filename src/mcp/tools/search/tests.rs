@@ -698,7 +698,7 @@ fn an_empty_answer_names_the_reading_that_finds_something() {
     for (kind, query, matches) in [
         ("content", "^use ", "1 match."),
         ("content", r"parse_\w+\(", "2 matches."),
-        ("symbol", "parse_cargo|parse_go", "2 matches."),
+        ("symbol", r"parse_cargo|parse_go\b", "2 matches."),
     ] {
         let note = format!("{pattern}{matches}");
         assert_eq!(notes(kind, query, "*.rs"), note, "{kind} {query}");
@@ -713,6 +713,16 @@ fn an_empty_answer_names_the_reading_that_finds_something() {
         "\n\n> Read as a pattern. `kind: \"content\"` with query `parse_go(a: u8, b: u8)` \
          reads it as literal text: 1 match."
     );
+}
+
+/// A comma in a regex joins no list, and an empty answer to one says so.
+#[test]
+fn an_empty_regex_answer_says_a_comma_is_part_of_the_pattern() {
+    let note = "\n\n> A comma is part of a regex. To find any of several, join them with `|`.";
+    for query in ["parse_cargo,parse_go", r"absent\(, ^absent"] {
+        assert_eq!(notes("regex", query, "*.rs"), note, "{query}");
+    }
+    assert_eq!(notes("regex", r"absent\d{1,3}", "*.rs"), "");
 }
 
 /// No line where the other reading finds nothing in the files searched,

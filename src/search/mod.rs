@@ -206,24 +206,9 @@ impl Kind {
             Self::Symbol => Find::Symbol(Names::parse(query)?),
             Self::Content => Find::Text(query),
             Self::Regex => Find::Regex(query.into()),
-            Self::Callers => Find::Callers(Names::parse(called(query)?)?),
+            Self::Callers => Find::Callers(Names::parse(query)?),
         })
     }
-}
-
-/// `query`, unless it is names joined as a regex joins them: no call is made
-/// by such a name, and an answer of no callers would read as a real one.
-fn called(query: &str) -> Result<&str, Error> {
-    let names: Vec<_> = query.split('|').map(str::trim).collect();
-    if names.len() > 1 && names.iter().copied().all(shape::is_symbol_name) {
-        return Err(Error::InvalidQuery {
-            query: query.to_owned(),
-            reason: QueryFault::NamesAsPattern {
-                names: names.join(","),
-            },
-        });
-    }
-    Ok(query)
 }
 
 /// What a search looks for.
@@ -419,7 +404,8 @@ fn near(words: &[&str]) -> String {
 }
 
 /// Another way to read a query that `found` nothing: as a search that finds
-/// something, else as the path of a file that is not there.
+/// something, else as the path of a file that is not there, or as a list of
+/// patterns.
 fn other_reading(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading> {
     if found.total_found > 0 {
         return None;
@@ -434,6 +420,9 @@ fn other_reading(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading
                 named,
                 similar: similar.flatten(),
             })
+        }
+        Find::Regex(ref pattern) => {
+            shape::lists_patterns(pattern).then_some(OtherReading::ListOfPatterns)
         }
         _ => None,
     })
@@ -497,10 +486,11 @@ impl<'a> Names<'a> {
     const MAX: usize = 5;
 
     /// The one comma rule for both doors and both kinds: a repeated name
-    /// counts once, and an empty one not at all.
+    /// counts once, and an empty one not at all. Names joined with `|`, as a
+    /// regex joins them, are a list too.
     pub(crate) fn parse(query: &'a str) -> Result<Self, Error> {
         let mut names = Vec::new();
-        for name in Self::split(query) {
+        for name in Self::split(query).flat_map(shape::joined_names) {
             if !names.contains(&name) {
                 names.push(name);
             }

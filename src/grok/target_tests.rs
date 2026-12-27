@@ -16,8 +16,8 @@ use super::target::{
     Resolved, TargetSpec, find_by_start_line, find_entry_at_line, parse_target_spec, resolve,
     resolve_by_name, resolve_by_path_line,
 };
-use super::tests::{make_entry, write_fixture};
-use super::{GrokCaps, Request, collect_siblings, gather, grok};
+use super::tests::{gather, make_entry, write_fixture};
+use super::{GrokCaps, Request, collect_siblings, grok};
 use crate::config::Config;
 use crate::error::Error;
 use crate::scope::Scope;
@@ -556,6 +556,7 @@ fn grok_names_the_unread_side_that_defines_the_target_again() {
         let request = Request {
             target: target.to_owned(),
             scope: Scope::Dir(tmp.path().to_path_buf()),
+            project: tmp.path().to_path_buf(),
             ..fit::tests::request(1)
         };
         let config = Config::default();
@@ -851,6 +852,7 @@ fn resolve_target_dispatches_path_line() {
     let Resolved { target, .. } = resolve(
         "src/a.rs:3",
         Walk::new(tmp.path(), WalkConfig::default()),
+        tmp.path(),
         &Config::default(),
     )
     .unwrap();

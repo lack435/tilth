@@ -231,7 +231,9 @@ fn valid_calls(dir: &Path) -> [(&'static str, Value); 7] {
 /// Values an argument its schema describes as `property` refuses: first
 /// values of another type, then values of its type out of its range.
 fn refused_values(property: &Value) -> Vec<Value> {
-    let mut values = match property["type"].as_str() {
+    let types = &property["type"];
+    // The first of several types is the one meant.
+    let mut values = match types.as_str().or_else(|| types[0].as_str()) {
         Some("string") => vec![json!(5), json!(true)],
         Some("number") => vec![json!("300"), json!(true), json!(-1), json!(2.5)],
         Some("boolean") => vec![json!("yes"), json!(1)],

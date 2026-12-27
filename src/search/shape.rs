@@ -7,6 +7,24 @@ pub(crate) fn lists_names(query: &str) -> bool {
     Names::split(query).nth(1).is_some() && Names::split(query).all(is_symbol_name)
 }
 
+/// Whether `query` is two or more regexes with commas between them. A comma in
+/// `{1,3}`, a class or a group leaves no regex on either side of it.
+pub(super) fn lists_patterns(query: &str) -> bool {
+    Names::split(query).nth(1).is_some()
+        && Names::split(query).all(|part| regex_syntax::parse(part).is_ok())
+}
+
+/// The names that `|` joins in `query`, or `query` whole where a part between
+/// them is no name: C++'s `operator|` is one name, and `a.*|b` a pattern.
+pub(super) fn joined_names(query: &str) -> Vec<&str> {
+    let names: Vec<&str> = query.split('|').map(str::trim).collect();
+    if names.iter().copied().all(is_symbol_name) {
+        names
+    } else {
+        vec![query]
+    }
+}
+
 /// An identifier, or a `::` path of identifiers (`B::run`). Every segment
 /// must be a non-empty identifier, so `TODO:` and `a::::b` are not names.
 pub(crate) fn is_symbol_name(s: &str) -> bool {
@@ -73,6 +91,16 @@ mod tests {
         assert!(!is_identifier(""));
         assert!(!is_identifier("has space"));
         assert!(!is_identifier("123start"));
+    }
+
+    #[test]
+    fn a_list_of_patterns_has_a_regex_on_each_side_of_a_comma() {
+        for query in ["foo,bar", r"foo\(, ^bar", "a.*b,c,"] {
+            assert!(lists_patterns(query), "{query}");
+        }
+        for query in ["foo", "foo,", ",", r"\d{1,3}", "[^,]+x", "(a,b)"] {
+            assert!(!lists_patterns(query), "{query}");
+        }
     }
 
     #[test]
