@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use globset::GlobMatcher;
 use ignore::DirEntry;
@@ -68,6 +69,15 @@ struct Tree {
     extensions: Vec<String>,
     /// Whether ignore files hid something from the walk.
     ignored: bool,
+    /// The depth the caller gave, where it kept the walk out of folders.
+    cut: Option<Cut>,
+}
+
+/// Where a depth stopped the walk.
+struct Cut {
+    depth: usize,
+    /// How many folders at that depth it did not look into.
+    folders: usize,
 }
 
 /// The folders and the files at one depth, each in tree order.
@@ -126,13 +136,18 @@ pub(crate) fn list(request: Request<'_>) -> Result<String, Error> {
             depth,
             budget,
         } => {
-            let tree = tree(request.walk, depth, Some(&patterns), |_| Defines::default())?;
+            let (mut tree, unopened) =
+                tree(request.walk, depth, Some(&patterns), |_| Defines::default())?;
+            tree.cut = depth.filter(|_| unopened > 0).map(|depth| Cut {
+                depth,
+                folders: unopened,
+            });
             Ok(fit::tree(&tree, budget))
         }
-        Ask::Map { budget } => Ok(fit::tree(
-            &tree(request.walk, Some(MAP_DEPTH), None, names::read)?,
-            budget,
-        )),
+        Ask::Map { budget } => {
+            let (tree, _) = tree(request.walk, Some(MAP_DEPTH), None, names::read)?;
+            Ok(fit::tree(&tree, budget))
+        }
         Ask::Files {
             pattern,
             budget,
@@ -147,14 +162,16 @@ pub(crate) fn list(request: Request<'_>) -> Result<String, Error> {
     }
 }
 
-/// The tree of what [`found`] finds, each file with what `defines` says of it.
+/// The tree of what [`found`] finds, each file with what `defines` says of
+/// it, and how many folders `depth` kept the walk out of.
 fn tree(
     walk: Walk<'_>,
     depth: Option<usize>,
     patterns: Option<&[GlobMatcher]>,
     defines: impl Fn(&Path) -> Defines + Sync,
-) -> Result<Tree, Error> {
-    let (matched, extensions) = found(walk, depth, patterns)?;
+) -> Result<(Tree, usize), Error> {
+    let unopened = AtomicUsize::new(0);
+    let (matched, extensions) = found(walk, depth, patterns, &unopened)?;
     let files: Vec<_> = matched
         .par_iter()
         .map(|entry| {
@@ -167,10 +184,11 @@ fn tree(
         })
         .collect();
     let name = walk.scope.file_name().unwrap_or_else(|| OsStr::new("."));
-    Ok(Tree {
+    let tree = Tree {
         ignored: walk.config.has_skipped(),
         ..Tree::new(name, &files, extensions)
-    })
+    };
+    Ok((tree, unopened.into_inner()))
 }
 
 /// A matched file, before it has its place in the tree.
@@ -201,6 +219,7 @@ impl Tree {
             levels,
             extensions,
             ignored: false,
+            cut: None,
         }
     }
 }
@@ -245,7 +264,12 @@ impl<'a> Below<'a> {
 
 /// Previews are read for the files listed only.
 fn files<'a>(walk: Walk<'a>, pattern: &'a GlobMatcher) -> Result<Files<'a>, Error> {
-    let (matched, extensions) = found(walk, None, Some(std::slice::from_ref(pattern)))?;
+    let (matched, extensions) = found(
+        walk,
+        None,
+        Some(std::slice::from_ref(pattern)),
+        &AtomicUsize::new(0),
+    )?;
     let found = matched.len();
     let listed = matched
         .into_iter()
@@ -271,15 +295,21 @@ fn files<'a>(walk: Walk<'a>, pattern: &'a GlobMatcher) -> Result<Files<'a>, Erro
 /// The one walk: the files under `walk`, at most `depth` levels down, whose
 /// name or path below the scope matches one of `patterns`, or every one when
 /// there are none to match, in path order; and every file extension it saw,
-/// sorted.
+/// sorted. `unopened` counts the folders at `depth`, which it does not open.
 fn found(
     walk: Walk<'_>,
     depth: Option<usize>,
     patterns: Option<&[GlobMatcher]>,
+    unopened: &AtomicUsize,
 ) -> Result<(Vec<DirEntry>, Vec<String>), Error> {
     let mut builder = walk_builder(walk)?;
     builder.max_depth(depth);
-    let files = ParallelWalk::new(builder, walk.config).collect(|| {
+    let count = |folder: &DirEntry| {
+        if Some(folder.depth()) == depth {
+            unopened.fetch_add(1, Relaxed);
+        }
+    };
+    let files = ParallelWalk::new(builder, walk.config).collect_with_folders(count, || {
         let mut extensions = HashSet::new();
         move |path: &Path| {
             let extension = path.extension().and_then(OsStr::to_str);
@@ -525,7 +555,7 @@ pub(super) mod tests {
         let walk = Walk::new(&root, WalkConfig::default());
         let all = matcher("*");
 
-        let tree = tree(walk, None, None, names::read).unwrap();
+        let (tree, _) = tree(walk, None, None, names::read).unwrap();
         let files = files(walk, &all).unwrap();
         let printed = || {
             (

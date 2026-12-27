@@ -187,6 +187,42 @@ mod tests {
         assert!(out.contains("Cargo.toml"), "top-level toml kept: {out}");
     }
 
+    /// `depth` said "no matches" for files that lie below it, which reads as
+    /// proof that there are none.
+    #[test]
+    fn a_depth_that_stops_the_walk_is_named() {
+        let project = tempfile::tempdir().unwrap();
+        let sub = project.path().join("top/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.py"), "a = 1\n").unwrap();
+        std::fs::write(project.path().join("b.py"), "b = 1\n").unwrap();
+        let list = |pattern: &str, depth: Option<u64>| {
+            let mut args = serde_json::json!({
+                "patterns": [pattern],
+                "scope": project.path().to_str().unwrap(),
+            });
+            if let Some(depth) = depth {
+                args["depth"] = depth.into();
+            }
+            tool_list(&args, WalkConfig::default(), None).unwrap()
+        };
+        for (pattern, depth, shown) in [
+            ("top/**/*.py", 1, "no matches"),
+            ("top/**/*.py", 2, "no matches"),
+            ("**/*.py", 1, "b.py"),
+        ] {
+            let out = list(pattern, Some(depth));
+            let note = format!("Not looked into: 1 folder at `depth: {depth}`");
+            assert!(out.contains(shown) && out.contains(&note), "{out}");
+        }
+        for out in [list("top/**/*.py", Some(3)), list("top/**/*.py", None)] {
+            assert!(
+                out.contains("a.py") && !out.contains("looked into"),
+                "{out}"
+            );
+        }
+    }
+
     #[test]
     fn tool_list_relative_scope_absolute_root_resolves() {
         let tmp = tempfile::tempdir().unwrap();
