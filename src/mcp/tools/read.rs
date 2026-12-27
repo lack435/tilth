@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::read::{Related, Show, View};
+use crate::read::{Related, Show, View, is_heading, is_line_range};
 use tilth_core::program::cache::OutlineCache;
 
 use super::args::Args;
@@ -21,11 +21,27 @@ pub(super) struct Request<'a> {
     path: Option<&'a Path>,
     paths: Option<Vec<&'a str>>,
     section: Option<&'a str>,
-    sections: Option<Vec<&'a str>>,
+    sections: Option<Vec<String>>,
     full: bool,
     mode: Mode,
     budget: Option<u64>,
     root: Option<&'a Path>,
+}
+
+/// The sections `text` names, where it is clear which: a JSON array of them,
+/// one heading, or line ranges with commas between them.
+fn sections_in(text: &str) -> Option<Vec<String>> {
+    let text = text.trim();
+    if text.starts_with('[') {
+        return serde_json::from_str(text).ok();
+    }
+    if is_heading(text) {
+        return Some(vec![text.to_owned()]);
+    }
+    let ranges = text.split(',').map(str::trim);
+    ranges
+        .map(|range| is_line_range(range).then(|| range.to_owned()))
+        .collect()
 }
 
 /// How a read shows a file.
@@ -49,7 +65,7 @@ impl<'a> Request<'a> {
             path: args.string("path")?.map(Path::new),
             paths: args.strings("paths")?,
             section: args.string("section")?,
-            sections: args.strings("sections")?,
+            sections: args.strings_or_text("sections", sections_in)?,
             full: args.boolean("full")?.unwrap_or(false),
             mode: args.one_of("mode", &MODES)?.unwrap_or(Mode::Auto),
             budget: args.whole_number("budget", 1)?,
@@ -155,7 +171,7 @@ impl<'a> Request<'a> {
                 ));
             }
             Show::Sections {
-                ranges: ranges.into_iter().map(str::to_owned).collect(),
+                ranges,
                 anchors: edit_mode,
             }
         } else if let Some(range) = self.section {

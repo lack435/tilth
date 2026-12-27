@@ -133,7 +133,7 @@ fn read_definition(edit_mode: bool) -> Value {
                     "description": "Line range e.g. '45-89', or heading e.g. '## Architecture'. Bypasses smart view. Use `sections` for multiple ranges."
                 },
                 "sections": {
-                    "type": "array",
+                    "type": ["array", "string"],
                     "items": { "type": "string" },
                     "description": format!("Multiple ranges from the same file in one call. Each entry is a line range or heading. Emits each block in user-supplied order, separated by `─── lines X-Y ───` delimiters. Mutually exclusive with `section`. Capped at {MAX_SECTIONS} ranges.")
                 },
