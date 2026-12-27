@@ -1,9 +1,9 @@
 name: Test
 
-# The test suite on every platform a release ships a binary for. It runs
-# when a change can alter a test's outcome: the code, the tests, the
-# fuzz targets, the prompts the binary embeds, the documents and
-# `garden.json`, which tests compare with the code, the toolchain, the
+# The test suite on every platform a release ships a binary for, macOS only
+# after a merge. It runs when a change can alter a test's outcome: the code,
+# the tests, the fuzz targets, the prompts the binary embeds, the documents
+# and `garden.json`, which tests compare with the code, the toolchain, the
 # manifests or a workflow.
 on:
   push:
@@ -40,7 +40,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS runs after a merge: a pull request waited too long for a runner.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
