@@ -5,8 +5,8 @@
 
 Whether to release is the maintainer's to say; run neither before they have. `prepare` works on a
 branch of its own from origin/main, in this checkout, which must be clean. `publish` refuses a
-version whose pull request is not merged and reviewed, or while `main` is not green on it. Run again
-after it was interrupted, it goes on from the tag.
+version whose pull request is not merged and reviewed, or while `main` is not green on it. Either
+goes on where it stopped when it is run again: `prepare` on its branch, and `publish` from the tag.
 """
 
 import argparse
@@ -78,13 +78,17 @@ def version_in(manifest):
     return re.search(r'^version = "(.*)"', manifest, re.M)[1]
 
 
-def edit(name, old, new):
-    # As bytes, so that the file keeps its line ends.
-    path = ROOT / name
-    text = path.read_bytes().decode("utf-8")
-    unix = text.replace("\r\n", "\n")
-    out = raised(name, unix, old, new)
-    path.write_bytes((out.replace("\n", "\r\n") if unix != text else out).encode("utf-8"))
+def edit_all(old, new):
+    """Raises the version in every file, or in none when one does not say it as expected."""
+    edited = {}
+    for name in SAID_IN:
+        # As bytes, so that the file keeps its line ends.
+        text = (ROOT / name).read_bytes().decode("utf-8")
+        unix = text.replace("\r\n", "\n")
+        out = raised(name, unix, old, new)
+        edited[name] = out.replace("\n", "\r\n") if unix != text else out
+    for name, text in edited.items():
+        (ROOT / name).write_bytes(text.encode("utf-8"))
 
 
 def check_lockfiles():
@@ -111,12 +115,15 @@ def prepare(version, trailer, footer, is_dry):
     if numbers(version) <= numbers(old):
         raise Refused(f"{version} does not come after {old}")
     branch = f"release-{version}"
-    run("git", "switch", "-q", "--no-track", "-c", branch, "origin/main")
+    if run("git", "branch", "--show-current") != branch:
+        run("git", "switch", "-q", "--no-track", "-c", branch, "origin/main")
+    elif run("git", "merge-base", "origin/main", "HEAD") != run("git", "rev-parse", "origin/main"):
+        raise Refused(f"origin/main has moved on: merge it into {branch}, or start again without that branch")
     changes = merged_since(f"v{old}")
-    for name in SAID_IN:
-        edit(name, old, version)
-    message = f"chore: release {version}" + (f"\n\n{trailer}" if trailer else "")
-    run("git", "commit", "-q", "-a", "-m", message)
+    if version_in(run("git", "show", "HEAD:Cargo.toml")) != version:
+        edit_all(old, version)
+        message = f"chore: release {version}" + (f"\n\n{trailer}" if trailer else "")
+        run("git", "commit", "-q", "-a", "-m", message)
     check_lockfiles()
     shown(sys.executable, "tools/gate.py")
     body = f"Raises the version to `{version}`. Since `{old}`:\n\n" + "\n".join(changes or ["- nothing merged"])
