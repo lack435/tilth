@@ -296,7 +296,7 @@ mod tests {
         assert!(file.other_lines.is_empty(), "{file:#?}");
         assert_eq!(
             file.read_error.as_ref().map(ToString::to_string).as_deref(),
-            Some("larger than the 500 KB read limit")
+            Some("too large to read")
         );
     }
 

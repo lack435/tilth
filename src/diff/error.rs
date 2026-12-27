@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 
 use thiserror::Error;
-use tilth_core::program::{shown, source};
+use tilth_core::program::shown;
 
 use crate::error::Error;
 use crate::exit::Exit;
@@ -133,7 +133,7 @@ pub(crate) enum Unread {
     /// A patch holds the lines around each change alone.
     #[error("a patch does not hold the whole file")]
     InPatchAlone,
-    #[error("larger than the {} read limit", source::max_file_size_label())]
+    #[error("too large to read")]
     TooLarge,
 }
 

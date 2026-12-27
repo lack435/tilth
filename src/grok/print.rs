@@ -189,9 +189,8 @@ impl Page<'_> {
         for file in &answer.callees_maybe_in {
             let _ = writeln!(
                 out,
-                "callees may be defined in {} (over {}, not parsed)",
+                "callees may be defined in {} (too large to parse)",
                 rel(file, self.project()),
-                tilth_core::program::source::max_file_size_label()
             );
         }
     }
@@ -390,7 +389,7 @@ mod tests {
 
     #[test]
     fn a_skipped_file_leads_when_no_caller_or_test_was_found() {
-        let note = "> 1 file over 500 KB contains `f` and was not searched: huge.rs\n";
+        let note = "> 1 file too large to parse contains `f` and was not searched: huge.rs\n";
         let mut alone = bare();
         alone.skipped.too_large = vec!["/r/huge.rs".into()];
         let out = print(&alone, &request(1));

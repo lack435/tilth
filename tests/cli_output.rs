@@ -1331,7 +1331,8 @@ fn a_file_name_that_no_file_has_is_said_to_be_missing_and_searched() {
     assert!(out.contains("No `json` is defined in `Store`"), "{out}");
 }
 
-/// An engine's main source files pass 500 KB, and every search left them out.
+/// Code that people wrote is searched up to 1 MB, as an engine's main files pass
+/// 500 KB.
 /// Generated code, data, and code over 1 MB stay out, and an answer names
 /// them.
 #[test]
@@ -1366,7 +1367,7 @@ fn a_large_source_file_is_searched_and_other_large_files_are_named() {
 
     let symbol = answer(&["WantedCall", "--kind", "symbol"]);
     assert!(symbol.contains("own.cpp:1-1 [definition]"), "{symbol}");
-    let note = "4 files over 500 KB contain `WantedCall` and were not searched: ";
+    let note = "4 files too large to parse contain `WantedCall` and were not searched: ";
     assert!(symbol.contains(note), "{symbol}");
     for name in ["huge.cpp", "unit.gen.cpp", "made.cpp", "data.json"] {
         assert!(symbol.contains(name), "{name}: {symbol}");
@@ -1374,7 +1375,7 @@ fn a_large_source_file_is_searched_and_other_large_files_are_named() {
 
     let callers = answer(&["WantedCall", "--kind", "callers"]);
     assert!(callers.contains("own.cpp:2"), "{callers}");
-    let note = "3 files over 500 KB contain `WantedCall` and were not searched: ";
+    let note = "3 files too large to parse contain `WantedCall` and were not searched: ";
     assert!(callers.contains(note), "{callers}");
 }
 

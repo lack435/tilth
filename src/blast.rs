@@ -748,7 +748,9 @@ mod tests {
         .expect("blast radius");
         assert!(out.contains("target: 1 caller\n"), "{out}");
         assert!(
-            out.contains("\n> 1 file over 500 KB contains `target` and was not searched: big.rs"),
+            out.contains(
+                "\n> 1 file too large to parse contains `target` and was not searched: big.rs"
+            ),
             "{out}"
         );
     }

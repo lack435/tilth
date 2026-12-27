@@ -78,7 +78,7 @@ fn unsearched_note(result: &SearchResult) -> String {
             past.len(),
             format::noun(past.len(), "file", "files"),
             format::noun(past.len(), "holds", "hold"),
-            tilth_core::program::source::max_file_size_label(),
+            tilth_core::program::source::line_limit_label(),
             format::capped_list(past.iter().map(|p| rel(p, &result.scope)), FILES_SHOWN),
         );
     }

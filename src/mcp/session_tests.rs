@@ -163,7 +163,7 @@ fn repeat(n: usize, line: impl Fn(usize) -> String) -> String {
 }
 
 /// Each file's name and text. `engine.rs` has imports, doc comments and an
-/// `impl` with methods; `huge.rs` is over 500 KB, so its outline is capped
+/// `impl` with methods; `huge.rs` is over 1 MB, so its outline is capped
 /// and search skips it, and it has more functions than the cap; the Go
 /// file is a test file; `shape.h` is C++ behind a byte-order mark.
 fn files() -> [(&'static str, String); 7] {
@@ -180,7 +180,7 @@ fn files() -> [(&'static str, String); 7] {
     );
     let huge = repeat(150, |i| {
         format!("/// Adds {i}.\npub fn huge_{i}(x: u32) -> u32 {{\n    x + {i}\n}}\n\n")
-    }) + &format!("/*\n{}*/\n", "padding past the size limit\n".repeat(20_000));
+    }) + &format!("/*\n{}*/\n", "padding past the size limit\n".repeat(40_000));
     let tests = repeat(300, |i| {
         format!(
             "func TestIgnite{i}(t *testing.T) {{\n\tif ignite() != {i} {{\n\t\tt.Fatalf(\"step {i}\")\n\t}}\n}}\n\n"

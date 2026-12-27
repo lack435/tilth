@@ -1759,7 +1759,7 @@ fn an_imported_file_over_the_size_limit_is_named_under_the_callees() {
     }
     assert_eq!(
         rendered
-            .matches("callees may be defined in big.js (over 500 KB, not parsed)")
+            .matches("callees may be defined in big.js (too large to parse)")
             .count(),
         1,
         "{rendered}"

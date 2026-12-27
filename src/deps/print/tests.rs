@@ -730,7 +730,7 @@ fn a_skipped_file_holds_the_name_of_a_target_that_is_not_code() {
     result.target = PathBuf::from("/r/data.json");
     result.skipped_large = vec![PathBuf::from("/r/big.ts")];
     let out = print(&answered(result, false), u64::MAX);
-    let said = "\n\n> 1 file over 500 KB contains the name of `data.json` and was not \
+    let said = "\n\n> 1 file too large to parse contains the name of `data.json` and was not \
                 searched: big.ts\n\n> Only imports were searched.";
     assert!(out.contains(said), "{out}");
 }

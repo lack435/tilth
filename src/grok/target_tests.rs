@@ -499,8 +499,9 @@ fn grok_names_the_skipped_files_that_hold_an_undefined_name() {
     ] {
         write_fixture(tmp.path(), name, text);
     }
-    let large =
-        |name| format!("\n> 1 file over 500 KB contains `{name}` and was not searched: big.rs");
+    let large = |name| {
+        format!("\n> 1 file too large to parse contains `{name}` and was not searched: big.rs")
+    };
     let minified =
         |name| format!("\n> 1 minified file contains `{name}` and was not searched: x.min.js");
     for (target, notes) in [
