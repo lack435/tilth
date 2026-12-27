@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
+use ignore::DirEntry;
 
 use super::ImportLine;
 use super::bound::Names;
+use crate::bloom::BloomFilterCache;
 use crate::canonical;
 use crate::error::TilthError;
 use crate::imports::{Taken, resolves_imports};
@@ -279,11 +281,49 @@ pub(super) fn importers_of(
     let wanted: Vec<Wanted> = wanted
         .map(|(path, passes_on)| Wanted::new(path, passes_on, search))
         .collect();
-    let files = crate::search::walk::walker(search.walk)?
-        .collect(|| |file: &Path| ControlFlow::Continue(imports_one_of(file, &wanted, search)));
+    let files = crate::search::walk::walker(search.walk)?.collect(|| {
+        |file: &Path| ControlFlow::Continue(imports_one_of(file, &wanted, search, |_| {}))
+    });
     let (found, too_large) = split_scans(files);
     skipped_large.extend(too_large);
     Ok(found)
+}
+
+/// The files that import `target` itself, as [`importers_of`] finds them, and
+/// the code files, by path, that may hold one of `words`. A walk of a large
+/// tree costs the reading of its files, so this one looks for both: a file read
+/// for its imports is left out if `bloom` says it holds none of the words, and
+/// the search for calls reads the others alone.
+pub(super) fn direct_importers(
+    target: &(PathBuf, PassesOn),
+    search: Search<'_>,
+    words: &HashSet<&str>,
+    bloom: &BloomFilterCache,
+    skipped_large: &mut Vec<PathBuf>,
+) -> Result<(Vec<Importer>, Vec<DirEntry>), TilthError> {
+    let wanted = [Wanted::new(&target.0, &target.1, search)];
+    let files = crate::search::walk::walker(search.walk)?.collect(|| {
+        |file: &Path| {
+            // One that is not read here may hold any word.
+            let mut may_name = matches!(detect_file_type(file), FileType::Code(_));
+            let scan = imports_one_of(file, &wanted, search, |content| {
+                may_name = bloom.contains_any(file, content, words);
+            });
+            ControlFlow::Continue((may_name || scan.is_some()).then_some((may_name, scan)))
+        }
+    });
+    let (mut naming, mut scans) = (Vec::new(), Vec::new());
+    for (file, (may_name, scan)) in files {
+        if let Some(scan) = scan {
+            scans.push((file.clone(), scan));
+        }
+        if may_name {
+            naming.push(file);
+        }
+    }
+    let (found, too_large) = split_scans(scans);
+    skipped_large.extend(too_large);
+    Ok((found, naming))
 }
 
 /// A file whose importers a walk looks for, and the words that pre-filter it.
@@ -365,11 +405,12 @@ fn holds_in_any_case(text: &[u8], word: &[u8]) -> bool {
 }
 
 /// `file` as an `Importer` of one of the `wanted` targets, if its imports
-/// name one.
+/// name one. `read` is given its text, if that is read.
 fn imports_one_of(
     file: &Path,
     wanted: &[Wanted<'_>],
     search: Search<'_>,
+    read: impl FnOnce(&str),
 ) -> Option<Scan<Importer>> {
     let resolvable = matches!(
         detect_file_type(file),
@@ -384,23 +425,29 @@ fn imports_one_of(
         let modules: Vec<&str> = modules.collect();
         return crate::source::file_mentions(file, &modules).then_some(Scan::TooLarge);
     }
-    importer_from(file, wanted, search).map(Scan::Read)
+    let content = crate::source::read_source(file).ok().flatten()?;
+    read(&content);
+    importer_from(file, &content, wanted, search).map(Scan::Read)
 }
 
-/// `file`, under the size cap, as an `Importer` of one of the `wanted`
+/// `file`, whose text is `content`, as an `Importer` of one of the `wanted`
 /// targets.
-fn importer_from(file: &Path, wanted: &[Wanted<'_>], search: Search<'_>) -> Option<Importer> {
-    let content = crate::source::read_source(file).ok().flatten()?;
+fn importer_from(
+    file: &Path,
+    content: &str,
+    wanted: &[Wanted<'_>],
+    search: Search<'_>,
+) -> Option<Importer> {
     let wanted = wanted.iter();
     let wanted: Vec<&Wanted> = wanted
-        .filter(|wanted| wanted.can_be_taken_by(file, &content, search.manifests))
+        .filter(|wanted| wanted.can_be_taken_by(file, content, search.manifests))
         .collect();
     if wanted.is_empty() {
         return None;
     }
     let known = search.known.get(file).map(|known| Arc::clone(&known));
     let read = known.or_else(|| {
-        let read = Arc::new(FileImports::read(file, &content, search.manifests)?);
+        let read = Arc::new(FileImports::read(file, content, search.manifests)?);
         search.known.insert(file.to_path_buf(), Arc::clone(&read));
         Some(read)
     })?;
@@ -408,7 +455,7 @@ fn importer_from(file: &Path, wanted: &[Wanted<'_>], search: Search<'_>) -> Opti
     let uses = |module: Option<&str>, name: &str| {
         module.map_or_else(
             || mentions(content.as_bytes(), name),
-            |module| is_reached_through(&content, module, name),
+            |module| is_reached_through(content, module, name),
         )
     };
     let mut importer = Importer {

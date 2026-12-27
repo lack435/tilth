@@ -3,6 +3,9 @@
 use std::fmt::Write as _;
 use std::fs;
 
+use ignore::DirEntry;
+
+use super::importers::importers_of;
 use super::offers::exported_names;
 use super::*;
 use crate::imports::resolves_imports;
@@ -2226,6 +2229,52 @@ fn an_include_of_another_name_is_not_looked_for() {
     let asked = manifests.headers.files.iter();
     let rows = asked.filter(|asked| asked.key().ends_with("Row.h"));
     assert_eq!(rows.count(), 0);
+}
+
+/// The walk for a file's importers leaves the search for calls the files that
+/// may hold a name, those it does not read among them: one too large, and one
+/// of a language whose imports it cannot follow.
+#[test]
+fn the_walk_for_importers_leaves_out_the_files_that_name_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let limit = usize::try_from(crate::source::MAX_FILE_SIZE).unwrap();
+    let big = format!("{}void f() {{ settle(); }}\n", "// pad\n".repeat(limit / 7));
+    write_tree(
+        tmp.path(),
+        &[
+            ("till.h", "void settle();\n"),
+            ("big.cpp", &big),
+            ("calls.cpp", "void g() { settle(); }\n"),
+            ("includes.cpp", "#include \"till.h\"\n"),
+            ("notes.txt", "settle\n"),
+            ("other.cpp", "void h() { unsettled(); }\n"),
+            ("other.swift", "func h() {}\n"),
+        ],
+    );
+    let root = &canonical::path(tmp.path()).unwrap();
+    let till = root.join("till.h");
+    let manifests = Manifests::within(root, &Flag::default());
+    let search = Search {
+        walk: Walk::new(root, WalkConfig::default()),
+        manifests: &manifests,
+        names: &[],
+        known: &DashMap::new(),
+        through: false,
+    };
+    let bloom = BloomFilterCache::new();
+    let target = (till.clone(), PassesOn::Module);
+    let words = HashSet::from(["settle"]);
+    let (importers, naming) =
+        direct_importers(&target, search, &words, &bloom, &mut Vec::new()).unwrap();
+    let importers: Vec<&Path> = importers.iter().map(|i| i.path.as_path()).collect();
+    assert_eq!(importers, [root.join("includes.cpp")]);
+    let naming: Vec<_> = naming.iter().map(DirEntry::file_name).collect();
+    assert_eq!(naming, ["big.cpp", "calls.cpp", "other.swift", "till.h"]);
+
+    let found = analyze_deps(&till, root, &bloom, WalkConfig::default()).unwrap();
+    let used_by: Vec<&Path> = found.used_by.iter().map(|d| d.path.as_path()).collect();
+    assert_eq!(used_by, [root.join("includes.cpp"), root.join("calls.cpp")]);
+    assert_eq!(found.skipped_large, [root.join("big.cpp")]);
 }
 
 /// A page that is loaded only when it is shown has a file that uses it.
