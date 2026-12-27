@@ -10,7 +10,7 @@ use crate::lang::entries::{DocMarks, header, header_end, header_start};
 use crate::lang::import_rules::{
     Binding, Import, ImportRules, Reference, Resolver, Statements, Target, module_by_stem, text,
 };
-use crate::lang::macros::{is_annotation, is_export, misread};
+use crate::lang::macros::{TYPE_WORDS, is_annotated, is_export, misread, work};
 use crate::lang::spec::{
     CallForms, EntryRules, LangSpec, NameRule, OutlineWords, StdlibRule, StripFamily, TestRules,
 };
@@ -507,9 +507,7 @@ fn has_cpp_syntax(src: &str) -> bool {
         let cpp = match word {
             "class" => {
                 matches!(at(i + 1), Some(Ident(_)))
-                    && toks[i + 2..]
-                        .iter()
-                        .map(|t| t.0)
+                    && head_after(&toks[i + 1..])
                         .find(|t| {
                             matches!(t, Punct(b'{' | b':' | b';' | b'(' | b')' | b'=' | b'}'))
                         })
@@ -527,7 +525,7 @@ fn has_cpp_syntax(src: &str) -> bool {
             // ends before a brace. C23 has `enum side : int {` too, but C's
             // grammar reads few of the types it can name.
             "struct" | "enum" => {
-                let mut head = toks[i + 1..].iter().map(|t| t.0);
+                let mut head = head_after(&toks[i + 1..]);
                 let mut after_name = head.by_ref().skip_while(|t| matches!(t, Ident(_)));
                 after_name.next() == Some(Punct(b':'))
                     && matches!(at(i + 1), Some(Ident(_)))
@@ -558,7 +556,6 @@ fn has_cpp_syntax(src: &str) -> bool {
                     && matches!(at(i + 1), Some(Punct(sign)) if is_sign(sign))
                     && (at(i + 1) != Some(Punct(b'=')) || at(i + 2) == Some(Punct(b'=')))
             }
-            _ if is_annotation(word) && at(i + 1) == Some(Punct(b'(')) => true,
             // `a::b`, but not a C23 attribute `[[gnu::unused]]`.
             _ => {
                 attribute_depth == 0
@@ -571,7 +568,15 @@ fn has_cpp_syntax(src: &str) -> bool {
             return true;
         }
     }
-    false
+    is_annotated(src)
+}
+
+/// The tokens of `toks`, which follow the `struct` or the like of a type, up
+/// to the next such word.
+fn head_after<'s>(toks: &[(Token<'s>, bool)]) -> impl Iterator<Item = Token<'s>> {
+    let toks = toks.iter().map(|t| t.0);
+    let read = toks.inspect(|_| work::add(1));
+    read.take_while(|t| !matches!(t, Token::Ident(word) if TYPE_WORDS.contains(word)))
 }
 
 fn is_external(source: &str) -> bool {
@@ -699,11 +704,30 @@ mod tests {
             "int f(int operator, int override, int using);\n#define G(a, b) (operator == (a) & (b))\n",
             "int f(char *const);\nint operator[4];\nstatic int using = 1;\n",
             "#define MASK(x) (sizeof(int) & (x))\nint a = x & y;\n",
+            "int UFUNCTION(int x);\nint UMETA(int x);\nint y = UPROPERTY(1);\n",
             "/* struct a : b { */\nconst char *s = \"struct a : b {\";\n",
         ] {
             for src in [src.to_owned(), src.replace('\n', "\r\n")] {
                 assert_eq!(header(&src), FileType::Code(Lang::C), "{src:?}");
             }
+        }
+    }
+
+    /// However a header is broken off or repeats itself, no part of it is
+    /// read again for each type before it.
+    #[test]
+    fn a_malformed_header_is_read_a_few_times() {
+        for part in [
+            "struct a : b ",
+            "enum a : b, ",
+            "struct ",
+            "enum a ",
+            "class a ",
+            "class a b ",
+        ] {
+            let text = part.repeat(100_000 / part.len());
+            let read = work::of(|| has_cpp_syntax(&text));
+            assert!(read <= 8 * text.len(), "{part:?}: {read} of {}", text.len());
         }
     }
 

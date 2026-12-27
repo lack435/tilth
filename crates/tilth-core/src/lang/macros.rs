@@ -34,7 +34,9 @@ const INSIDE: &[&str] = &[
     "UPARAM",
 ];
 
-const TYPE_WORDS: &[&str] = &["class", "struct", "union", "enum"];
+/// No look ahead passes one of these, so none reads what the next one from
+/// such a word does.
+pub(crate) const TYPE_WORDS: &[&str] = &["class", "struct", "union", "enum"];
 
 /// Whether `word` names what a module of Unreal exports by: `CORE_API`.
 pub(crate) fn is_export(word: &str) -> bool {
@@ -50,8 +52,18 @@ fn is_macro_shaped(word: &str) -> bool {
 }
 
 /// Whether `word` is an annotation of Unreal: `UPROPERTY`.
-pub(crate) fn is_annotation(word: &str) -> bool {
+fn is_annotation(word: &str) -> bool {
     word.starts_with(['U', 'G']) && (STATEMENTS.contains(&word) || INSIDE.contains(&word))
+}
+
+/// Whether an annotation of Unreal stands in `text`, and not a function of the
+/// code's own with the name of one.
+pub(crate) fn is_annotated(text: &str) -> bool {
+    let mut macros = misread(text).into_iter();
+    macros.any(|at| {
+        let name = text[at].split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        name.into_iter().next().is_some_and(is_annotation)
+    })
 }
 
 /// The bytes of each macro in `text` that the grammar misreads, with its
@@ -131,6 +143,13 @@ const fn is_word_byte(b: u8) -> bool {
 
 impl<'t> Scanner<'t> {
     fn next(&mut self) -> Option<Token<'t>> {
+        let from = self.at;
+        let token = self.read();
+        work::add(self.at - from);
+        token
+    }
+
+    fn read(&mut self) -> Option<Token<'t>> {
         let bytes = self.text.as_bytes();
         loop {
             let start = self.at;
@@ -324,6 +343,15 @@ impl<'t> Scanner<'t> {
     fn annotation_end(self, before: Option<Token>, token: Token, word: &str) -> Option<usize> {
         let mut after = self;
         after.skip_arguments()?;
+        // `int UE_DEPRECATED(int a);` declares a function, and
+        // `int old UE_DEPRECATED(5.1, "x");` a variable.
+        let declares = || {
+            let mut inside = self;
+            inside.next();
+            INSIDE.contains(&word)
+                && after.peek() == Some(Kind::Sign(b';'))
+                && inside.peek() != Some(Kind::Value)
+        };
         let stands = before.is_none_or(|before| match before.kind {
             // `int UCLASS(int a);`. A macro without arguments may stand on
             // the line above.
@@ -336,7 +364,7 @@ impl<'t> Scanner<'t> {
                 matches!(sign, b';' | b'{' | b'}' | b':' | b')' | b'>' | b',' | b']')
             }
         });
-        (stands && after.peek() != Some(Kind::Sign(b'{'))).then_some(after.at)
+        (stands && after.peek() != Some(Kind::Sign(b'{')) && !declares()).then_some(after.at)
     }
 
     /// Whether the export macro just read stands before a declaration, or in
@@ -368,13 +396,16 @@ impl<'t> Scanner<'t> {
         let mut macros = Vec::new();
         let mut only_exports = true;
         let mut is_class = keyword == "class";
+        if keyword == "enum" && matches!(self.peek(), Some(Kind::Word("class" | "struct"))) {
+            is_class = self.next()?.kind == Kind::Word("class");
+        }
         // The last word, which is a macro if another follows.
         let mut name: Option<Token> = None;
         let end = loop {
             let token = self.next()?;
             match token.kind {
                 Kind::Word("final" | "sealed" | "abstract") if name.is_some() => break b'f',
-                Kind::Word(word) if TYPE_WORDS.contains(&word) => is_class |= word == "class",
+                Kind::Word(word) if TYPE_WORDS.contains(&word) => return None,
                 Kind::Word("alignas" | "__declspec" | "__attribute__") => self.skip_arguments()?,
                 Kind::Word(_) => {
                     if let Some(Token { kind, start, end }) = name.replace(token) {
@@ -455,6 +486,30 @@ impl<'t> Scanner<'t> {
     }
 }
 
+/// How much the scans of a text read, which a test holds to its length.
+pub(crate) mod work {
+    #[cfg(test)]
+    thread_local! {
+        static DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(not(test))]
+    pub(crate) const fn add(_: usize) {}
+
+    #[cfg(test)]
+    pub(crate) fn add(read: usize) {
+        DONE.set(DONE.get() + read);
+    }
+
+    /// What `scan` reads.
+    #[cfg(test)]
+    pub(crate) fn of<T>(scan: impl FnOnce() -> T) -> usize {
+        let before = DONE.get();
+        scan();
+        DONE.get() - before
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +585,11 @@ mod tests {
                 &["UPARAM(ref)"; 2],
             ),
             (
+                "struct S { int old UE_DEPRECATED(5.1, \"x\"); int a; };",
+                &["UE_DEPRECATED(5.1, \"x\")"],
+            ),
+            ("static UPARAM(ref) const int& f();", &["UPARAM(ref)"]),
+            (
                 "using A UE_DEPRECATED(5, \"\") = B;",
                 &["UE_DEPRECATED(5, \"\")"],
             ),
@@ -572,6 +632,8 @@ mod tests {
             "void UCLASS() { }",
             "int UFUNCTION(int a); int b = UFUNCTION(1); g(UFUNCTION(1));",
             "int UMETA; int UPROPERTY[2];",
+            "int UE_DEPRECATED(int value); int UMETA(); Box<int> UPARAM(int a);",
+            "int UE_DEPRECATED(int value) { return UMETA(value); }",
             "SLATE_ARGUMENT_DEPRECATED(int, Rate)",
             // A type that is only used, however it is spelled.
             "struct RECT bounds() { return r; }",
@@ -623,6 +685,49 @@ mod tests {
             let length = next(40);
             let text: String = (0..length).map(|_| PARTS[next(PARTS.len())]).collect();
             masked(&text);
+        }
+    }
+
+    /// However a text is broken off or repeats itself, no part of it is read
+    /// again for each macro or type before it.
+    #[test]
+    fn a_malformed_text_is_read_a_few_times() {
+        for part in [
+            "class A_API ",
+            "class A_API B_API ",
+            "enum class A_API ",
+            "enum ",
+            "enum class ",
+            "struct A_API B : ",
+            "struct A_API B : C, ",
+            "class [[a ",
+            "class [[",
+            "class alignas(",
+            "class ALIGN(16 ",
+            "class A(1) ",
+            "UMETA(",
+            "UMETA(a ",
+            "UPROPERTY((",
+            "A_API ",
+            "A_API /* a */ ",
+            "a UE_DEPRECATED(5) ",
+            "class /* ",
+            "class A_API R\"x( ",
+            "R\"",
+            "UMETA(\"",
+            "UMETA(R\"x(",
+            "class A_API\n#define B \\\n",
+            "((((",
+        ] {
+            let text = part.repeat(100_000 / part.len());
+            for text in [
+                text.clone(),
+                format!("class A_API {text}"),
+                format!("UMETA({text}"),
+            ] {
+                let read = work::of(|| misread(&text));
+                assert!(read <= 8 * text.len(), "{part:?}: {read} of {}", text.len());
+            }
         }
     }
 
