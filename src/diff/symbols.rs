@@ -291,10 +291,10 @@ fn structural_hash(node: Node, parsed: &Parsed, names: &[Range<usize>]) -> u64 {
     let mut hasher = DefaultHasher::new();
     hash_structure(node, parsed.text(), names, &mut hasher);
     let within = node.byte_range();
-    for at in parsed.macros() {
-        if within.start <= at.start && at.end <= within.end {
-            one_spaced(&parsed.text()[at]).hash(&mut hasher);
-        }
+    let macros = parsed.macros();
+    let first = macros.partition_point(|at| at.start < within.start);
+    for at in macros[first..].iter().take_while(|at| at.end <= within.end) {
+        one_spaced(&parsed.text()[at.clone()]).hash(&mut hasher);
     }
     hasher.finish()
 }

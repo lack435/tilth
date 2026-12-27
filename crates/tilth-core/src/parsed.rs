@@ -17,7 +17,8 @@ pub struct Parsed {
     text: String,
     lang: Lang,
     tree: tree_sitter::Tree,
-    macros: Vec<Misread>,
+    misread: Vec<Misread>,
+    macros: Vec<Range<usize>>,
 }
 
 impl Parsed {
@@ -47,15 +48,16 @@ impl Parsed {
         parse: fn(&tree_sitter::Language, &str) -> Option<tree_sitter::Tree>,
     ) -> Option<Self> {
         let grammar = outline_language(lang)?;
-        let macros = spec(lang).macros.map_or_else(Vec::new, |find| find(&text));
-        let tree = parse(&grammar, &without(&text, &macros))?;
+        let misread = spec(lang).macros.map_or_else(Vec::new, |find| find(&text));
+        let tree = parse(&grammar, &without(&text, &misread))?;
         #[cfg(any(test, feature = "test-fixtures"))]
         parses::count(&text);
         Some(Self {
             text,
             lang,
             tree,
-            macros,
+            macros: misread.iter().map(|found| found.at.clone()).collect(),
+            misread,
         })
     }
 
@@ -75,8 +77,8 @@ impl Parsed {
     /// written, in order.
     #[doc(hidden)]
     #[must_use]
-    pub fn macros(&self) -> Vec<Range<usize>> {
-        self.macros.iter().map(|found| found.at.clone()).collect()
+    pub fn macros(&self) -> &[Range<usize>] {
+        &self.macros
     }
 
     /// The text parsed with the side of each merge conflict that this parse
@@ -85,11 +87,13 @@ impl Parsed {
     #[must_use]
     pub fn unread_sides(&self) -> Option<(Self, Vec<LineRange>)> {
         let grammar = outline_language(self.lang)?;
-        let (tree, lines) = unread_sides(&grammar, &without(&self.text, &self.macros), &self.tree)?;
+        let (tree, lines) =
+            unread_sides(&grammar, &without(&self.text, &self.misread), &self.tree)?;
         let other = Self {
             text: self.text.clone(),
             lang: self.lang,
             tree,
+            misread: self.misread.clone(),
             macros: self.macros.clone(),
         };
         Some((other, lines))

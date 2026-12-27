@@ -179,6 +179,18 @@ fn naming(word: &str) -> Option<(&'static str, usize)> {
     })
 }
 
+/// The macros of [`naming`] that `text` itself defines: what they declare is
+/// its own affair.
+fn defined_anew(text: &str) -> Vec<&str> {
+    let defined = text.lines().filter_map(|line| {
+        let line = line.trim_start().strip_prefix('#')?;
+        let line = line.trim_start().strip_prefix("define")?.trim_start();
+        let end = line.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        Some(&line[..end.unwrap_or(line.len())])
+    });
+    defined.filter(|word| naming(word).is_some()).collect()
+}
+
 /// A part of a text that the grammar misreads.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Misread {
@@ -205,6 +217,8 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
     let mut looked = 0;
     // Where the head of a type ends of which all parts were found.
     let mut head_end = 0;
+    // The macros that declare a name in Unreal and that the text defines anew.
+    let mut own: Option<Vec<&str>> = None;
     while let Some(token) = scanner.next() {
         let mut last = Some(token);
         scopes.pass(before, token);
@@ -233,6 +247,10 @@ pub(crate) fn misread(text: &str) -> Vec<Misread> {
                 }
             } else if let Some((parts, end)) = naming(word)
                 .filter(|_| scopes.holds_declarations())
+                .filter(|_| {
+                    !own.get_or_insert_with(|| defined_anew(text))
+                        .contains(&word)
+                })
                 .and_then(|(reads, nth)| scanner.named(before, token, reads, nth))
             {
                 found.extend(parts);
@@ -627,6 +645,7 @@ impl<'t> Scanner<'t> {
         let open = self.at;
         // The one word that is argument `nth`, and the commas around it. The
         // types of the others are written as in a declaration: `class Till*`.
+        // The preprocessor parts `TMap<int, int>` at its comma too.
         let (mut name, mut words) = (None, 0_usize);
         let (mut comma_before, mut comma_after) = (None, None);
         let (mut depth, mut argument) = (0_usize, 0_usize);
@@ -672,10 +691,15 @@ impl<'t> Scanner<'t> {
         }
         let is_ended = self.peek() == Some(Kind::Sign(b';'));
         match comma_after {
-            Some(comma) if is_ended && reads != VARIABLE => parts.push(Misread {
-                at: name.end..comma.end,
-                reads: "(",
-            }),
+            Some(comma) if is_ended && reads != VARIABLE => {
+                if name.end < comma.start {
+                    parts.push(Misread::blank(name.end..comma.start));
+                }
+                parts.push(Misread {
+                    at: comma.start..comma.end,
+                    reads: "(",
+                });
+            }
             _ if is_ended => parts.push(Misread::blank(name.end..end)),
             _ => {
                 if name.end < end - 1 {
@@ -873,6 +897,7 @@ impl<'t> Scanner<'t> {
         // Of each open conditional, where the sides left out start.
         let mut open: Vec<Option<usize>> = Vec::new();
         let mut depth = 0_usize;
+        let mut before = None;
         loop {
             let from = self.at;
             let token = self.next()?;
@@ -913,6 +938,14 @@ impl<'t> Scanner<'t> {
                 Kind::Sign(b'{') => {
                     return (open.is_empty() && !found.is_empty()).then_some((found, token.start));
                 }
+                // `struct Till run() {`
+                Kind::Sign(b'(')
+                    if depth == 0
+                        && !matches!(before, Some(Kind::Word(word))
+                            if is_macro_shaped(word) || NO_FUNCTIONS.contains(&word)) =>
+                {
+                    return None;
+                }
                 Kind::Sign(b'(' | b'<') => depth += 1,
                 // `template <class T>`, and the type of a parameter.
                 Kind::Sign(b')' | b'>') => depth = depth.checked_sub(1)?,
@@ -920,6 +953,7 @@ impl<'t> Scanner<'t> {
                 Kind::Word(word) if TYPE_WORDS.contains(&word) => return None,
                 _ => {}
             }
+            before = Some(token.kind);
         }
     }
 
@@ -1492,6 +1526,13 @@ mod tests {
         }
     }
 
+    /// Both sides of a conditional stay where the brace is that of a function.
+    #[test]
+    fn a_conditional_in_the_head_of_a_function_stays() {
+        let text = "struct Till\n#if A\n*\n#else\n&\n#endif\nrun()\n{\n}\n";
+        assert_eq!(misread(text), []);
+    }
+
     #[test]
     fn a_name_that_a_macro_declares_is_defined() {
         for (text, expected) in [
@@ -1519,6 +1560,15 @@ mod tests {
             (
                 "namespace shop\n{\nUE_DEFINE_GAMEPLAY_TAG_COMMENT(TAG_Open, \"Till.Open\", \"(a, b)\")\nDEFINE_LOG_CATEGORY_CLASS(Till, LogTill);\n}\n",
                 &["module shop:1", "variable TAG_Open:3", "variable LogTill:4"],
+            ),
+            (
+                "DECLARE_DELEGATE_OneParam(\n\tFShut\n\t,\n\tint32\n);\nDECLARE_DELEGATE_RetVal(\n\tbool\n,\nFCount\n);\nint a;\n",
+                &["type FShut:2", "type FCount:9", "variable a:11"],
+            ),
+            // One that the text defines anew.
+            (
+                "#define DECLARE_DELEGATE(Name) int Name\nDECLARE_DELEGATE(shut);\nDECLARE_EVENT(Till, FOpened);\n",
+                &["macro DECLARE_DELEGATE:1", "type FOpened:3"],
             ),
             // No such macro, and one that is only used or defined.
             (
