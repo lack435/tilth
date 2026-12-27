@@ -35,8 +35,11 @@ const INSIDE: &[&str] = &[
     "UPARAM",
 ];
 
-/// What the parser is given for a macro that declares a type, and a variable.
-const TYPE: &str = "typedef int";
+/// What the parser is given for the name of a macro that declares a type, one
+/// that says what it returns, and a variable. What a type is called with stays:
+/// `typedef void FShut(int32);`.
+const TYPE: &str = "typedef void";
+const RETURNING: &str = "typedef";
 const VARIABLE: &str = "int";
 
 /// The macros of Unreal that declare a name: what for, and which argument it
@@ -167,11 +170,12 @@ fn naming(word: &str) -> Option<(&'static str, usize)> {
     }
     DELEGATES.iter().find_map(|(name, nth)| {
         let calls = word.strip_prefix(name)?;
-        let returns = calls.starts_with("_RetVal");
-        let calls = calls.strip_prefix("_RetVal").unwrap_or(calls);
+        let returns = calls.strip_prefix("_RetVal").filter(|_| *nth == 0);
+        let calls = returns.unwrap_or(calls);
         let takes = calls.ends_with("Param") || calls.ends_with("Params");
+        let reads = if returns.is_some() { RETURNING } else { TYPE };
         (calls.is_empty() || calls.starts_with('_') && takes)
-            .then_some((TYPE, nth + usize::from(returns)))
+            .then_some((reads, nth + usize::from(returns.is_some())))
     })
 }
 
@@ -191,7 +195,7 @@ impl Misread {
 
 /// Each macro in `text` that the grammar misreads, with its arguments, and
 /// each conditional in the head of a type, in order. None is in a comment or a
-/// string. One that declares a name is two or three parts around the name.
+/// string. One that declares a name is some parts around the name.
 pub(crate) fn misread(text: &str) -> Vec<Misread> {
     let mut found = Vec::new();
     let mut scanner = Scanner { text, at: 0 };
@@ -620,16 +624,23 @@ impl<'t> Scanner<'t> {
         if !starts || self.next()?.kind != Kind::Sign(b'(') {
             return None;
         }
-        // The one word that is argument `nth`. The types of the others are
-        // written as in a declaration: `class Till*`.
-        let mut name = None;
-        let (mut depth, mut argument, mut words) = (0_usize, 0_usize, 0_usize);
+        let open = self.at;
+        // The one word that is argument `nth`, and the commas around it. The
+        // types of the others are written as in a declaration: `class Till*`.
+        let (mut name, mut words) = (None, 0_usize);
+        let (mut comma_before, mut comma_after) = (None, None);
+        let (mut depth, mut argument) = (0_usize, 0_usize);
         loop {
             let token = self.next()?;
             match token.kind {
                 Kind::Sign(b')') if depth == 0 => break,
                 Kind::Sign(b',') if depth == 0 => {
                     argument += 1;
+                    if argument == nth {
+                        comma_before = Some(token);
+                    } else if argument == nth + 1 {
+                        comma_after = Some(token);
+                    }
                     continue;
                 }
                 Kind::Sign(b'(') => depth += 1,
@@ -646,22 +657,36 @@ impl<'t> Scanner<'t> {
         }
         let end = self.at;
         let name = name.filter(|name| words == 1 && matches!(name.kind, Kind::Word(_)))?;
-        let head = Misread {
-            at: token.start..name.start,
+        let mut parts = Vec::new();
+        let head = |end| Misread {
+            at: token.start..end,
             reads,
         };
+        match comma_before {
+            // The type returned stands before the name as it does in code.
+            Some(comma) if reads == RETURNING => {
+                parts.push(head(open));
+                parts.push(Misread::blank(comma.start..name.start));
+            }
+            _ => parts.push(head(name.start)),
+        }
         let is_ended = self.peek() == Some(Kind::Sign(b';'));
-        let parts = if is_ended {
-            vec![head, Misread::blank(name.end..end)]
-        } else {
-            let sign = Misread {
-                at: end - 1..end,
-                reads: ";",
-            };
-            let mut parts = vec![head, Misread::blank(name.end..end - 1), sign];
-            parts.retain(|part| !part.at.is_empty());
-            parts
-        };
+        match comma_after {
+            Some(comma) if is_ended && reads != VARIABLE => parts.push(Misread {
+                at: name.end..comma.end,
+                reads: "(",
+            }),
+            _ if is_ended => parts.push(Misread::blank(name.end..end)),
+            _ => {
+                if name.end < end - 1 {
+                    parts.push(Misread::blank(name.end..end - 1));
+                }
+                parts.push(Misread {
+                    at: end - 1..end,
+                    reads: ";",
+                });
+            }
+        }
         Some((parts, end))
     }
 

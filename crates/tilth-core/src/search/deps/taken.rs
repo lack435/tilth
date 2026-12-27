@@ -1086,6 +1086,25 @@ mod tests {
         );
     }
 
+    /// The types a delegate of Unreal is called with, and the one it returns.
+    #[test]
+    fn cpp_names_are_also_those_in_a_macro_that_declares_a_name() {
+        let files = [
+            (
+                "main.hpp",
+                "#include \"shop.hpp\"\n\nDECLARE_DELEGATE_TwoParams(FShut, const FTill&, ESide);\nDECLARE_DELEGATE_RetVal_OneParam(TArray<FCoin>, FCount, class FLid*);\n",
+            ),
+            (
+                "shop.hpp",
+                "struct FTill {};\nenum class ESide { L };\nstruct FCoin {};\nclass FLid {};\nclass FOther {};\n",
+            ),
+        ];
+        assert_eq!(
+            takes("main.hpp", &files),
+            ["shop.hpp: ESide FCoin FLid FTill"]
+        );
+    }
+
     /// A header can hold a function's prototype alone. A file that defines the
     /// function itself takes none.
     #[test]
