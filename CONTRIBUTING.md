@@ -21,7 +21,7 @@ Thanks for your interest. A change that does one thing is the easiest to land.
 
 After you edit `prompts/`, run `scripts/regen-agents-md.sh`, which writes `AGENTS.md` from it.
 
-CI runs these checks on Linux, macOS and Windows, and a few more. [CLAUDE.md](./CLAUDE.md) lists them, with the project's rules and layout.
+CI runs these checks on Linux and Windows, and a few more. [CLAUDE.md](./CLAUDE.md) lists them, with the project's rules and layout.
 
 ## What helps
 
