@@ -297,6 +297,24 @@ python benchmark/compare_versions.py benchmark/results/old.jsonl benchmark/resul
 
 Results are written to `benchmark/results/benchmark_<timestamp>_<model>.jsonl`. Each line is a JSON object with task name, mode, cost, token counts, correctness, and tool sequence.
 
+### Definition accuracy
+
+`benchmark/accuracy/accuracy.py` measures how often `tilth_search` and `tilth_grok` find a definition, without an agent. It needs only Python and drives any tilth binary over MCP.
+
+```bash
+# Hand-labelled C++, C# and Python files. The gate and CI run this against target/debug/tilth.
+python benchmark/accuracy/accuracy.py fixture --check
+python benchmark/accuracy/accuracy.py fixture --update-baseline
+
+# Compare binaries on declarations picked from real trees
+python benchmark/accuracy/accuracy.py sample --root /path/to/tree --probes benchmark/accuracy/local/probes.json \
+  --bin old=/path/to/old/tilth --bin new=target/release/tilth --details benchmark/accuracy/local/details.json
+```
+
+**`fixture`** looks up every name labelled in `benchmark/accuracy/fixture/`. A trailing `//@ method Run` (`#@` in Python) labels a definition, and `//! call Run` a line that must not be reported as a definition of `Run`. tilth sees a copy without the markers. `baseline.json` lists the known failures. `--check` fails on a new failure and also on a listed one that now passes, so run `--update-baseline` and commit the result when a change improves accuracy.
+
+**`sample`** picks declarations by regex, saves them to the probes file and reuses that file afterwards, so later runs ask the same questions. The regexes are approximate: compare binaries with it rather than reading the numbers as absolute. The output has no paths or names in it. The probes and details files do, so the script refuses to write them where git could pick them up; `benchmark/accuracy/local/` is ignored.
+
 ### Task definitions
 
 Tasks are in `benchmark/tasks/`. Each specifies `repo`, `prompt`, `ground_truth` (correctness strings), and `task_type` (`"read"` / `"navigate"` / `"edit"`). There is no `difficulty` field on `Task` — the easy/medium/hard tier is recorded in the task class docstring.
