@@ -332,22 +332,12 @@ impl Commit {
         let mut steps = path.split('/');
         let mut folder = PathBuf::new();
         while let Some(step) = steps.next() {
-            let mut entries = self.children(&folder)?;
-            let name = |entry: &Listed| {
-                entry
-                    .path
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .map(str::to_owned)
+            let own = as_git(&folder.join(step)).unwrap_or_default();
+            let entry = match self.list(&[], &own)?.pop() {
+                None if cfg!(windows) => self.alike(&folder, step)?,
+                entry => entry,
             };
-            let is_same = |entry: &Listed| name(entry).as_deref() == Some(step);
-            let is_alike = |entry: &Listed| {
-                cfg!(windows)
-                    && name(entry).is_some_and(|name| name.to_lowercase() == step.to_lowercase())
-            };
-            let at = entries.iter().position(is_same);
-            let at = at.or_else(|| entries.iter().position(is_alike));
-            let entry = entries.swap_remove(at.ok_or_else(|| self.not_there(asked))?);
+            let entry = entry.ok_or_else(|| self.not_there(asked))?;
             let rest: Vec<&str> = steps.clone().collect();
             if entry.kind != Kind::Folder || rest.is_empty() {
                 return Ok((entry, rest));
@@ -355,6 +345,16 @@ impl Commit {
             folder = entry.path;
         }
         Err(self.not_there(asked).into())
+    }
+
+    /// The entry of `folder` that has the name `name` in another case.
+    fn alike(&self, folder: &Path, name: &str) -> Result<Option<Listed>, GitError> {
+        let name = name.to_lowercase();
+        let is_alike = |entry: &Listed| {
+            let own = entry.path.file_name().and_then(OsStr::to_str);
+            own.is_some_and(|own| own.to_lowercase() == name)
+        };
+        Ok(self.children(folder)?.into_iter().find(is_alike))
     }
 
     /// Where `link` leads, or `None` out of the repository.
@@ -808,12 +808,7 @@ fn path_of(bytes: &[u8]) -> PathBuf {
 /// The path that git writes as `bytes`, with the system's separators.
 #[cfg(not(unix))]
 fn path_of(bytes: &[u8]) -> PathBuf {
-    native(&process::text(bytes))
-}
-
-/// `path`, as git writes one, with the system's separators.
-fn native(path: &str) -> PathBuf {
-    Path::new(path).components().collect()
+    Path::new(&process::text(bytes)).components().collect()
 }
 
 /// `path` as git writes one, or `None` for a name that is no text.
