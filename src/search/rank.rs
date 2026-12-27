@@ -88,8 +88,8 @@ impl Stratum {
     }
 }
 
-/// Sort matches by [`Stratum`], then by score (highest first), ties by path
-/// then line. Each match is scored once. Deterministic: same inputs, same
+/// Sort matches by [`Stratum`], those in the query's own letter case first,
+/// then by score (highest first), ties by path then line. Each match is scored once. Deterministic: same inputs, same
 /// order. The order is total, so a match among the first `k` of a search is
 /// among the first `k` of its own file. `now` is the clock the recency boost
 /// reads; a search passes one value to every call so that its per-file bound
@@ -113,7 +113,7 @@ pub fn sort(
     // Cache package roots for match paths — avoids repeated stat walks
     let mut pkg_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
 
-    let mut scored: Vec<((Stratum, Reverse<i32>), Hit)> = std::mem::take(matches)
+    let mut scored: Vec<(_, Hit)> = std::mem::take(matches)
         .into_iter()
         .map(|m| {
             let place = Place::of(&m.path, scope);
@@ -126,7 +126,7 @@ pub fn sort(
                 &mut pkg_cache,
                 now,
             ) - place.penalty(tests_wanted);
-            ((Stratum::of(&m, place), Reverse(s)), m)
+            ((Stratum::of(&m, place), m.other_case, Reverse(s)), m)
         })
         .collect();
     // Stable, so matches equal on every key keep their input order.

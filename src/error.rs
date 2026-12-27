@@ -96,6 +96,8 @@ pub enum QueryFault {
          and --callers look for a name"
     )]
     PatternForName,
+    #[error("names match exactly: only a search of kind content or regex can ignore case")]
+    NameInAnyCase,
     #[error("not a code file — grok needs source code")]
     NotCode,
     #[error(
@@ -196,6 +198,7 @@ impl QueryFault {
             | Self::NamesAsPattern { .. }
             | Self::UnknownFlag { .. }
             | Self::PatternForName
+            | Self::NameInAnyCase
             | Self::NotCode
             | Self::TooLarge { .. }
             | Self::Binary => Exit::Refused,

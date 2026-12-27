@@ -784,6 +784,28 @@ fn assert_one_ending(root: &Path, code: i32, words: &str, lines: &[&str]) {
     }
 }
 
+/// A query in lower case matches any, and `-i` makes any query do so.
+#[test]
+fn ignore_case_reaches_the_search() {
+    let dir = project();
+    std::fs::write(dir.path().join("a.log"), "Alert Fired\nalert fired\n").unwrap();
+    for (line, count) in [
+        (&["alert fired"][..], "2 matches"),
+        (&["ALERT fired"], "0 matches"),
+        (&["ALERT fired", "-i"], "2 matches"),
+        (&["/ALERT f/", "--ignore-case"], "2 matches"),
+    ] {
+        let (code, stdout, stderr) = run(line, dir.path());
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(
+            stdout.contains(&format!(" — {count}")),
+            "{line:?}: {stdout}"
+        );
+    }
+    let (code, _, stderr) = run(&["Alert", "-i"], dir.path());
+    assert_eq!(code, Some(3), "{stderr}");
+}
+
 #[test]
 fn a_missing_file_or_folder_is_one_fault_in_every_command() {
     let dir = project();

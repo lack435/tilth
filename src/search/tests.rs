@@ -14,6 +14,7 @@ fn answer_to(find: Find<'_>, walk: Walk<'_>, expand: usize, budget: u64) -> Stri
         find,
         door: Door::Mcp,
         walk,
+        case: Case::Smart,
         context: None,
         full: false,
         expand,
@@ -65,6 +66,7 @@ fn content_search_glob_restricts_results() {
         "TilthError",
         Walk::new(&scope, WalkConfig::default()),
         false,
+        Case::Smart,
         None,
         false,
     )
@@ -78,6 +80,7 @@ fn content_search_glob_restricts_results() {
             config: WalkConfig::default(),
         },
         false,
+        Case::Smart,
         None,
         false,
     )
@@ -91,6 +94,7 @@ fn content_search_glob_restricts_results() {
             config: WalkConfig::default(),
         },
         false,
+        Case::Smart,
         None,
         false,
     )
@@ -232,6 +236,7 @@ fn content_search_finds_symbol_through_symlink() {
         "unique_symlink_test_symbol",
         Walk::new(tmp.path(), WalkConfig::default()),
         false,
+        Case::Smart,
         None,
         false,
     )
@@ -624,7 +629,7 @@ fn text_search_reads_a_file_over_the_parse_limit_and_symbol_search_skips_it() {
     let walk = || Walk::new(tmp.path(), WalkConfig::default());
 
     for (pattern, is_regex) in [("needle_target_fn", false), ("needle_t.rget_fn", true)] {
-        let result = content::search(pattern, walk(), is_regex, None, false).unwrap();
+        let result = content::search(pattern, walk(), is_regex, Case::Smart, None, false).unwrap();
         let found: Vec<_> = result
             .matches
             .iter()
@@ -784,7 +789,7 @@ fn a_big_one_line_file_is_named_when_it_holds_the_query() {
     assert!(symbol.contains("not searched: bundle.js"), "{symbol}");
     for (pattern, is_regex) in [("needle_target_fn", false), ("needle_t.rget_fn", true)] {
         let walk = Walk::new(tmp.path(), WalkConfig::default());
-        let result = content::search(pattern, walk, is_regex, None, false).unwrap();
+        let result = content::search(pattern, walk, is_regex, Case::Smart, None, false).unwrap();
         let found: Vec<_> = result.matches.iter().map(|m| m.line).collect();
         assert_eq!(found, [1], "{pattern}");
         assert!(result.skipped.is_empty(), "{pattern}");
@@ -840,7 +845,8 @@ fn a_big_log_with_a_stray_nul_is_named_when_it_holds_the_query() {
     );
     assert!(symbol.contains("not searched: app.log"), "{symbol}");
     let walk = Walk::new(tmp.path(), WalkConfig::default());
-    let content = content::search("needle_target_fn", walk, false, None, false).unwrap();
+    let content =
+        content::search("needle_target_fn", walk, false, Case::Smart, None, false).unwrap();
     let lines: Vec<_> = content.matches.iter().map(|m| m.line).collect();
     assert_eq!(lines, [2 * u32::try_from(pad.lines().count()).unwrap() + 2]);
     assert!(content.skipped.is_empty(), "{:?}", content.skipped);

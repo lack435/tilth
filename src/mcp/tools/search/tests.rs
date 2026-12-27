@@ -1064,3 +1064,43 @@ fn both_doors_give_one_answer_to_a_callers_search() {
 fn both_doors_give_one_answer_to_an_expanded_callers_search() {
     assert_doors_agree(|q| matches!(q.kind, Kind::Callers), &[2]);
 }
+
+/// `ignore_case` decides for text, and no call may take a name's exact
+/// matches for matches in any case.
+#[test]
+fn ignore_case_is_for_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.log"), "Alert Fired\nalert fired\n").unwrap();
+    let search = |kind: &str, query: &str, ignore_case: Value| {
+        let args = serde_json::json!({
+            "query": query, "kind": kind, "scope": tmp.path(), "ignore_case": ignore_case,
+        });
+        let bloom = Arc::new(BloomFilterCache::new());
+        tool_search(
+            &args,
+            &OutlineCache::new(),
+            &bloom,
+            WalkConfig::default(),
+            None,
+        )
+    };
+    for (kind, query, ignore_case, count) in [
+        ("content", "alert fired", Value::Null, "2 matches"),
+        ("content", "alert fired", false.into(), "1 match"),
+        ("content", "ALERT fired", true.into(), "2 matches"),
+        ("regex", r"ALERT\sf", true.into(), "2 matches"),
+        ("regex", r"ALERT\sf", Value::Null, "0 matches"),
+        ("symbol", "alert", false.into(), "1 match"),
+    ] {
+        let out = search(kind, query, ignore_case).unwrap();
+        let header = out.lines().next().unwrap();
+        assert!(header.ends_with(&format!(" — {count}")), "{out}");
+    }
+    for kind in ["symbol", "callers"] {
+        let refusal = search(kind, "alert", true.into()).unwrap_err();
+        assert!(
+            refusal.ends_with("only a search of kind content or regex can ignore case"),
+            "{refusal}"
+        );
+    }
+}

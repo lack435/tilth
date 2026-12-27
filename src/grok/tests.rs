@@ -1112,6 +1112,7 @@ fn grok_and_search_each_show_an_annotated_definition_whole() {
                 find: crate::search::Find::Symbol(crate::search::Names::parse(query).unwrap()),
                 door: crate::search::Door::Mcp,
                 walk: Walk::new(tmp.path(), Config::default().walk),
+                case: crate::search::content::Case::Smart,
                 context: None,
                 full: false,
                 expand: 1,

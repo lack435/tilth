@@ -1,6 +1,7 @@
 //! Text and regex search: the lines of the files that hold a pattern, with
 //! exact counts.
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -10,22 +11,54 @@ use crate::error::{Error, QueryFault};
 use crate::search::rank;
 use crate::types::{FacetTotals, FileMatches, Hit, HitKind, SearchResult, Skipped, UsagesAre};
 use grep_matcher::Matcher;
-use grep_regex::RegexMatcher;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
 use tilth_core::Walk;
 use tilth_core::program::source::{LineBlocks, MAX_LINE_LEN, OpenFile, STREAM_CHUNK, file_holds};
+
+/// Which letter case a text or regex search matches. An inline `(?i)` or
+/// `(?-i)` in a regex wins over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Case {
+    /// Any case, unless the query holds an upper-case letter. An escape or a
+    /// class such as `\S` is none.
+    #[default]
+    Smart,
+    Ignored,
+    Exact,
+}
+
+impl From<Option<bool>> for Case {
+    /// The `ignore_case` of a call.
+    fn from(ignore_case: Option<bool>) -> Self {
+        match ignore_case {
+            None => Self::Smart,
+            Some(true) => Self::Ignored,
+            Some(false) => Self::Exact,
+        }
+    }
+}
 
 /// Content search using ripgrep crates. Literal by default, regex if `is_regex`.
 pub fn search(
     pattern: &str,
     walk: Walk<'_>,
     is_regex: bool,
+    case: Case,
     context: Option<&Path>,
     full: bool,
 ) -> Result<SearchResult, Error> {
     let max_matches = match_cap(full);
-    search_capped(pattern, walk, is_regex, context, max_matches, max_matches)
+    search_capped(
+        pattern,
+        walk,
+        is_regex,
+        case,
+        context,
+        max_matches,
+        max_matches,
+    )
 }
 
 /// The display cap and the per-file collection bound are the same number in
@@ -35,19 +68,28 @@ fn search_capped(
     pattern: &str,
     walk: Walk<'_>,
     is_regex: bool,
+    case: Case,
     context: Option<&Path>,
     max_matches: usize,
     per_file_cap: usize,
 ) -> Result<SearchResult, Error> {
-    let matcher = if is_regex {
-        RegexMatcher::new(pattern)
+    let regex = if is_regex {
+        Cow::Borrowed(pattern)
     } else {
-        RegexMatcher::new(&regex_syntax::escape(pattern))
-    }
-    .map_err(|e| Error::InvalidQuery {
-        query: pattern.to_string(),
-        reason: QueryFault::Syntax(e.to_string()),
-    })?;
+        Cow::Owned(regex_syntax::escape(pattern))
+    };
+    let matcher = |case| {
+        RegexMatcherBuilder::new()
+            .case_smart(case == Case::Smart)
+            .case_insensitive(case == Case::Ignored)
+            .build(&regex)
+            .map_err(|e| Error::InvalidQuery {
+                query: pattern.to_string(),
+                reason: QueryFault::Syntax(e.to_string()),
+            })
+    };
+    let as_written = matcher(Case::Exact)?;
+    let matcher = matcher(case)?;
 
     // One clock for the per-file bound and the final sort, so both rank by
     // the same scores.
@@ -62,9 +104,15 @@ fn search_capped(
     };
     let files = tilth_core::program::walk::walker(walk)?.collect(|| {
         let mut blocks = LineBlocks::new();
-        let (matcher, keep_best) = (&matcher, &keep_best);
+        let (matcher, as_written, keep_best) = (&matcher, &as_written, &keep_best);
         move |path: &Path| {
-            ControlFlow::Continue(hits_in_file(path, matcher, &mut blocks, keep_best))
+            ControlFlow::Continue(hits_in_file(
+                path,
+                matcher,
+                as_written,
+                &mut blocks,
+                keep_best,
+            ))
         }
     });
 
@@ -120,10 +168,12 @@ struct FileHits {
 }
 
 /// The hits of `matcher` in the file at `path`, read through `blocks`, if it
-/// has any. `keep_best` drops the hits not worth holding.
+/// has any. `as_written` matches the query in its own letter case.
+/// `keep_best` drops the hits not worth holding.
 fn hits_in_file(
     path: &Path,
     matcher: &RegexMatcher,
+    as_written: &RegexMatcher,
     blocks: &mut LineBlocks,
     keep_best: impl Fn(&mut Vec<Hit>),
 ) -> Option<FileHits> {
@@ -150,7 +200,9 @@ fn hits_in_file(
                 let line_num = (lines_before as u64 + line_num) as u32;
                 lines.push(line_num);
                 let mut hit = Hit::new(path, line_num, line, file_lines, mtime, HitKind::Usage);
-                hit.cut = line.trim_end_matches('\n').len() >= MAX_LINE_LEN;
+                let line = line.trim_end_matches('\n');
+                hit.cut = line.len() >= MAX_LINE_LEN;
+                hit.other_case = !as_written.is_match(line.as_bytes()).unwrap_or(true);
                 best.push(hit);
                 Ok(true)
             }),
@@ -240,6 +292,7 @@ mod completeness_tests {
             "needle_alpha",
             Walk::new(d.path(), WalkConfig::default()),
             false,
+            Case::Smart,
             None,
             false,
         )
@@ -254,6 +307,7 @@ mod completeness_tests {
                 "needle_alpha",
                 Walk::new(d.path(), WalkConfig::default()),
                 false,
+                Case::Smart,
                 None,
                 false,
             )
@@ -294,6 +348,7 @@ mod completeness_tests {
                 "needle_gamma",
                 Walk::new(d.path(), WalkConfig::default()),
                 false,
+                Case::Smart,
                 None,
                 10,
                 cap,
@@ -336,6 +391,7 @@ mod completeness_tests {
             pattern,
             Walk::new(dir, WalkConfig::default()),
             false,
+            Case::Smart,
             None,
             false,
         )
@@ -395,6 +451,7 @@ mod completeness_tests {
             "needle",
             Walk::new(d.path(), WalkConfig::default()),
             false,
+            Case::Smart,
             None,
             false,
         )
@@ -449,7 +506,7 @@ mod completeness_tests {
         }
         for (pattern, is_regex) in [("var a=1", false), (r"var a=\d", true)] {
             let walk = Walk::new(d.path(), WalkConfig::default());
-            let result = search(pattern, walk, is_regex, None, false).unwrap();
+            let result = search(pattern, walk, is_regex, Case::Smart, None, false).unwrap();
             let mut found: Vec<_> = result
                 .matches
                 .iter()
@@ -489,7 +546,7 @@ mod completeness_tests {
         std::fs::write(d.path().join("none.js"), &pad).unwrap();
         for (pattern, is_regex) in [("needle_past", false), (r"needle_p\w+;", true)] {
             let walk = Walk::new(d.path(), WalkConfig::default());
-            let result = search(pattern, walk, is_regex, None, false).unwrap();
+            let result = search(pattern, walk, is_regex, Case::Smart, None, false).unwrap();
             assert!(result.matches.is_empty(), "{pattern}");
             assert_eq!(
                 result.past_line_bound,
@@ -511,6 +568,7 @@ mod completeness_tests {
             pattern,
             Walk::new(dir, WalkConfig::default()),
             is_regex,
+            Case::Smart,
             None,
             false,
         )
@@ -579,5 +637,58 @@ mod completeness_tests {
                 "{pattern}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::*;
+    use tilth_core::WalkConfig;
+
+    /// The first `cap` lines of `text` a search lists.
+    fn lines(text: &str, pattern: &str, is_regex: bool, case: Case, cap: usize) -> Vec<u32> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.log"), text).unwrap();
+        let walk = Walk::new(dir.path(), WalkConfig::default());
+        let found = search_capped(pattern, walk, is_regex, case, None, cap, cap).unwrap();
+        found.matches.iter().map(|hit| hit.line).collect()
+    }
+
+    #[test]
+    fn a_query_without_an_upper_case_letter_matches_any_case() {
+        const TEXT: &str = "Alert Fired\nalert fired\nALERT FIRED\nalert Fired\n";
+        let any = [2, 1, 3, 4];
+        for (pattern, is_regex, case, want) in [
+            ("alert fired", false, Case::Smart, &any[..]),
+            ("Alert Fired", false, Case::Smart, &[1]),
+            ("Alert Fired", false, Case::Ignored, &[1, 2, 3, 4]),
+            ("alert fired", false, Case::Exact, &[2]),
+            // An escape is no upper-case letter, and neither is a class.
+            (r"alert\Sfired|alert\Wfired", true, Case::Smart, &any),
+            (r"\bale[[:alpha:]]t\b", true, Case::Smart, &[2, 4, 1, 3]),
+            (r"alert fired$", true, Case::Smart, &any),
+            (r"\bA\w+", true, Case::Smart, &[1, 3]),
+            (r"alert\x20\x46", true, Case::Smart, &[4]),
+            // The pattern's own flag wins.
+            ("(?i)Alert", true, Case::Smart, &[1, 2, 3, 4]),
+            ("(?i)alert", true, Case::Exact, &[1, 2, 3, 4]),
+            ("(?-i)alert", true, Case::Smart, &[2, 4]),
+            ("(?-i)alert", true, Case::Ignored, &[2, 4]),
+        ] {
+            assert_eq!(
+                lines(TEXT, pattern, is_regex, case, 9),
+                want,
+                "{pattern} {case:?}"
+            );
+        }
+    }
+
+    /// The first three of six lines are listed, and those in the query's own
+    /// case are among them wherever they stand.
+    #[test]
+    fn lines_in_the_query_s_own_case_come_first() {
+        let text = "Needle\nNEEDLE\npub fn Needle\nNeedle\n// a needle\nneedle\n";
+        assert_eq!(lines(text, "needle", false, Case::Smart, 3), [6, 5, 3]);
+        assert_eq!(lines(text, "needle|zzz", true, Case::Smart, 2), [6, 5]);
     }
 }

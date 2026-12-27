@@ -14,6 +14,7 @@ tilth decides by its shape: an existing file is read, one identifier is a symbol
 |---|---|
 | `--scope <dir>` | look in this folder or file |
 | `--glob "*.rs"` | look only in these files; `"!*.md"` leaves some out |
+| `-i`, `--ignore-case` | match text in any letter case; a query in lower case does so without it |
 | `--expand=5` | add the source of the first 5 matches |
 | `--full` | show up to 100 matches in place of 10, or a whole file in place of its outline |
 | `--budget 2000` | keep the answer to about this many tokens |

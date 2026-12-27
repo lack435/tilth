@@ -26,6 +26,7 @@ pub(super) struct Request<'a> {
     full: bool,
     budget: u64,
     gitignore: Option<bool>,
+    ignore_case: Option<bool>,
 }
 
 impl<'a> Request<'a> {
@@ -47,6 +48,7 @@ impl<'a> Request<'a> {
                 .whole_number("budget", 1)?
                 .unwrap_or(crate::fit::DEFAULT_BUDGET),
             gitignore: args.boolean("gitignore")?,
+            ignore_case: args.boolean("ignore_case")?,
         })
     }
 }
@@ -78,6 +80,7 @@ pub(in crate::mcp) fn tool_search(
             .map_err(|e| e.to_string())?,
         door: Door::Mcp,
         walk,
+        case: request.ignore_case.into(),
         context: context.as_deref(),
         full: request.full,
         expand: request.expand,

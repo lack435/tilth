@@ -457,7 +457,7 @@ fn every_unknown_argument_is_refused_in_one_answer() {
         "unknown argument \"path\"; tilth_search takes \"glob\"\n\
          unknown argument \"type\"; tilth_search takes \"kind\"\n\
          unknown argument \"zzz\"; tilth_search takes \"budget\", \"context\", \
-         \"expand\", \"full\", \"gitignore\", \"glob\", \"kind\", \"query\", \"root\", \"scope\""
+         \"expand\", \"full\", \"gitignore\", \"glob\", \"ignore_case\", \"kind\", \"query\", \"root\", \"scope\""
     );
 }
 

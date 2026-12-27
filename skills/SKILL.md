@@ -39,7 +39,7 @@ When the shape misleads, `--kind symbol|content|regex|callers` says what to sear
 
 A path that names no file is searched as text, and so is a bare file name (`nosuch.go`, of a type tilth knows). When that finds nothing, `src/nosuch.go` is `not found` (exit 2), and for a bare name the answer lists the files of that name in other folders.
 
-Symbol search matches the identifier exactly, including case.
+Symbol search matches the identifier exactly, including case. A text or regex search ignores case unless the query has an upper-case letter; `-i` ignores it always, and `(?-i)` in a regex never.
 
 ```bash
 tilth <symbol> --scope <dir>                # definitions + usages

@@ -32,6 +32,7 @@ use crate::format::{
 use crate::scope::is_denied;
 use crate::types::{SearchResult, Skip, Skipped};
 use answer::{OtherReading, Reading};
+use content::Case;
 use tilth_core::program::cache::OutlineCache;
 use tilth_core::program::walk::walk_builder;
 use tilth_core::{BloomFilterCache, Walk};
@@ -158,6 +159,8 @@ pub(crate) struct Query<'a> {
     pub find: Find<'a>,
     pub door: Door,
     pub walk: Walk<'a>,
+    /// For a text or regex search. A name is matched as it is written.
+    pub case: Case,
     /// The file the caller works in: hits near it rank first.
     pub context: Option<&'a Path>,
     /// Raise the match cap from [`MAX_MATCHES`] to [`FULL_MAX_MATCHES`]. The
@@ -258,18 +261,25 @@ pub(crate) fn answer(
     let Query {
         walk,
         context,
+        case,
         full,
         ..
     } = *query;
     let show = |found: &SearchResult| Ok(single(found, query, cache, bloom));
     match &query.find {
+        Find::Symbol(names) | Find::Callers(names) if case == Case::Ignored => {
+            Err(Error::InvalidQuery {
+                query: names.join(","),
+                reason: QueryFault::NameInAnyCase,
+            })
+        }
         Find::Guess(guess) => guessed(guess, query, cache, bloom),
         Find::Symbol(names) => match names[..] {
             [name] => show(&symbol::search(name, walk, context, full)?),
             _ => several_symbols(names, query, cache, bloom),
         },
-        Find::Text(text) => show(&content::search(text, walk, false, context, full)?),
-        Find::Regex(pattern) => show(&content::search(pattern, walk, true, context, full)?),
+        Find::Text(text) => show(&content::search(text, walk, false, case, context, full)?),
+        Find::Regex(pattern) => show(&content::search(pattern, walk, true, case, context, full)?),
         Find::Callers(names) => {
             let answer = callers::answer(names, query, bloom)?;
             Ok(print::callers(&fit::callers(answer, query.budget)))
@@ -288,6 +298,7 @@ fn guessed(
     let Query {
         walk,
         context,
+        case,
         full,
         ..
     } = *query;
@@ -309,7 +320,7 @@ fn guessed(
             if let Some(symbols) = symbols.as_ref().filter(|s| s.total_found > 0) {
                 return show(symbols);
             }
-            let text = content::search(name, walk, false, context, full)?;
+            let text = content::search(name, walk, false, case, context, full)?;
             // `Store.json` may be a member of another type, which only the
             // symbol search says.
             match &symbols {
@@ -322,7 +333,7 @@ fn guessed(
             if symbols.definitions > 0 || !symbols.skipped.unread_sides.is_empty() {
                 return show(&symbols);
             }
-            let text = content::search(word, walk, false, context, full)?;
+            let text = content::search(word, walk, false, case, context, full)?;
             if text.total_found > 0 {
                 return show(&text);
             }
@@ -337,7 +348,7 @@ fn guessed(
                 return show(&symbols);
             }
             let (pattern, is_regex) = parse_pattern(path);
-            let text = content::search(pattern, walk, is_regex, context, full)?;
+            let text = content::search(pattern, walk, is_regex, case, context, full)?;
             let other = other_reading(&text, query);
             let is_search = matches!(other, Some(OtherReading::Search { .. }));
             if text.total_found > 0 || !text.past_line_bound.is_empty() || is_search {
@@ -346,12 +357,12 @@ fn guessed(
             Err(missing(path, other, walk))
         }
         Guess::Phrase(phrase) => {
-            let exact = content::search(phrase, walk, false, context, full)?;
+            let exact = content::search(phrase, walk, false, case, context, full)?;
             if exact.total_found > 0 {
                 return show(&exact);
             }
             let words: Vec<&str> = phrase.split_whitespace().collect();
-            let mut relaxed = content::search(&near(&words), walk, true, context, full)?;
+            let mut relaxed = content::search(&near(&words), walk, true, case, context, full)?;
             phrase.clone_into(&mut relaxed.query);
             relaxed.held = words.iter().map(ToString::to_string).collect();
             if relaxed.total_found > 0 {
@@ -467,7 +478,7 @@ fn other_search(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading>
     };
     // A text that is no valid pattern cannot be read as one.
     let is_regex = !matches!(reading, Reading::Literal);
-    let matches = content::search(&other, query.walk, is_regex, None, false)
+    let matches = content::search(&other, query.walk, is_regex, query.case, None, false)
         .ok()?
         .total_found;
     (matches > 0).then_some(OtherReading::Search {
