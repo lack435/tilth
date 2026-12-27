@@ -41,8 +41,12 @@ pub struct Request {
     /// or a `path:line` (`src/diff/parse.rs:7`), the path relative to the
     /// scope's directory.
     pub target: String,
-    /// Where the target is resolved and its callers and tests are found.
+    /// Where the target is resolved.
     pub scope: Scope,
+    /// Where its callers and tests are found, and what paths are shown
+    /// relative to: all of the project when the scope is one file, as
+    /// [`Scope::project`] finds it, and else the scope's directory.
+    pub project: PathBuf,
     /// Widen every section's caps.
     pub full: bool,
     /// Tokens the whole response may take; `None` is the default, 24,000.
@@ -71,13 +75,13 @@ pub(crate) fn answer(
     } else {
         GrokCaps::default()
     };
-    gather(
+    let named = resolve(
         &request.target,
         request.scope.walk_all(walk),
-        bloom,
-        caps,
+        &request.project,
         config,
-    )
+    )?;
+    gather(named, Walk::new(&request.project, walk), bloom, caps)
 }
 
 /// Maximum body line count for the wrapper to qualify for thin-wrapper
@@ -148,30 +152,27 @@ impl GrokCaps {
     }
 }
 
-/// Resolve the spec, then gather the structural neighborhood within `caps`.
+/// Gather the structural neighborhood of a `resolved` target within `caps`.
 ///
-/// Performs a single read and parse of the target file (via [`resolve`]),
-/// reused for both outline + callee extraction. The
+/// The one read and parse of the target file (by [`resolve`]) is reused for
+/// both outline + callee extraction. The
 /// callers walk and the callees walk happen against the live filesystem —
 /// they each carry their own TOCTOU window, but stitching them into one
 /// bundle is bounded by the call duration and acceptable for an interactive
 /// code-intelligence tool.
 ///
-/// `walk` bounds both: a symbol target resolves among the files it visits,
-/// and its callers and tests are found there. A `path:line` target is
-/// relative to `walk.scope`.
+/// `walk` bounds where its callers and tests are found.
 fn gather(
-    target_spec: &str,
+    resolved: Resolved,
     walk: Walk<'_>,
     bloom: &BloomFilterCache,
     caps: GrokCaps,
-    config: &Config,
 ) -> Result<Answer, Error> {
     let Resolved {
         target,
         content,
         parsed,
-    } = resolve(target_spec, walk, config)?;
+    } = resolved;
     // The target's path may differ from canonical form (symlinks, `../`
     // segments), and the walks give canonical paths, by which a recursive call
     // is told and left out. Without one, it shows like any other.

@@ -549,9 +549,11 @@ fn overview(walk: WalkConfig, launch_dir: io::Result<PathBuf>) -> Result<String,
 }
 
 fn grok(args: GrokArgs, config: &Config) -> Result<Output, Failure> {
+    let scope = scope::cli(&args.scope, config.walk).map_err(Failure::Scope)?;
     let request = tilth::grok::Request {
         target: args.target,
-        scope: scope::cli(&args.scope, config.walk).map_err(Failure::Scope)?,
+        project: scope.project(Some(Path::new("."))),
+        scope,
         full: args.full,
         budget: args.budget,
     };

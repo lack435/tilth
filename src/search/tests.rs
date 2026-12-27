@@ -907,6 +907,7 @@ fn caller_walks_name_a_big_file_that_holds_the_target() {
     let request = crate::grok::Request {
         target: "big_callee".to_owned(),
         scope: crate::scope::Scope::Dir(tmp.path().to_path_buf()),
+        project: tmp.path().to_path_buf(),
         full: false,
         budget: None,
     };

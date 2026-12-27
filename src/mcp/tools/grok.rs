@@ -50,9 +50,11 @@ pub(in crate::mcp) fn tool_grok(
     let walk = walk_for_call(request.gitignore, walk);
     let scope =
         scope::mcp(request.scope, request.root, server_root, walk).map_err(|e| e.to_string())?;
+    let root = request.root.or_else(|| server_root.map(ServerRoot::dir));
     grok::grok(
         &grok::Request {
             target: request.target.to_owned(),
+            project: scope.project(root),
             scope,
             full: request.full,
             budget: request.budget,
@@ -68,6 +70,7 @@ pub(in crate::mcp) fn tool_grok(
 mod tests {
     use super::*;
     use std::fmt::Write as _;
+    use tilth_core::program::canonical;
 
     /// #422: the body cap counts lines, not bytes, so a function of long
     /// lines in a file under the size gate answered with ~96,000 tokens. A
@@ -99,6 +102,7 @@ mod tests {
         let request = grok::Request {
             target: "huge".to_owned(),
             scope: scope::Scope::Dir(dir.path().to_path_buf()),
+            project: dir.path().to_path_buf(),
             full: true,
             budget: Some(u64::MAX),
         };
@@ -130,9 +134,8 @@ mod tests {
         assert!(out.contains(" left out (budget: 100). "), "{out}");
     }
 
-    /// #515: a file as `scope` groks the target defined in that file, and
-    /// its callers within it. It used to be refused; before that (#195) it
-    /// fell back to the whole root.
+    /// #515: a file as `scope` groks the target defined in that file. It
+    /// used to be refused; before that (#195) it fell back to the whole root.
     #[test]
     fn file_scope_resolves_the_target_in_that_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -144,6 +147,8 @@ mod tests {
             )
             .unwrap();
         }
+        let uses = "from src.x import needle\n\ndef use():\n    needle()\n";
+        std::fs::write(tmp.path().join("uses.py"), uses).unwrap();
         let bloom = Arc::new(BloomFilterCache::new());
         for name in ["x.py", "y.py"] {
             let args = serde_json::json!({
@@ -160,12 +165,57 @@ mod tests {
             )
             .unwrap();
             assert!(
-                out.starts_with(&format!("# grok: needle [{name}:1]")),
+                out.starts_with(&format!("# grok: needle [src/{name}:1]")),
                 "{out}"
             );
             assert!(!out.contains("ambiguous"), "{out}");
-            let other = if name == "x.py" { "y.py" } else { "x.py" };
-            assert!(!out.contains(other), "{out}");
+        }
+    }
+
+    /// The calls of a target in a file `scope` are counted in the whole
+    /// project: in the file alone, a function others call had no caller.
+    #[test]
+    fn file_scope_counts_callers_in_the_whole_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = canonical::path(tmp.path()).unwrap();
+        std::fs::create_dir_all(dir.join("proj/src")).unwrap();
+        std::fs::create_dir(dir.join("proj/.git")).unwrap();
+        for (name, source) in [
+            ("proj/src/x.py", "def needle():\n    pass\n"),
+            ("proj/src/y.py", "def needle():\n    pass\n"),
+            (
+                "proj/uses.py",
+                "from src.x import needle\n\ndef use():\n    needle()\n",
+            ),
+        ] {
+            std::fs::write(dir.join(name), source).unwrap();
+        }
+        let file = dir.join("proj/src/x.py");
+        let proj = dir.join("proj");
+        let elsewhere = tempfile::tempdir().unwrap();
+        for (root, server) in [
+            (Some(&proj), None),
+            (None, Some(ServerRoot::named(&proj))),
+            // A root that does not hold the file is not its project.
+            (None, Some(ServerRoot::named(elsewhere.path()))),
+            (None, None),
+        ] {
+            for target in ["needle", "x.py:1", "src/x.py:1"] {
+                let mut args = serde_json::json!({ "target": target, "scope": file });
+                if let Some(root) = root {
+                    args["root"] = root.to_str().into();
+                }
+                let out = tool_grok(
+                    &args,
+                    &Arc::new(BloomFilterCache::new()),
+                    WalkConfig::default(),
+                    &Config::default(),
+                    server.as_ref(),
+                )
+                .unwrap();
+                assert!(out.starts_with("# grok: needle [src/x.py:1]"), "{out}");
+                assert!(out.contains("\n## callers (1)\n  uses.py\n"), "{out}");
+            }
         }
     }
 }

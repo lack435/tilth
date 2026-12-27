@@ -344,6 +344,7 @@ mod tests {
             let request = grok::Request {
                 target: target.to_owned(),
                 scope: Scope::Dir(self.dir.path().to_path_buf()),
+                project: self.dir.path().to_path_buf(),
                 full: false,
                 budget: None,
             };

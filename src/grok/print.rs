@@ -18,7 +18,7 @@ use crate::search::window;
 use tilth_core::LineRange;
 
 /// Print `answer`, the answer to `request`, as compact markdown, its paths
-/// relative to the scope's directory.
+/// relative to the request's project.
 ///
 /// Sections are skipped when empty. Over the budget the answer keeps the
 /// longest prefix of its steps that fits (see [`fit::fit`]), and its last
@@ -54,7 +54,7 @@ impl Page<'_> {
         // The walk looked for the target's bare name, whatever qualified it.
         let name = [self.answer.target.name.as_str()];
         let mut skipped = String::new();
-        for note in unread_calls_notes(&self.answer.skipped, name, self.scope()) {
+        for note in unread_calls_notes(&self.answer.skipped, name, self.project()) {
             let _ = write!(skipped, "\n> {note}\n");
         }
         // With no caller to show, what may hold one comes first.
@@ -76,8 +76,8 @@ impl Page<'_> {
         out
     }
 
-    fn scope(&self) -> &Path {
-        self.request.scope.dir()
+    fn project(&self) -> &Path {
+        &self.request.project
     }
 
     /// How many of `step` print, as the counts say, and how many there are.
@@ -92,7 +92,7 @@ impl Page<'_> {
     /// doc and the bodies.
     fn definition(&self, out: &mut String, skipped: &str) {
         let target = &self.answer.target;
-        let path = rel(&target.path, self.scope());
+        let path = rel(&target.path, self.project());
         let _ = writeln!(
             out,
             "# grok: {} [{path}:{}]",
@@ -109,7 +109,7 @@ impl Page<'_> {
                 noun(others, "definition matches", "definitions match"),
             );
         }
-        if let Some(note) = unread_definitions_note(&target.unread_sides, self.scope()) {
+        if let Some(note) = unread_definitions_note(&target.unread_sides, self.project()) {
             let _ = writeln!(out, "\n> {note}");
         }
         if let Some(signature) = &target.signature {
@@ -124,7 +124,7 @@ impl Page<'_> {
             self.body(out, &self.answer.body, Step::BodyLine, &path);
         }
         if let Some((callee, body)) = &self.answer.delegate_body {
-            let path = rel(&callee.file, self.scope());
+            let path = rel(&callee.file, self.project());
             let _ = writeln!(out, "\n## delegate body — {path}:{}", callee.lines.first());
             self.body(out, body, Step::DelegateLine, &path);
         }
@@ -190,7 +190,7 @@ impl Page<'_> {
             let _ = writeln!(
                 out,
                 "callees may be defined in {} (over {}, not parsed)",
-                rel(file, self.scope()),
+                rel(file, self.project()),
                 tilth_core::program::source::max_file_size_label()
             );
         }
@@ -223,7 +223,7 @@ impl Page<'_> {
         if answer.siblings.rows.is_empty() {
             return;
         }
-        let path = rel(&answer.target.path, self.scope());
+        let path = rel(&answer.target.path, self.project());
         let _ = writeln!(out, "\n## siblings ({path})");
         for sibling in &answer.siblings.rows[..count(self.kept, Step::Sibling)] {
             let _ = writeln!(
@@ -245,7 +245,7 @@ impl Page<'_> {
         }
         self.counted_heading(out, Step::Test, answer.tests_matched_by_name);
         for test in &answer.tests.rows[..count(self.kept, Step::Test)] {
-            let path = rel(&test.path, self.scope());
+            let path = rel(&test.path, self.project());
             let calls = times(test.calls);
             let _ = writeln!(out, "{:<35} {path}:{}{calls}", test.name, test.line);
         }
@@ -279,7 +279,7 @@ impl Page<'_> {
         }
         for (file, mut rows) in files {
             rows.sort_by_key(|&(line, _)| line);
-            let _ = writeln!(out, "  {}", rel(file, self.scope()));
+            let _ = writeln!(out, "  {}", rel(file, self.project()));
             for (_, row) in rows {
                 let _ = writeln!(out, "    {row}");
             }
@@ -301,7 +301,7 @@ impl Page<'_> {
         let target = &self.answer.target;
         let mut how = String::from("Raise budget");
         if left(Step::BodyLine) > 0 {
-            let path = rel(&target.path, self.scope());
+            let path = rel(&target.path, self.project());
             let _ = write!(
                 how,
                 ", or read L{}-{} of {path}",
