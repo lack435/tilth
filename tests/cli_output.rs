@@ -1331,7 +1331,8 @@ fn a_file_name_that_no_file_has_is_said_to_be_missing_and_searched() {
     assert!(out.contains("No `json` is defined in `Store`"), "{out}");
 }
 
-/// An engine's main source files pass 500 KB, and every search left them out.
+/// Code that people wrote is searched up to 1 MB, as an engine's main files pass
+/// 500 KB.
 /// Generated code, data, and code over 1 MB stay out, and an answer names
 /// them.
 #[test]
