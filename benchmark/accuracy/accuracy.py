@@ -28,7 +28,7 @@ REPO = HERE.parent.parent
 FIXTURE = HERE / "fixture"
 BASELINE = HERE / "baseline.json"
 LANGUAGES = {".h": "C++", ".cpp": "C++", ".cs": "C#", ".py": "Python"}
-# A definition may start this far above its name: attributes, decorators, UPROPERTY, templates.
+# grok gives only a start line, which may be this far above the name: attributes, UPROPERTY, templates.
 LEAD_LINES = 3
 
 
@@ -132,6 +132,8 @@ class Server:
 
 
 ENTRY = re.compile(r"^#+ .*?:(\d+)(?:-(\d+))?[\d,-]* \[([^\]]+)\]", re.M)
+# A row of the compact `## Tests` list, which does not say what kind of match it is.
+TEST_ROW = re.compile(r"^  \S.*?:\d+ \u2014 ", re.M)
 
 
 def parse_search(text):
@@ -143,9 +145,10 @@ def parse_search(text):
     definitions = [(int(a), int(b or a)) for a, b, kind in entries if kind.startswith("definition")]
     # The header counts `[impl]` entries, which name an implementing type, as definitions too.
     shown = any(kind.startswith(("definition", "impl")) for _, _, kind in entries)
-    if (int(header[1]) and not entries) or (int(header[2] or 0) and not shown):
+    others = len(entries) - len(definitions) + len(TEST_ROW.findall(text))
+    if (int(header[1]) and not entries and not others) or (int(header[2] or 0) and not shown):
         raise ToolFailure(f"the header counts matches that could not be parsed: {text[:200]!r}")
-    return definitions, len(entries) - len(definitions)
+    return definitions, others
 
 
 def parse_grok(text, is_error):
@@ -156,6 +159,21 @@ def parse_grok(text, is_error):
     if is_error or not header:
         raise ToolFailure(f"unrecognised grok output: {text[:200]!r}")
     return re.split(r"[\\/]", header[1])[-1], int(header[2])
+
+
+def named_line(lines, name, start, end):
+    """The line a definition reported as start-end is about: the first one that names it.
+
+    The range can start at any number of attributes above that line. Taking only the first keeps
+    `class Foo` from also being credited with the constructor `Foo` inside it. Comments, strings and
+    decorators do not count: `[Option("Foo")]` and `@foo.setter` come before the declaration.
+    """
+    word = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+    for number in range(start, min(end, len(lines)) + 1):
+        line = re.sub(r'"[^"]*"', "", lines[number - 1])
+        if word.search(line) and not line.lstrip().startswith(("//", "/*", "*", "# ", "@")):
+            return number
+    return None
 
 
 def percent(part, whole):
@@ -190,14 +208,6 @@ def parse_markers(source):
     return "\n".join(lines), labels
 
 
-def match_label(start, end, lines):
-    """The labelled line a definition stands for: the nearest one at or below its start.
-
-    Only one, so that `class Foo` is not also credited with the constructor `Foo` inside it.
-    """
-    return min((line for line in lines if start <= line <= min(end, start + LEAD_LINES)), default=None)
-
-
 def load_fixture():
     files = {}
     for path in sorted(FIXTURE.iterdir()):
@@ -228,6 +238,7 @@ def measure_fixture(server, files, root):
             if label["defines"]:
                 defined[file, label["name"]].append(label["line"])
 
+    sources = {file: source.split("\n") for file, (source, _) in files.items()}
     for file, (_, labels) in files.items():
         language = LANGUAGES[Path(file).suffix]
         for name in dict.fromkeys(label["name"] for label in labels):
@@ -241,12 +252,11 @@ def measure_fixture(server, files, root):
             else:
                 hits = set()
                 for start, end in definitions:
-                    line = match_label(start, end, defined[file, name])
-                    if line is not None:
+                    line = named_line(sources[file], name, start, end)
+                    if line in defined[file, name]:
                         hits.add(line)
                         continue
-                    negative = match_label(start, end, [x["line"] for x in labels if x["name"] == name])
-                    ids = [x["id"] for x in labels if x["name"] == name and x["line"] == negative]
+                    ids = [x["id"] for x in labels if x["name"] == name and x["line"] == line]
                     failures.add(f"false {ids[0] if ids else f'{file} unmarked {name}'}")
                 for label in mine:
                     outcome = "definition" if label["line"] in hits else "usage" if others else "none"
@@ -264,7 +274,8 @@ def measure_fixture(server, files, root):
                 row["error"] += 1
                 continue
             # grok widens a file scope to its directory, so a header's method may resolve to its body.
-            if target and match_label(target[1], target[1] + LEAD_LINES, defined[target[0], name]) is not None:
+            if target and target[0] in sources and \
+                    named_line(sources[target[0]], name, target[1], target[1] + LEAD_LINES) in defined[target[0], name]:
                 row["grok"] += 1
             else:
                 failures.add(f"grok {mine[0]['id']}")
@@ -313,7 +324,7 @@ def fixture_command(args):
 # --- sample ---------------------------------------------------------------------------------
 
 SKIP_DIRS = {".git", "Intermediate", "Binaries", "Saved", "DerivedDataCache", "node_modules", "Content",
-             ".worktrees", "ThirdParty", "__pycache__"}
+             ".worktrees", "ThirdParty", "__pycache__", "venv", ".venv", "site-packages"}
 NAME = r"([A-Za-z_]\w+)"
 ACCESS = (r"^\s*(?:public|private|protected|internal)\s+(?:(?:static|override|virtual|abstract|async|sealed|"
           r"readonly|new|partial|unsafe|extern|const|internal)\s+)*")
@@ -452,7 +463,8 @@ def run_probes(binary, timeout, roots, probes):
             except ToolFailure as error:
                 results.append(("error", str(error)))
                 continue
-            hit = any(start <= probe["line"] <= min(end, start + LEAD_LINES) for start, end in definitions)
+            lines = read_lines(roots[probe["root"]] / probe["file"]) or []
+            hit = any(named_line(lines, probe["name"], start, end) == probe["line"] for start, end in definitions)
             results.append(("definition" if hit else "usage" if others else "none", ""))
     finally:
         server.stop()

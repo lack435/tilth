@@ -51,11 +51,15 @@ class Output(unittest.TestCase):
         self.assertEqual(accuracy.parse_grok("# grok: geo.Shape [src/b.h:47]\n", False), ("b.h", 47))
         self.assertIsNone(accuracy.parse_grok("not found: Shape", True))
 
-    def test_a_definition_is_credited_to_one_label(self):
-        # An attribute on line 2, `class Foo` on 3 and its constructor on 5.
-        self.assertEqual(accuracy.match_label(2, 20, [3, 5]), 3)
-        self.assertIsNone(accuracy.match_label(6, 6, [3, 5]))
-        self.assertIsNone(accuracy.match_label(1, 20, [9]))
+    def test_compact_test_list_counts_as_other_matches(self):
+        text = '# Search: "Shape" in t.py \u2014 1 match\n\n## Tests (1)\n  test_a.py:171 \u2014 class Shape(Base):\n'
+        self.assertEqual(accuracy.parse_search(text), ([], 1))
+
+    def test_a_definition_stands_for_the_first_line_that_names_it(self):
+        lines = ["// Foo", "[A]", "[B]", "[C(\"Foo\")]", "@Foo.setter", "[E]", "class Foo", "{", "  Foo() {}", "}"]
+        self.assertEqual(accuracy.named_line(lines, "Foo", 1, 10), 7)
+        self.assertEqual(accuracy.named_line(lines, "Foo", 9, 9), 9)
+        self.assertIsNone(accuracy.named_line(lines, "Foo", 2, 6))
 
 
 class Sampling(unittest.TestCase):
