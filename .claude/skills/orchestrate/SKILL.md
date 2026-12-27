@@ -9,7 +9,7 @@ The orchestrator plans, briefs, reviews, merges and talks to the user. Subagents
 
 ## Picking up
 
-1. Update `next`. Look at open PRs, branches and `git worktree list` for unfinished work, and finish it or ask about it first.
+1. Update `main`. Look at open PRs, branches and `git worktree list` for unfinished work, and finish it or ask about it first.
 2. Open work lives in GitHub issues on the fork. An issue can be stale: check `git log` and the code before starting one.
 3. Record a user decision in its issue when it would otherwise be asked again.
 
@@ -17,7 +17,7 @@ The orchestrator plans, briefs, reviews, merges and talks to the user. Subagents
 
 - **Scouts and planners**, up to two at once, read-only, in the background. Give them the question, the files to read and a word limit. Use one whenever the design isn't settled.
 - **Implementers**, one or two at once, `isolation: "worktree"`, in the background, never two on the same files. A brief has:
-  - the branch to create from `origin/next`, and the commit attribution line;
+  - the branch to create from `origin/main`, and the commit attribution line;
   - "don't open a PR, review or merge";
   - the files it may touch;
   - **Why**, with the user's words quoted;
@@ -28,7 +28,7 @@ The orchestrator plans, briefs, reviews, merges and talks to the user. Subagents
 
 ## Per branch
 
-1. Check that it is clean, pushed and contains `origin/next`. Open the PR against `next`.
+1. Check that it is clean, pushed and contains `origin/main`. Open the PR against `main`.
 2. Call `cross_model_review` with `session` = the branch name, `root` = the worktree path, and instructions saying why, what changed, what to scrutinize and what wasn't run. Collect with `cross_model_review_result`. A review takes 5 to 20 minutes or more.
 3. On `changes_requested`, fix the findings that hold and explain the wrong ones in the next round, on the same session, until `converged`. If rounds keep finding narrower problems in an optional part, cut that part.
 4. On `converged`, check that the `cross-review` status is on the PR's head commit. If the commit was pushed after the review, `cross_model_review_attest` posts it.
