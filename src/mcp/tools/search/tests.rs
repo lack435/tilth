@@ -698,7 +698,7 @@ fn an_empty_answer_names_the_reading_that_finds_something() {
     for (kind, query, matches) in [
         ("content", "^use ", "1 match."),
         ("content", r"parse_\w+\(", "2 matches."),
-        ("symbol", "parse_cargo|parse_go", "2 matches."),
+        ("symbol", r"parse_cargo|parse_go\b", "2 matches."),
     ] {
         let note = format!("{pattern}{matches}");
         assert_eq!(notes(kind, query, "*.rs"), note, "{kind} {query}");

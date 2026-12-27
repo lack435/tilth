@@ -7,6 +7,17 @@ pub(crate) fn lists_names(query: &str) -> bool {
     Names::split(query).nth(1).is_some() && Names::split(query).all(is_symbol_name)
 }
 
+/// The names that `|` joins in `query`, or `query` whole where a part between
+/// them is no name: C++'s `operator|` is one name, and `a.*|b` a pattern.
+pub(super) fn joined_names(query: &str) -> Vec<&str> {
+    let names: Vec<&str> = query.split('|').map(str::trim).collect();
+    if names.iter().copied().all(is_symbol_name) {
+        names
+    } else {
+        vec![query]
+    }
+}
+
 /// An identifier, or a `::` path of identifiers (`B::run`). Every segment
 /// must be a non-empty identifier, so `TODO:` and `a::::b` are not names.
 pub(crate) fn is_symbol_name(s: &str) -> bool {
