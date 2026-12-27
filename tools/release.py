@@ -132,7 +132,9 @@ def prepare(version, trailer, footer, is_dry):
         print(f"dry run: {branch} is committed and not pushed. The pull request would say:\n\n{body}")
         return
     run("git", "push", "-q", "-u", "origin", branch)
-    print(run("gh", "pr", "create", "-R", REPO, "--base", "main", "--head", branch,
+    opened = gh("pr", "list", "-R", REPO, "--head", branch, "--base", "main", "--state", "open", "--json", "url")
+    print(opened[0]["url"] if opened else
+          run("gh", "pr", "create", "-R", REPO, "--base", "main", "--head", branch,
               "--title", f"Release {version}", "--body", body))
     print(f"Next: its review and CI, the merge, and `py -3 tools/release.py publish {version}`.")
 
