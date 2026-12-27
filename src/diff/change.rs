@@ -47,6 +47,9 @@ pub(crate) struct SymbolChange {
     pub name: String,
     /// As [`tilth_core::OutlineEntry::binds`].
     pub binds: Vec<String>,
+    /// As [`tilth_core::OutlineEntry::is_prototype`], on the new side if it
+    /// has one.
+    pub is_prototype: bool,
     /// The enclosing types and modules, joined by `::`. Empty at top level.
     pub parent: String,
     pub kind: OutlineKind,

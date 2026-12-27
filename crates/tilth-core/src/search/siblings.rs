@@ -50,7 +50,7 @@ pub fn resolve_siblings(
         if wanted.is_empty() {
             break;
         }
-        let Some(definition) = spec(lang).defines.read(node, &lines, Reader::Search) else {
+        let Some(definition) = spec(lang).defines.read(node, &lines, Reader::Code) else {
             continue;
         };
         let defined = definition.names().map(|name| name.text.as_str());

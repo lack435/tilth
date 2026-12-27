@@ -51,6 +51,7 @@ fn facts(shapes: &[Shape], first: usize) -> SearchResult {
                 name: "target".to_owned(),
                 range: LineRange::new(1, 41).unwrap(),
                 weight: 100,
+                linked: None,
             };
             let path = match shapes[i] {
                 Shape::Above(target) => file(target),

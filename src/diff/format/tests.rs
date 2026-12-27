@@ -36,6 +36,7 @@ fn make_change(name: &str, change: ChangeType) -> SymbolChange {
     SymbolChange {
         name: name.to_string(),
         binds: Vec::new(),
+        is_prototype: false,
         parent: String::new(),
         kind: OutlineKind::Function,
         change,
@@ -51,6 +52,7 @@ fn make_sig_change(name: &str, old: &str, new: &str) -> SymbolChange {
     SymbolChange {
         name: name.to_string(),
         binds: Vec::new(),
+        is_prototype: false,
         parent: String::new(),
         kind: OutlineKind::Function,
         change: ChangeType::Edited(Edit::Signature),

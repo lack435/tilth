@@ -3,12 +3,10 @@
   "grok Telemetry.cs localfunction NotifyAll",
   "grok TurretActor.h delegate FOnTurretFired",
   "grok geometry.h field dirty",
-  "grok geometry.h function TotalArea",
   "grok scheduler.py attribute strict",
   "search Inventory.cs field _pending",
   "search Telemetry.cs localfunction NotifyAll",
   "search TurretActor.h delegate FOnTurretFired",
   "search geometry.h field dirty",
-  "search geometry.h function TotalArea",
   "search scheduler.py attribute strict"
 ]

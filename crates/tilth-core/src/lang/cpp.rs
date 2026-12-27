@@ -2,7 +2,7 @@
 
 use tree_sitter::Node;
 
-use crate::lang::c::{STANDARD_HEADERS, defines_variables, variables};
+use crate::lang::c::{STANDARD_HEADERS, defines_variables, is_prototype, takes_names, variables};
 use crate::lang::definitions::{Definitions, Difference, Row, Thing};
 use crate::lang::macros::misread;
 use crate::lang::spec::{
@@ -11,7 +11,7 @@ use crate::lang::spec::{
 };
 use crate::lang::treesitter::{
     PASS_THROUGH_KINDS, declarators, declared_name, declares_function, extract_definition_name,
-    first_line,
+    first_line, has_child,
 };
 use crate::types::Lang;
 
@@ -82,6 +82,53 @@ fn member_name(node: Node, lines: &[&str]) -> Option<String> {
     (first_line(class, lines) == name).then_some(name)
 }
 
+/// Whether prototype `node` may as well define a variable by its constructor,
+/// as `FBox lid(low, high);` does. A header says how other files call a
+/// function, and seldom defines a variable that is not `const`. One that is
+/// `extern` is defined elsewhere, without arguments here.
+fn may_be_variable(node: Node, lines: &[&str]) -> bool {
+    let declarator = node.child_by_field_name("declarator");
+    let takes_any = |declarator: Node| {
+        let parameters = declarator.child_by_field_name("parameters");
+        parameters.is_some_and(|parameters| parameters.named_child_count() > 0)
+    };
+    // One of a pointer, or with a `noexcept` behind it, declares a function.
+    let is_plain = declarator.is_some_and(|declarator| {
+        declarator.kind() == "function_declarator"
+            && declarator.named_child_count() == 2
+            && takes_any(declarator)
+    });
+    let returns = node.child_by_field_name("type").map(|node| node.kind());
+    let is_template = node
+        .parent()
+        .is_some_and(|around| around.kind() == "template_declaration");
+    is_plain
+        && takes_names(node)
+        && returns != Some("primitive_type")
+        && !is_template
+        && !first_line(node, lines).starts_with("extern")
+        && (["type_qualifier", "storage_class_specifier"]
+            .iter()
+            .any(|kind| has_child(node, kind))
+            || !is_in_header(node, lines))
+}
+
+/// Whether the file of `node` opens as a header does.
+fn is_in_header(node: Node, lines: &[&str]) -> bool {
+    let root = std::iter::successors(Some(node), Node::parent).last();
+    let first = root.and_then(|root| {
+        let mut cursor = root.walk();
+        root.named_children(&mut cursor)
+            .find(|node| node.kind() != "comment")
+    });
+    first.is_some_and(|first| {
+        let line = first_line(first, lines);
+        ["#pragma once", "#ifndef", "#if !defined"]
+            .iter()
+            .any(|opens| line.starts_with(opens))
+    })
+}
+
 const DEFINES: Definitions = Definitions::by_kind(&[
     Row::new("function_definition", Thing::Constructor).when(is_constructor),
     Row::new("function_definition", Thing::Function),
@@ -101,8 +148,11 @@ const DEFINES: Definitions = Definitions::by_kind(&[
         .when(is_member)
         .named(member_name)
         .differs(&[Difference::FreeAtTop]),
-    // Elsewhere it can also be a prototype of a function defined apart, or a
-    // `friend` that names a function of another scope.
+    Row::new("declaration", Thing::Signature)
+        .when_marked(|node, lines| is_prototype(node, lines) && !may_be_variable(node, lines))
+        .differs(&[Difference::Prototype, Difference::FreeAtTop]),
+    // Elsewhere it can also be a `friend` that names a function of another
+    // scope.
     Row::new("declaration", Thing::Variable)
         .when(defines_variables)
         .binding(variables, |_, _| true)
@@ -172,9 +222,9 @@ pub(crate) const SPEC: LangSpec = LangSpec {
 /// C++ definitions of every shape the outline and symbol search must see:
 /// a reference return type, in-class methods (destructor, operator), out-of-class
 /// `Type::name` definitions, nested namespaces, templates, an `extern "C"`
-/// block, a type alias and a scoped enum. The in-class declarations (lines 4
-/// and 8), the namespace-level prototype (line 14) and the forward
-/// `class Forward;` (line 12) must not count as definitions. Shared by the
+/// block, a type alias and a scoped enum, the in-class declarations (lines 4
+/// and 8) and a prototype in a namespace (line 14). The forward `class
+/// Forward;` (line 12) must not count as a definition. Shared by the
 /// C++ tests in `outline`, `search::symbol` and `search::scope`.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub const CPP_DEFINITIONS_FIXTURE: &str = "int &ref(int &x) { return x; }
@@ -202,3 +252,123 @@ extern \"C\" { int c_entry(void) { return 0; } }
 using Size = unsigned long;
 enum class Mode { On, Off };
 ";
+
+#[cfg(test)]
+mod tests {
+    use crate::lang::definitions::{Definition, Reader};
+    use crate::lang::table::spec;
+    use crate::lang::treesitter::nodes;
+    use crate::outline::entries_of;
+    use crate::parsed::parse;
+    use crate::types::Lang;
+
+    /// The names of the prototypes in `text`.
+    fn prototypes(text: &str, lang: Lang) -> Vec<String> {
+        let parsed = parse(text, lang);
+        let lines = parsed.lines();
+        let read = |node| spec(lang).defines.read(node, &lines, Reader::Search);
+        let found = nodes(parsed.root()).filter_map(read);
+        let found = found.filter(Definition::is_prototype);
+        found.map(|found| found.name().to_owned()).collect()
+    }
+
+    fn assert_prototypes(cases: &[(&str, &[&str])], lang: Lang) {
+        for (text, expected) in cases {
+            for text in [(*text).to_owned(), text.replace('\n', "\r\n")] {
+                assert_eq!(prototypes(&text, lang), *expected, "{lang:?}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prototype_is_a_definition_and_a_variable_or_a_call_is_none() {
+        assert_prototypes(
+            &[
+                (
+                    "CORE_API FQuat QuatFrom(const FVector& In,\n\tEOrder Order = EOrder::XYZ);\n",
+                    &["QuatFrom"],
+                ),
+                ("template <typename T>\nT Clamp01(T Value);\n", &["Clamp01"]),
+                ("template <typename T> T Clamp01(T);\n", &["Clamp01"]),
+                (
+                    "namespace shop {\nnamespace { int run(); }\nint* find(Coin);\n}\n",
+                    &["run", "find"],
+                ),
+                (
+                    "#ifdef A\nextern \"C\" {\nint run(void);\n}\n#endif\n",
+                    &["run"],
+                ),
+                (
+                    "auto run(int a) -> int;\nBox make(Box) noexcept;\n",
+                    &["run", "make"],
+                ),
+                (
+                    "bool operator==(const Box& a, const Box& b);\n",
+                    &["operator=="],
+                ),
+                // A header has few variables, and a source file many.
+                (
+                    "#pragma once\nBox make(Coin);\nBox top();\nextern Box lid(Coin);\n",
+                    &["make", "top", "lid"],
+                ),
+                (
+                    "#pragma once\nstatic Box lid(low, high);\nconst Box lid(low, high);\n",
+                    &[],
+                ),
+                (
+                    "Box lid(low, high);\nBox lid(1, 2);\nBox lid(a.b, &c);\n",
+                    &[],
+                ),
+                (
+                    "void run()\n{\n\tBox lid(low, high);\n\tint other(int a);\n}\n",
+                    &[],
+                ),
+                (
+                    "DECLARE_IT(A, B);\nDECLARE_IT(A)\nstatic DEFINE_LOCK(till);\n",
+                    &[],
+                ),
+                ("int DECLARE(run)(int a);\nint Till::run(int a);\n", &[]),
+                ("int (*run)(int a);\ntypedef int run_fn(int a);\n", &[]),
+                (
+                    "class Till\n{\n\tint run(int a);\n\tfriend int pal(Till& a);\n};\n",
+                    &[],
+                ),
+            ],
+            Lang::Cpp,
+        );
+        assert_prototypes(
+            &[
+                (
+                    "int run(void);\nextern struct till *find(struct till *);\n",
+                    &["run", "find"],
+                ),
+                (
+                    "static DEFINE_LOCK(till);\ncoin DECL run (IN coin a);\n",
+                    &[],
+                ),
+                (
+                    "int DECL run(int a);\ncoin DECL run(int a);\n",
+                    &["run", "run"],
+                ),
+                ("void run(void) { int other(int a); }\n", &[]),
+            ],
+            Lang::C,
+        );
+    }
+
+    #[test]
+    fn a_prototype_is_listed_where_its_body_is_not_beside_it() {
+        let text = "int run(int a);\nint open(int a);\nint run(int a) { return a; }\n";
+        for lang in [Lang::C, Lang::Cpp] {
+            let entries = entries_of(text, lang).into_iter();
+            let listed: Vec<_> = entries
+                .map(|e| (e.name, e.start_line, e.bodiless))
+                .collect();
+            let expected = [("open", 2, true), ("run", 3, false)];
+            assert_eq!(
+                listed,
+                expected.map(|(name, line, bodiless)| (name.to_owned(), line, bodiless))
+            );
+        }
+    }
+}

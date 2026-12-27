@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use tilth_core::program::scope::Linked;
 use tilth_core::{LineRange, UnreadSide};
 
 /// What the output contains — shown in the header bracket.
@@ -92,6 +93,7 @@ pub enum HitKind {
         name: String,
         range: LineRange,
         weight: u16,
+        linked: Option<Linked>,
     },
     /// `impl Trait for T` or `class C implements I`, found by the trait:
     /// `label` names the block, `target` is the trait.
@@ -152,6 +154,14 @@ impl Hit {
             HitKind::Definition { range, .. }
             | HitKind::Impl { range, .. }
             | HitKind::Heading { section: range, .. } => Some(range),
+        }
+    }
+
+    /// The function it defines or declares, where the two can stand apart.
+    pub fn linked(&self) -> Option<&Linked> {
+        match &self.kind {
+            HitKind::Definition { linked, .. } => linked.as_ref(),
+            _ => None,
         }
     }
 

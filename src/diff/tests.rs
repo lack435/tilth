@@ -731,6 +731,29 @@ fn signature_change_names_the_symbol_once() {
     );
 }
 
+/// A prototype beside its function is no second entry, and one in a header
+/// changes with it: only calls of them are left to check.
+#[test]
+fn a_prototype_changes_with_its_function() {
+    let own = "int own(int a);\nint own(int a) { return a; }\n";
+    let shared = "namespace shop {\nint run(int a);\n}\n";
+    let body = "namespace shop {\nint run(int a) { return a; }\n}\n";
+    let dir = repo_with(&[("own.cpp", own), ("run.hpp", shared), ("run.cpp", body)]);
+    let changed = |text: &str| text.replace("(int a)", "(int a, int b)");
+    write_files(
+        dir.path(),
+        &[
+            ("own.cpp", &changed(own)),
+            ("run.hpp", &changed(shared)),
+            ("run.cpp", &changed(body)),
+        ],
+    );
+    let out = diff_at(dir.path(), Source::Uncommitted, None).unwrap();
+    assert_eq!(out.matches("own — int own").count(), 1, "{out}");
+    assert_eq!(out.matches("shop::run — int run").count(), 2, "{out}");
+    assert!(!out.contains("signature changed in"), "{out}");
+}
+
 /// The search filter drops files; each kept file keeps its own
 /// generated/binary label, not the label of a dropped neighbour.
 #[test]
