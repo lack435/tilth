@@ -1,0 +1,50 @@
+                                            search                      scope                           outline
+# function_definition
+def post():                                 post 100                    function post                   Function post
+    work()                                  -                           function post                   -
+
+# class_definition
+class Ledger:                               Ledger 100                  class Ledger                    Class Ledger
+    def open(self):                         open 100                    class Ledger                    Function open
+        work()                              -                           function Ledger.open            -
+
+# assignment
+LIMIT = 1                                   LIMIT 40                    variable LIMIT                  Variable LIMIT
+LIMIT = 2                                   -                           variable LIMIT                  -
+a, b = pair                                 a 40, b 40                  variable a                      Variable a, b
+post.name = 1                               -                           -                               -
+
+# assignment
+class Purse:                                Purse 100                   class Purse                     Class Purse
+    coins: int = 1                          coins 70                    class Purse                     -
+    size: int                               size 70                     class Purse                     -
+
+# decorated_definition
+@wrap                                       -                           -                               -
+def sent():                                 sent 100                    function sent                   Function sent
+    work()                                  -                           function sent                   -
+
+# assignment
+def locals():                               locals 100                  function locals                 Function locals
+    local_name = 1                          -                           function locals                 -
+    def nested():                           nested 100                  function locals                 -
+        work()                              -                           function nested                 -
+
+# import_statement
+import shop                                 -                           -                               Import import shop
+
+# import_from_statement
+from shop import till                       -                           -                               Import from shop import till
+
+# future_import_statement
+from __future__ import annotations          -                           -                               Import from __future__ import annotations
+
+# assignment
+opened = closed = 1                         closed 40, opened 40        variable opened                 Variable opened, closed
+(first, second), *rest = pair               first 40, rest 40, second 40variable first                  Variable (first, second), *rest
+[third, shop.fourth] = pair                 third 40                    variable third                  Variable [third, shop.fourth]
+
+# assignment
+class Bank:                                 Bank 100                    class Bank                      Class Bank
+    left = right = 1                        left 70, right 70           class Bank                      -
+    up, down = pair                         down 70, up 70              class Bank                      -

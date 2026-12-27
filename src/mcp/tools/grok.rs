@@ -1,36 +1,221 @@
+//! `tilth_grok`'s door: reads a call's arguments, and hands them on as a
+//! request to `grok`.
+
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::index::bloom::BloomFilterCache;
-use crate::session::Session;
+use crate::config::Config;
+use tilth_core::{BloomFilterCache, WalkConfig};
 
-use super::resolve_scope;
+use super::args::Args;
+use super::walk_for_call;
+use crate::grok;
+use crate::scope::{self, ServerRoot};
+
+/// What a `tilth_grok` call asks for, read from its arguments.
+pub(super) struct Request<'a> {
+    target: &'a str,
+    scope: Option<&'a str>,
+    root: Option<&'a Path>,
+    full: bool,
+    budget: Option<u64>,
+    gitignore: Option<bool>,
+}
+
+impl<'a> Request<'a> {
+    pub(super) fn parse(args: &Args<'a>) -> Result<Self, String> {
+        Ok(Self {
+            target: args
+                .string("target")?
+                .ok_or("missing required parameter: target")?,
+            scope: args.string("scope")?,
+            root: args.root()?,
+            full: args.boolean("full")?.unwrap_or(false),
+            budget: args.whole_number("budget", 1)?,
+            gitignore: args.boolean("gitignore")?,
+        })
+    }
+}
 
 pub(in crate::mcp) fn tool_grok(
     args: &Value,
     bloom: &Arc<BloomFilterCache>,
-    session: &Session,
+    walk: WalkConfig<'_>,
+    config: &Config,
+    server_root: Option<&ServerRoot>,
 ) -> Result<String, String> {
-    let target = args
-        .get("target")
-        .and_then(|v| v.as_str())
-        .ok_or("missing required parameter: target")?;
-    let root = args
-        .get("root")
-        .and_then(|v| v.as_str())
-        .map(std::path::Path::new);
-    // A file scope (#141) is accepted; `grok` collapses it to its parent internally and carries
-    // the base on its result, so nothing to normalize here.
-    let scope = resolve_scope(args, root)?;
-    let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
-    let caps = if full {
-        crate::search::grok::GrokCaps::full()
-    } else {
-        crate::search::grok::GrokCaps::default()
-    };
+    let request = Request::parse(&Args::new(args)?)?;
+    let walk = walk_for_call(request.gitignore, walk);
+    let scope =
+        scope::mcp(request.scope, request.root, server_root, walk).map_err(|e| e.to_string())?;
+    let root = request.root.or_else(|| server_root.map(ServerRoot::dir));
+    grok::grok(
+        &grok::Request {
+            target: request.target.to_owned(),
+            project: scope.project(root),
+            scope,
+            full: request.full,
+            budget: request.budget,
+        },
+        bloom,
+        walk,
+        config,
+    )
+    .map_err(|e| e.to_string())
+}
 
-    let result = crate::search::grok::grok(target, &scope, bloom, session, caps)
-        .map_err(|e| e.to_string())?;
-    Ok(crate::search::grok::format_grok(&result))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+    use tilth_core::program::canonical;
+
+    /// #422: the body cap counts lines, not bytes, so a function of long
+    /// lines in a file under the size gate answered with ~96,000 tokens. A
+    /// line longer than the line width now shows its start, but a window
+    /// counts characters, so a body of lines of multi-byte text within the
+    /// width can still pass the cap. With no `budget` it fits the default
+    /// cap, keeps whole lines and says what it left out.
+    #[test]
+    fn grok_without_budget_fits_the_default_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "日".repeat(300);
+        let mut src = String::from("// a\n// b\nfunction huge(a) {\n");
+        for i in 0..150 {
+            let _ = writeln!(src, "  const v{i} = \"{long}\";");
+        }
+        src.push_str("  return a;\n}\nfunction caller() { return huge(1); }\n");
+        std::fs::write(dir.path().join("big.js"), src).unwrap();
+        let args = serde_json::json!({ "target": "huge", "full": true });
+        let bloom = Arc::new(BloomFilterCache::new());
+        let config = Config::default();
+        let capped = tool_grok(
+            &args,
+            &bloom,
+            config.walk,
+            &config,
+            Some(&ServerRoot::named(dir.path())),
+        )
+        .unwrap();
+        let request = grok::Request {
+            target: "huge".to_owned(),
+            scope: scope::Scope::Dir(dir.path().to_path_buf()),
+            project: dir.path().to_path_buf(),
+            full: true,
+            budget: Some(u64::MAX),
+        };
+        let full = grok::grok(&request, &bloom, config.walk, &config).unwrap();
+        super::super::assert_fitted(&capped, &full);
+        assert!(capped.contains("\n## callers (1)\n"), "{capped:.400}");
+    }
+
+    #[test]
+    fn a_grok_fits_the_budget_of_its_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::from("function big() {\n");
+        for i in 0..50 {
+            let _ = writeln!(src, "  const v{i} = {i};");
+        }
+        std::fs::write(dir.path().join("big.js"), src + "}\n").unwrap();
+        let args = serde_json::json!({ "target": "big", "budget": 100 });
+        let config = Config::default();
+        let bloom = Arc::new(BloomFilterCache::new());
+        let out = tool_grok(
+            &args,
+            &bloom,
+            config.walk,
+            &config,
+            Some(&ServerRoot::named(dir.path())),
+        )
+        .unwrap();
+        assert!(crate::fit::fits(&out, 100), "{out}");
+        assert!(out.contains(" left out (budget: 100). "), "{out}");
+    }
+
+    /// #515: a file as `scope` groks the target defined in that file. It
+    /// used to be refused; before that (#195) it fell back to the whole root.
+    #[test]
+    fn file_scope_resolves_the_target_in_that_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        for name in ["x.py", "y.py"] {
+            std::fs::write(
+                tmp.path().join("src").join(name),
+                "def needle():\n    pass\n\nneedle()\n",
+            )
+            .unwrap();
+        }
+        let uses = "from src.x import needle\n\ndef use():\n    needle()\n";
+        std::fs::write(tmp.path().join("uses.py"), uses).unwrap();
+        let bloom = Arc::new(BloomFilterCache::new());
+        for name in ["x.py", "y.py"] {
+            let args = serde_json::json!({
+                "target": "needle",
+                "scope": format!("src/{name}"),
+                "root": tmp.path().to_str().unwrap(),
+            });
+            let out = tool_grok(
+                &args,
+                &bloom,
+                WalkConfig::default(),
+                &Config::default(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                out.starts_with(&format!("# grok: needle [src/{name}:1]")),
+                "{out}"
+            );
+            assert!(!out.contains("ambiguous"), "{out}");
+        }
+    }
+
+    /// The calls of a target in a file `scope` are counted in the whole
+    /// project: in the file alone, a function others call had no caller.
+    #[test]
+    fn file_scope_counts_callers_in_the_whole_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = canonical::path(tmp.path()).unwrap();
+        std::fs::create_dir_all(dir.join("proj/src")).unwrap();
+        std::fs::create_dir(dir.join("proj/.git")).unwrap();
+        for (name, source) in [
+            ("proj/src/x.py", "def needle():\n    pass\n"),
+            ("proj/src/y.py", "def needle():\n    pass\n"),
+            (
+                "proj/uses.py",
+                "from src.x import needle\n\ndef use():\n    needle()\n",
+            ),
+        ] {
+            std::fs::write(dir.join(name), source).unwrap();
+        }
+        let file = dir.join("proj/src/x.py");
+        let proj = dir.join("proj");
+        let elsewhere = tempfile::tempdir().unwrap();
+        for (root, server) in [
+            (Some(&proj), None),
+            (None, Some(ServerRoot::named(&proj))),
+            // A root that does not hold the file is not its project.
+            (None, Some(ServerRoot::named(elsewhere.path()))),
+            (None, None),
+        ] {
+            for target in ["needle", "x.py:1", "src/x.py:1"] {
+                let mut args = serde_json::json!({ "target": target, "scope": file });
+                if let Some(root) = root {
+                    args["root"] = root.to_str().into();
+                }
+                let out = tool_grok(
+                    &args,
+                    &Arc::new(BloomFilterCache::new()),
+                    WalkConfig::default(),
+                    &Config::default(),
+                    server.as_ref(),
+                )
+                .unwrap();
+                assert!(out.starts_with("# grok: needle [src/x.py:1]"), "{out}");
+                assert!(out.contains("\n## callers (1)\n  uses.py\n"), "{out}");
+            }
+        }
+    }
 }

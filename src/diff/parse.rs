@@ -1,176 +1,570 @@
-use std::path::PathBuf;
+//! The text of a unified diff, read into files, hunks and lines.
 
-use super::{DiffLine, DiffLineKind, FileDiff, FileStatus, Hunk};
-use crate::lang::detection::is_generated_by_name;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::str::Lines;
 
-/// Parse `git diff --no-color` unified diff output into a list of `FileDiff`s.
+#[derive(Debug)]
+pub(crate) struct FileDiff {
+    pub path: PathBuf,
+    /// The old side's path, when the patch names it apart from `path`: a
+    /// rename, or a file of a pair outside git.
+    pub old_path: Option<PathBuf>,
+    pub status: FileStatus,
+    pub mode: Option<ModeChange>,
+    pub hunks: Vec<Hunk>,
+    pub is_generated: bool,
+    pub is_binary: bool,
+}
+
+impl FileDiff {
+    /// The path the old side has the file at, unless it was added.
+    pub(super) fn path_before(&self) -> Option<&Path> {
+        let path = self.old_path.as_deref().unwrap_or(&self.path);
+        (self.status != FileStatus::Added).then_some(path)
+    }
+
+    /// The path the new side has the file at, unless it was deleted.
+    pub(super) fn path_after(&self) -> Option<&Path> {
+        (self.status != FileStatus::Deleted).then_some(&self.path)
+    }
+
+    /// Whether a diff reads the file on both sides. A binary or generated one
+    /// is summarized by its counts.
+    pub(super) const fn is_read(&self) -> bool {
+        !(self.is_binary || self.is_generated)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    /// Git does not track the file yet, so a diff shows it as added.
+    Untracked,
+}
+
+/// A file's mode on both sides, when they differ: `0o100755` runs, and
+/// `0o100644` does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ModeChange {
+    pub old: u32,
+    pub new: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Hunk {
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DiffLine {
+    pub kind: DiffLineKind,
+    /// The line's number in the old file for a removed line, in the new file
+    /// otherwise.
+    pub line: u32,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+/// Whether the name alone says that a tool writes the file, whatever its size.
+/// A patch does not give the size: `compute_overlay` asks again with it.
+pub(super) fn is_generated(path: &Path) -> bool {
+    tilth_core::program::lang::is_generated(path, 0)
+}
+
+/// Parse a unified diff into a list of `FileDiff`s. A file starts at a
+/// `diff --git` line, as git writes it, or, as `diff -u` writes it, at a
+/// `--- `/`+++ ` header pair followed by a hunk or at the one line that says
+/// two binary files differ.
 pub(crate) fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
-    if raw.is_empty() {
-        return Vec::new();
+    let mut parser = Parser::default();
+    let mut lines = raw.lines();
+    while let Some(line) = lines.next() {
+        parser.read(line, &mut lines);
+    }
+    parser.end_file();
+    parser.files
+}
+
+/// A diff read up to some line.
+#[derive(Default)]
+struct Parser {
+    /// The files that have ended.
+    files: Vec<FileDiff>,
+    file: Option<OpenFile>,
+    /// The hunk being read. One that no file header named is read too, so
+    /// its lines are not taken for headers, and then dropped.
+    hunk: Option<OpenHunk>,
+}
+
+impl Parser {
+    /// Read `line`, and from `rest` the `+++ ` line of a pair it starts.
+    fn read(&mut self, line: &str, rest: &mut Lines) {
+        let counted = self.hunk.as_mut().filter(|hunk| hunk.expects_lines());
+        if counted.is_some_and(|hunk| hunk.read_counted(line)) {
+            return;
+        }
+        if let Some(names) = line.strip_prefix("diff --git ") {
+            self.start_file(Some(OpenFile::from_git_header(names)));
+        } else if let Some(src) = line.strip_prefix("--- ") {
+            self.read_sides(src, rest);
+        } else if let Some((src, dst)) = binary_names(line) {
+            self.read_binary(src, dst);
+        } else if let Some(ranges) = line.strip_prefix("@@ ") {
+            self.end_hunk();
+            self.hunk = OpenHunk::from_header(ranges);
+        } else {
+            let in_header = self.file.as_mut().is_some_and(|f| f.read_header(line));
+            if let Some(hunk) = self.hunk.as_mut().filter(|_| !in_header) {
+                hunk.read(line);
+            }
+        }
     }
 
-    let mut results: Vec<FileDiff> = Vec::new();
-
-    // Per-file state.
-    let mut path: Option<PathBuf> = None;
-    let mut old_path: Option<PathBuf> = None;
-    let mut status = FileStatus::Modified;
-    let mut is_binary = false;
-    let mut hunks: Vec<Hunk> = Vec::new();
-
-    // Per-hunk state.
-    let mut current_hunk: Option<Hunk> = None;
-
-    // Commit the current in-progress file (if any) to `results`.
-    macro_rules! flush_file {
-        () => {
-            if let Some(p) = path.take() {
-                if let Some(h) = current_hunk.take() {
-                    hunks.push(h);
-                }
-                let generated = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(is_generated_by_name)
-                    .unwrap_or(false);
-                results.push(FileDiff {
-                    path: p,
-                    old_path: old_path.take(),
-                    status,
-                    hunks: std::mem::take(&mut hunks),
-                    is_generated: generated,
-                    is_binary,
-                });
-            }
+    /// Read a `--- src` line with the `+++ dst` line after it: the sides of
+    /// the file a `diff --git` line opened, or, when a hunk follows, the start
+    /// of a file without one, as `diff -u` writes it.
+    fn read_sides(&mut self, src: &str, rest: &mut Lines) {
+        let mut ahead = rest.clone();
+        let Some(dst) = ahead.next().and_then(|line| line.strip_prefix("+++ ")) else {
+            return;
         };
+        if self.ends_git_header() {
+            if let Some(file) = &mut self.file {
+                file.read_sides(src, dst);
+            }
+        } else if ahead.next().is_some_and(|line| line.starts_with("@@ ")) {
+            self.start_file(OpenFile::from_plain_header(src, dst));
+        }
+        rest.next();
     }
 
-    for line in raw.lines() {
-        // ── New file header ─────────────────────────────────────────────────
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_file!();
-            // Reset per-file state for the new file.
-            is_binary = false;
-            status = FileStatus::Modified;
-            // Extract the `b/` path (right-hand side) which is canonical.
-            // Format: `diff --git a/<path> b/<path>`
-            // Paths may contain spaces; split at " b/" from the right.
-            if let Some(b_pos) = rest.rfind(" b/") {
-                let b_part = &rest[b_pos + 3..]; // skip " b/"
-                path = Some(PathBuf::from(b_part));
-            } else {
-                // Fallback: take everything after "a/"
-                path = rest
-                    .strip_prefix("a/")
-                    .map(PathBuf::from)
-                    .or_else(|| Some(PathBuf::from(rest)));
-            }
-            continue;
-        }
+    /// Whether the line being read names the file that a `diff --git` line
+    /// opened. Only the first that could does.
+    fn ends_git_header(&mut self) -> bool {
+        let file = self.file.as_mut();
+        file.is_some_and(|f| std::mem::take(&mut f.awaits_sides))
+    }
 
-        // ── Rename markers ───────────────────────────────────────────────────
-        if let Some(from) = line.strip_prefix("rename from ") {
-            status = FileStatus::Renamed;
-            old_path = Some(PathBuf::from(from.trim()));
-            continue;
+    /// Read the line that the binary files `src` and `dst` differ: it is of
+    /// the file a `diff --git` line opened, or the whole of a file without one.
+    fn read_binary(&mut self, src: &str, dst: &str) {
+        if !self.ends_git_header() {
+            self.start_file(OpenFile::from_plain_header(src, dst));
+        } else if let Some(file) = &mut self.file {
+            file.read_sides(src, dst);
         }
-        if line.starts_with("rename to ") || line.starts_with("similarity index ") {
-            // `rename to` confirms the new path (already captured from `b/` above).
-            // `similarity index` is metadata — skip.
-            continue;
+        if let Some(file) = &mut self.file {
+            file.diff.is_binary = true;
         }
+    }
 
-        // ── Mode markers ─────────────────────────────────────────────────────
-        //
-        // Status was inferred solely from `--- /dev/null` / `+++ /dev/null`
-        // below, and git omits both for a file with no content: a zero-byte
-        // addition is just `new file mode` + `index 0000000..e69de29`, with no
-        // `---`/`+++` pair at all. Such a file parsed as Modified, so the
-        // overlay went looking for an old side that never existed — reporting
-        // "symbol analysis unavailable" for a `.gitkeep`, `__init__.py` or
-        // `py.typed`. The mode line is the authoritative marker; the
-        // `/dev/null` lines merely agree with it.
+    fn start_file(&mut self, file: Option<OpenFile>) {
+        self.end_file();
+        self.file = file;
+    }
+
+    fn end_file(&mut self) {
+        self.end_hunk();
+        self.files.extend(self.file.take().map(|file| file.diff));
+    }
+
+    fn end_hunk(&mut self) {
+        if let (Some(hunk), Some(file)) = (self.hunk.take(), &mut self.file) {
+            file.diff.hunks.push(hunk.hunk);
+        }
+    }
+}
+
+/// A file whose header or hunks are being read.
+struct OpenFile {
+    diff: FileDiff,
+    /// The mode an `old mode` line gave, until `new mode` completes it.
+    old_mode: Option<u32>,
+    /// A `diff --git` line opened the file, and the lines that name its two
+    /// sides again, or the one line of a binary file, have not come yet.
+    awaits_sides: bool,
+}
+
+impl OpenFile {
+    fn new(path: PathBuf, status: FileStatus, awaits_sides: bool) -> Self {
+        Self {
+            diff: FileDiff {
+                is_generated: is_generated(&path),
+                path,
+                old_path: None,
+                status,
+                mode: None,
+                hunks: Vec::new(),
+                is_binary: false,
+            },
+            old_mode: None,
+            awaits_sides,
+        }
+    }
+
+    /// The file that a `diff --git` line with these `names` opens.
+    fn from_git_header(names: &str) -> Self {
+        Self::new(git_header_path(names), FileStatus::Modified, true)
+    }
+
+    /// The file that a header naming `src` and `dst` opens. `None` when
+    /// neither side names one.
+    fn from_plain_header(src: &str, dst: &str) -> Option<Self> {
+        let (path, status) = plain_header_file(src, dst);
+        Some(Self::new(path?, status, false))
+    }
+
+    /// Read the sides `src` and `dst` that a `diff --git` line announced.
+    fn read_sides(&mut self, src: &str, dst: &str) {
+        let (old, new) = match (header_path(src), header_path(dst)) {
+            (Some(old), Some(new)) => (old, new),
+            (None, _) => return self.diff.status = FileStatus::Added,
+            (_, None) => return self.diff.status = FileStatus::Deleted,
+        };
+        // The lines of a rename or a copy named both sides without a prefix.
+        if matches!(self.diff.status, FileStatus::Renamed | FileStatus::Copied) {
+            return;
+        }
+        // The two sides differ in a pair of files or directories outside
+        // git, where each side's path starts at its own root.
+        let (old, new) = without_prefixes(&old, &new);
+        self.diff.old_path = (old != new).then(|| path_from_bytes(old));
+        self.set_path(path_from_bytes(new));
+    }
+
+    fn set_path(&mut self, path: PathBuf) {
+        self.diff.is_generated = is_generated(&path);
+        self.diff.path = path;
+    }
+
+    /// Read `line` when it is one of a file's header lines; whether it was.
+    fn read_header(&mut self, line: &str) -> bool {
+        let diff = &mut self.diff;
+        // An empty or a binary file has no `--- ` line, so only these two
+        // tell that it is new or gone.
         if line.starts_with("new file mode ") {
-            status = FileStatus::Added;
-            continue;
+            diff.status = FileStatus::Added;
+        } else if line.starts_with("deleted file mode ") {
+            diff.status = FileStatus::Deleted;
+        } else if let Some(old) = line.strip_prefix("old mode ") {
+            self.old_mode = file_mode(old);
+        } else if let Some(new) = line.strip_prefix("new mode ") {
+            let sides = self.old_mode.take().zip(file_mode(new));
+            diff.mode = sides.map(|(old, new)| ModeChange { old, new });
+        } else if let Some(from) = line.strip_prefix("rename from ") {
+            diff.status = FileStatus::Renamed;
+            diff.old_path = Some(path_from_bytes(&name(from)));
+        } else if let Some(from) = line.strip_prefix("copy from ") {
+            diff.status = FileStatus::Copied;
+            diff.old_path = Some(path_from_bytes(&name(from)));
+        } else if let Some(to) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            self.set_path(path_from_bytes(&name(to)));
+        } else if line == "GIT binary patch" {
+            // `git diff --binary` writes the file's bytes instead of naming it.
+            diff.is_binary = true;
+        } else {
+            return false;
         }
-        // The mirror case: deleting a zero-byte file emits `deleted file mode`
-        // with no `+++ /dev/null` either.
-        if line.starts_with("deleted file mode ") {
-            status = FileStatus::Deleted;
-            continue;
-        }
+        true
+    }
+}
 
-        // ── Binary marker ────────────────────────────────────────────────────
-        if line.starts_with("Binary files ") && line.ends_with("differ") {
-            is_binary = true;
-            continue;
-        }
+/// A hunk whose lines are being read.
+struct OpenHunk {
+    hunk: Hunk,
+    /// The old and the new number of its next line.
+    old_line: u32,
+    new_line: u32,
+    /// Old and new lines its header says are still to come. While any are, a
+    /// line is the hunk's even when it looks like a header: a removed `-- x`
+    /// (an SQL or Lua comment) reads `--- x`.
+    old_left: u32,
+    new_left: u32,
+}
 
-        // ── `--- a/` / `+++ b/` ──────────────────────────────────────────────
-        if let Some(src) = line.strip_prefix("--- ") {
-            if src == "/dev/null" {
-                status = FileStatus::Added;
-            }
-            // Otherwise it's just the old path header — already captured from diff --git.
-            continue;
-        }
-        if let Some(dst) = line.strip_prefix("+++ ") {
-            if dst == "/dev/null" {
-                status = FileStatus::Deleted;
-            }
-            continue;
-        }
-
-        // ── Hunk header ──────────────────────────────────────────────────────
-        if let Some(rest) = line.strip_prefix("@@ ") {
-            // Flush previous hunk.
-            if let Some(h) = current_hunk.take() {
-                hunks.push(h);
-            }
-            // Parse `@@ -old_start[,old_count] +new_start[,new_count] @@`
-            // Skip malformed hunks where the start line cannot be parsed.
-            if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(rest) {
-                current_hunk = Some(Hunk {
-                    old_start,
-                    old_count,
-                    new_start,
-                    new_count,
-                    lines: Vec::new(),
-                });
-            }
-            continue;
-        }
-
-        // ── Diff content lines ───────────────────────────────────────────────
-        if let Some(hunk) = current_hunk.as_mut() {
-            if let Some(content) = line.strip_prefix('+') {
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Added,
-                    content: content.to_owned(),
-                });
-            } else if let Some(content) = line.strip_prefix('-') {
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Removed,
-                    content: content.to_owned(),
-                });
-            } else if let Some(content) = line.strip_prefix(' ') {
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Context,
-                    content: content.to_owned(),
-                });
-            } else if line.starts_with('\\') {
-                // `\ No newline at end of file` — skip silently.
-            }
-            // Any other line inside a hunk (e.g. empty) — ignore.
-        }
-        // Lines before the first hunk (index lines, mode changes, etc.) — ignore.
+impl OpenHunk {
+    /// The hunk that a line `@@ ` and then `ranges` opens. `None` when its
+    /// start lines cannot be read.
+    fn from_header(ranges: &str) -> Option<Self> {
+        let (old_start, old_count, new_start, new_count) = parse_hunk_header(ranges)?;
+        Some(Self {
+            hunk: Hunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                lines: Vec::new(),
+            },
+            old_line: old_start,
+            new_line: new_start,
+            old_left: old_count,
+            new_left: new_count,
+        })
     }
 
-    // Flush the final file.
-    flush_file!();
+    fn expects_lines(&self) -> bool {
+        self.old_left > 0 || self.new_left > 0
+    }
 
-    results
+    /// Read `line`, one the header counted; whether it was the hunk's. When
+    /// it was not, the header counted wrong and expects no more.
+    fn read_counted(&mut self, line: &str) -> bool {
+        if line.is_empty() {
+            // A blank context line whose space was stripped.
+            self.push(DiffLineKind::Context, "");
+            return true;
+        }
+        let is_own = self.read(line);
+        if !is_own {
+            self.old_left = 0;
+            self.new_left = 0;
+        }
+        is_own
+    }
+
+    /// Read `line` when it is marked as a hunk's; whether it was.
+    fn read(&mut self, line: &str) -> bool {
+        let kind = match line.as_bytes().first() {
+            Some(b'+') => DiffLineKind::Added,
+            Some(b'-') => DiffLineKind::Removed,
+            Some(b' ') => DiffLineKind::Context,
+            // `\ No newline at end of file`.
+            Some(b'\\') => return true,
+            _ => return false,
+        };
+        self.push(kind, &line[1..]);
+        true
+    }
+
+    fn push(&mut self, kind: DiffLineKind, content: &str) {
+        let line = if kind == DiffLineKind::Removed {
+            self.old_line
+        } else {
+            self.new_line
+        };
+        self.hunk.lines.push(DiffLine {
+            kind,
+            line,
+            content: content.to_owned(),
+        });
+        if kind != DiffLineKind::Added {
+            self.old_line += 1;
+            self.old_left = self.old_left.saturating_sub(1);
+        }
+        if kind != DiffLineKind::Removed {
+            self.new_line += 1;
+            self.new_left = self.new_left.saturating_sub(1);
+        }
+    }
+}
+
+/// The file mode a header line gives, which git writes in octal.
+fn file_mode(text: &str) -> Option<u32> {
+    u32::from_str_radix(text, 8).ok()
+}
+
+/// The two names in a line `Binary files <old> and <new> differ`. The names
+/// of one file in two folders hold as many ` and ` as each other, so the
+/// middle one stands between them.
+fn binary_names(line: &str) -> Option<(&str, &str)> {
+    const AND: &str = " and ";
+    let names = line
+        .strip_prefix("Binary files ")?
+        .strip_suffix(" differ")?;
+    let mut between = names.match_indices(AND);
+    let (at, _) = between.nth(names.matches(AND).count() / 2)?;
+    Some((&names[..at], &names[at + AND.len()..]))
+}
+
+/// The path and status of a file that a header naming `src` and `dst`
+/// starts, without a prefix. One side alone cannot show that its first folder
+/// is a prefix, so there only the common `a/` and `b/` are taken for one.
+fn plain_header_file(src: &str, dst: &str) -> (Option<PathBuf>, FileStatus) {
+    let (old, new) = (header_path(src), header_path(dst));
+    match (old.as_deref(), new.as_deref()) {
+        (Some(old), Some(new)) => {
+            let (_, path) = without_prefixes(old, new);
+            (Some(path_from_bytes(path)), FileStatus::Modified)
+        }
+        (Some(old), None) => {
+            let path = old.strip_prefix(b"a/").unwrap_or(old);
+            (Some(path_from_bytes(path)), FileStatus::Deleted)
+        }
+        (None, new) => {
+            let path = new.map(|new| new.strip_prefix(b"b/").unwrap_or(new));
+            (path.map(path_from_bytes), FileStatus::Added)
+        }
+    }
+}
+
+/// What git puts before the old and the new path: `a/` and `b/`, or with
+/// `diff.mnemonicPrefix` a letter for each thing compared: the (i)ndex, the
+/// (w)ork tree, a (c)ommit, an (o)bject, or the first and second file of a
+/// pair outside git. `git diff -R` swaps the two, and `diff.noprefix` leaves
+/// them out.
+const PREFIXES: [(&[u8], &[u8]); 6] = [
+    (b"a/", b"b/"),
+    (b"i/", b"w/"),
+    (b"c/", b"i/"),
+    (b"c/", b"w/"),
+    (b"o/", b"w/"),
+    (b"1/", b"2/"),
+];
+
+/// Whether `old` and `new` start with a pair of [`PREFIXES`].
+fn carry_prefixes(old: &[u8], new: &[u8]) -> bool {
+    let starts = |one, other| old.starts_with(one) && new.starts_with(other);
+    PREFIXES
+        .iter()
+        .any(|&(one, other)| starts(one, other) || starts(other, one))
+}
+
+/// The paths of two sides without their prefixes, when both carry one. A
+/// folder of the project may be named `a` or `i`: written without prefixes,
+/// both sides start with it alike, and it stays.
+fn without_prefixes<'a>(old: &'a [u8], new: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    if carry_prefixes(old, new) {
+        (&old[2..], &new[2..])
+    } else {
+        (old, new)
+    }
+}
+
+/// The new side's path in the rest of a `diff --git <old> <new>` line. When
+/// the two names differ in more than their prefixes, the lines after this one
+/// name both sides again, but for a file of a pair outside git that is empty
+/// or changed its mode alone.
+fn git_header_path(rest: &str) -> PathBuf {
+    let (old, new) = git_header_names(rest);
+    let (_, path) = without_prefixes(&old, &new);
+    path_from_bytes(path)
+}
+
+/// The two names in the rest of a `diff --git <old> <new>` line. Either may
+/// be quoted. A quoted name ends at its closing quote, and a plain one holds
+/// no `"`, so a ` "` after a plain old name starts a quoted new one. A space
+/// is no reason to quote, so two plain names are split where both halves name
+/// one file, else at the last space with a prefix on both sides of it.
+fn git_header_names(rest: &str) -> (Cow<'_, [u8]>, Cow<'_, [u8]>) {
+    if let Some((old, after)) = unquote(rest) {
+        return (
+            Cow::Owned(old),
+            name(after.strip_prefix(' ').unwrap_or(after)),
+        );
+    }
+    if let Some((old, _)) = rest.split_once(" \"") {
+        return (Cow::Borrowed(old.as_bytes()), name(&rest[old.len() + 1..]));
+    }
+    let mut splits = rest
+        .match_indices(' ')
+        .map(|(at, _)| (&rest.as_bytes()[..at], &rest.as_bytes()[at + 1..]));
+    let one_file = splits.clone().find(|(old, new)| {
+        let (old, new) = without_prefixes(old, new);
+        old == new
+    });
+    let (old, new) = one_file
+        .or_else(|| splits.rfind(|(old, new)| carry_prefixes(old, new)))
+        .unwrap_or((rest.as_bytes(), rest.as_bytes()));
+    (Cow::Borrowed(old), Cow::Borrowed(new))
+}
+
+/// The name a `--- ` or `+++ ` header gives: the text before the tab that
+/// may start a timestamp, or `None` for `/dev/null`. A quoted name holds
+/// no tab, so the tab ends it too.
+fn header_path(header: &str) -> Option<Cow<'_, [u8]>> {
+    let path = header.split_once('\t').map_or(header, |(p, _)| p);
+    (path != "/dev/null").then(|| name(path))
+}
+
+/// The bytes of a name a header gives: unquoted when the whole text is one
+/// quoted name, else the text as it stands, as git reads it too.
+fn name(text: &str) -> Cow<'_, [u8]> {
+    match unquote(text) {
+        Some((name, "")) => Cow::Owned(name),
+        _ => Cow::Borrowed(text.as_bytes()),
+    }
+}
+
+/// The quoted name `text` starts with, and the text after its closing
+/// quote. Git quotes a name that holds a control character, a `"` or a `\`,
+/// and, unless `core.quotePath` is false, a byte above 0x7f. Inside the
+/// quotes it escapes as C does: `\a \b \t \n \v \f \r \" \\`, and three octal
+/// digits for any other byte. `None` when `text` does not start with a
+/// well-formed quoted name.
+fn unquote(text: &str) -> Option<(Vec<u8>, &str)> {
+    let body = text.strip_prefix('"')?;
+    let mut bytes = body.bytes();
+    let mut unquoted = Vec::new();
+    loop {
+        match bytes.next()? {
+            b'"' => return Some((unquoted, &body[body.len() - bytes.len()..])),
+            b'\\' => unquoted.push(unescape(&mut bytes)?),
+            byte => unquoted.push(byte),
+        }
+    }
+}
+
+/// The byte the escape after a `\` stands for, or `None` for an escape git
+/// never writes.
+fn unescape(bytes: &mut std::str::Bytes<'_>) -> Option<u8> {
+    let byte = match bytes.next()? {
+        b'a' => 0x07,
+        b'b' => 0x08,
+        b't' => b'\t',
+        b'n' => b'\n',
+        b'v' => 0x0b,
+        b'f' => 0x0c,
+        b'r' => b'\r',
+        escaped @ (b'"' | b'\\') => escaped,
+        lead @ b'0'..=b'3' => {
+            let mut digit = || {
+                bytes
+                    .next()
+                    .filter(|d| (b'0'..=b'7').contains(d))
+                    .map(|d| d - b'0')
+            };
+            ((lead - b'0') << 6) | (digit()? << 3) | digit()?
+        }
+        _ => return None,
+    };
+    Some(byte)
+}
+
+/// The path a name's bytes spell. A Unix path is bytes, so a name that is
+/// not UTF-8 keeps them.
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+/// The path a name's bytes spell. Git on Windows names files in UTF-8, so
+/// a name that is not UTF-8 names no file there.
+#[cfg(not(unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: git on Windows names files in UTF-8"
+)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// Parse `@@ -old_start[,old_count] +new_start[,new_count] @@ ...` and return
@@ -180,11 +574,9 @@ fn parse_hunk_header(rest: &str) -> Option<(u32, u32, u32, u32)> {
     // `rest` is everything after the opening `@@ `, e.g.:
     //   `-3,7 +3,8 @@ fn foo()`
     // Find the closing `@@` to isolate the range part.
-    let range_part = if let Some(pos) = rest.find(" @@") {
-        &rest[..pos]
-    } else {
-        rest.trim_end_matches('@').trim()
-    };
+    let range_part = rest
+        .find(" @@")
+        .map_or_else(|| rest.trim_end_matches('@').trim(), |pos| &rest[..pos]);
 
     let mut parts = range_part.split_whitespace();
     let old_spec = parts.next()?;
@@ -212,318 +604,5 @@ fn parse_range_spec(spec: &str) -> Option<(u32, u32)> {
     }
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ── 1. Basic modified file ────────────────────────────────────────────────
-    #[test]
-    fn test_basic_modified_file() {
-        let raw = "\
-diff --git a/src/main.rs b/src/main.rs
-index abc..def 100644
---- a/src/main.rs
-+++ b/src/main.rs
-@@ -1,3 +1,4 @@
- fn main() {
--    println!(\"hello\");
-+    println!(\"world\");
-+    println!(\"extra\");
- }
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let f = &diffs[0];
-        assert_eq!(f.path, PathBuf::from("src/main.rs"));
-        assert_eq!(f.status, FileStatus::Modified);
-        assert_eq!(f.hunks.len(), 1);
-        let h = &f.hunks[0];
-        assert_eq!(h.old_start, 1);
-        assert_eq!(h.old_count, 3);
-        assert_eq!(h.new_start, 1);
-        assert_eq!(h.new_count, 4);
-        assert_eq!(h.lines[0].kind, DiffLineKind::Context);
-        assert_eq!(h.lines[1].kind, DiffLineKind::Removed);
-        assert_eq!(h.lines[2].kind, DiffLineKind::Added);
-        assert_eq!(h.lines[3].kind, DiffLineKind::Added);
-        assert_eq!(h.lines[4].kind, DiffLineKind::Context);
-    }
-
-    // ── 2. Added file ─────────────────────────────────────────────────────────
-    #[test]
-    fn test_added_file() {
-        let raw = "\
-diff --git a/new.rs b/new.rs
-new file mode 100644
---- /dev/null
-+++ b/new.rs
-@@ -0,0 +1,2 @@
-+fn new() {}
-+fn other() {}
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let f = &diffs[0];
-        assert_eq!(f.status, FileStatus::Added);
-        assert!(f.hunks[0]
-            .lines
-            .iter()
-            .all(|l| l.kind == DiffLineKind::Added));
-    }
-
-    // ── 3. Deleted file ───────────────────────────────────────────────────────
-    #[test]
-    fn test_deleted_file() {
-        let raw = "\
-diff --git a/old.rs b/old.rs
-deleted file mode 100644
---- a/old.rs
-+++ /dev/null
-@@ -1,2 +0,0 @@
--fn gone() {}
--fn also_gone() {}
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let f = &diffs[0];
-        assert_eq!(f.status, FileStatus::Deleted);
-        assert!(f.hunks[0]
-            .lines
-            .iter()
-            .all(|l| l.kind == DiffLineKind::Removed));
-    }
-
-    // ── 4. Renamed file ───────────────────────────────────────────────────────
-    #[test]
-    fn test_renamed_file() {
-        let raw = "\
-diff --git a/old_name.rs b/new_name.rs
-similarity index 95%
-rename from old_name.rs
-rename to new_name.rs
---- a/old_name.rs
-+++ b/new_name.rs
-@@ -1 +1 @@
--fn old() {}
-+fn new() {}
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let f = &diffs[0];
-        assert_eq!(f.status, FileStatus::Renamed);
-        assert_eq!(f.old_path, Some(PathBuf::from("old_name.rs")));
-        assert_eq!(f.path, PathBuf::from("new_name.rs"));
-    }
-
-    // ── 5. Binary file ────────────────────────────────────────────────────────
-    #[test]
-    fn test_binary_file() {
-        let raw = "\
-diff --git a/image.png b/image.png
-index abc..def 100644
-Binary files a/image.png and b/image.png differ
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let f = &diffs[0];
-        assert!(f.is_binary);
-        assert!(f.hunks.is_empty());
-    }
-
-    // ── 6. Multi-file diff ────────────────────────────────────────────────────
-    #[test]
-    fn test_multi_file_diff() {
-        let raw = "\
-diff --git a/a.rs b/a.rs
---- a/a.rs
-+++ b/a.rs
-@@ -1 +1 @@
--old a
-+new a
-diff --git a/b.rs b/b.rs
---- a/b.rs
-+++ b/b.rs
-@@ -1 +1 @@
--old b
-+new b
-diff --git a/c.rs b/c.rs
---- a/c.rs
-+++ b/c.rs
-@@ -1 +1 @@
--old c
-+new c
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 3);
-        let paths: Vec<_> = diffs.iter().map(|d| d.path.to_str().unwrap()).collect();
-        assert!(paths.contains(&"a.rs"));
-        assert!(paths.contains(&"b.rs"));
-        assert!(paths.contains(&"c.rs"));
-    }
-
-    // ── 7. Multiple hunks ─────────────────────────────────────────────────────
-    #[test]
-    fn test_multiple_hunks() {
-        let raw = "\
-diff --git a/foo.rs b/foo.rs
---- a/foo.rs
-+++ b/foo.rs
-@@ -1,3 +1,3 @@
- ctx
--old1
-+new1
- ctx
-@@ -10,3 +10,3 @@
- ctx
--old2
-+new2
- ctx
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let f = &diffs[0];
-        assert_eq!(f.hunks.len(), 2);
-        assert_eq!(f.hunks[0].old_start, 1);
-        assert_eq!(f.hunks[0].old_count, 3);
-        assert_eq!(f.hunks[1].old_start, 10);
-        assert_eq!(f.hunks[1].old_count, 3);
-    }
-
-    // ── 8. Empty input ────────────────────────────────────────────────────────
-    #[test]
-    fn test_empty_input() {
-        let diffs = parse_unified_diff("");
-        assert!(diffs.is_empty());
-    }
-
-    // ── 9. Omitted hunk count defaults to 1 ──────────────────────────────────
-    #[test]
-    fn test_hunk_omitted_count() {
-        // `@@ -5 +5 @@` — no comma → count defaults to 1
-        let raw = "\
-diff --git a/x.rs b/x.rs
---- a/x.rs
-+++ b/x.rs
-@@ -5 +5 @@
--removed
-+added
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let h = &diffs[0].hunks[0];
-        assert_eq!(h.old_start, 5);
-        assert_eq!(h.old_count, 1);
-        assert_eq!(h.new_start, 5);
-        assert_eq!(h.new_count, 1);
-    }
-
-    // ── 10. No-newline marker skipped ─────────────────────────────────────────
-    #[test]
-    fn test_no_newline_marker_skipped() {
-        let raw = "\
-diff --git a/y.rs b/y.rs
---- a/y.rs
-+++ b/y.rs
-@@ -1,2 +1,2 @@
--old
-\\ No newline at end of file
-+new
-\\ No newline at end of file
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let lines = &diffs[0].hunks[0].lines;
-        // Only the actual diff lines, no backslash marker.
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].kind, DiffLineKind::Removed);
-        assert_eq!(lines[1].kind, DiffLineKind::Added);
-        assert!(lines.iter().all(|l| !l.content.starts_with('\\')));
-    }
-
-    // ── 11. Generated file ────────────────────────────────────────────────────
-    #[test]
-    fn test_generated_file() {
-        let raw = "\
-diff --git a/package-lock.json b/package-lock.json
---- a/package-lock.json
-+++ b/package-lock.json
-@@ -1 +1 @@
--{}
-+{ \"version\": 2 }
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        assert!(diffs[0].is_generated);
-    }
-
-    // ── 12. Context lines ─────────────────────────────────────────────────────
-    #[test]
-    fn test_context_lines() {
-        let raw = "\
-diff --git a/ctx.rs b/ctx.rs
---- a/ctx.rs
-+++ b/ctx.rs
-@@ -1,3 +1,3 @@
- before
--old
-+new
- after
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let lines = &diffs[0].hunks[0].lines;
-        assert_eq!(lines[0].kind, DiffLineKind::Context);
-        assert_eq!(lines[0].content, "before");
-        assert_eq!(lines[3].kind, DiffLineKind::Context);
-        assert_eq!(lines[3].content, "after");
-    }
-
-    // ── 13. Hunk trailing context text ignored ────────────────────────────────
-    #[test]
-    fn test_hunk_trailing_context() {
-        let raw = "\
-diff --git a/lib.rs b/lib.rs
---- a/lib.rs
-+++ b/lib.rs
-@@ -10,3 +10,3 @@ fn my_function() {
- ctx
--old
-+new
- ctx
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        let h = &diffs[0].hunks[0];
-        // Ranges parsed correctly regardless of trailing `fn my_function() {`
-        assert_eq!(h.old_start, 10);
-        assert_eq!(h.old_count, 3);
-        assert_eq!(h.new_start, 10);
-        assert_eq!(h.new_count, 3);
-        assert_eq!(h.lines.len(), 4);
-    }
-
-    // ── 14. Malformed hunk start skipped ─────────────────────────────────────
-    #[test]
-    fn test_malformed_hunk_skipped() {
-        // A hunk header with a non-numeric start must be skipped entirely
-        // rather than defaulting to line 0, which would mis-bucket diff lines.
-        let raw = "\
-diff --git a/z.rs b/z.rs
---- a/z.rs
-+++ b/z.rs
-@@ -abc,3 +def,3 @@
--old
-+new
-";
-        let diffs = parse_unified_diff(raw);
-        assert_eq!(diffs.len(), 1);
-        // Malformed hunk must be dropped rather than producing a hunk at line 0.
-        assert!(
-            diffs[0].hunks.is_empty(),
-            "malformed hunk header must be skipped, got {:?}",
-            diffs[0].hunks
-        );
-    }
-}
+mod tests;

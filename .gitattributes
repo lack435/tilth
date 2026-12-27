@@ -1,3 +1,9 @@
-# LF everywhere, on every platform. `prompts/*.md` is embedded into the binary, so a CRLF checkout
-# would put CRLF into the instructions a Windows build sends (and did, before this file).
+# Check text out with LF line endings on every platform. The binary embeds
+# files from the checkout (the prompts, its own sources for the schema
+# test), so a CRLF checkout on Windows would build a different binary.
 * text=auto eol=lf
+
+# Samples a test reads, in every language tilth parses. The code here is Rust:
+# GitHub took the samples for its languages, and its code scan tried to build
+# a Swift project.
+tests/definitions/** -linguist-detectable

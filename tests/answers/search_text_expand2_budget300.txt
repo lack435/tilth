@@ -1,0 +1,34 @@
+# Search: "Context::new()" in TREE — 9 of 520 matches
+
+## Usages — other (9)
+
+### pkg_00/use_000.rs:4 [match in function use_0_0]
+-> [4]       let local = Context::new();
+
+### pkg_00/use_000.rs:13 [match in function use_0_2]
+-> [13]       Context::new()
+
+### pkg_00/use_001.rs:4 [match in function use_1_0]
+-> [4]       let local = Context::new();
+
+### pkg_00/use_001.rs:13 [match in function use_1_2]
+-> [13]       Context::new()
+
+### pkg_00/use_002.rs:4 [match in function use_2_0]
+-> [4]       let local = Context::new();
+
+### pkg_00/use_002.rs:13 [match in function use_2_2]
+-> [13]       Context::new()
+
+### pkg_00/use_003.rs:4 [match in function use_3_0]
+-> [4]       let local = Context::new();
+
+### pkg_00/use_003.rs:13 [match in function use_3_2]
+-> [13]       Context::new()
+
+### pkg_00/use_004.rs:4 [match in function use_4_0]
+-> [4]       let local = Context::new();
+
+... truncated: 1 match, 176 location rows and 2 expansions left out (budget: 300). Raise budget.
+
+(~284 tokens)

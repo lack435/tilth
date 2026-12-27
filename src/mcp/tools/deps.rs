@@ -1,41 +1,80 @@
-use std::path::PathBuf;
+//! `tilth_deps`'s door: reads a call's arguments, and hands them on as a
+//! request to `deps`.
+
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::index::bloom::BloomFilterCache;
+use tilth_core::{BloomFilterCache, WalkConfig};
 
-use super::resolve_scope;
+use super::args::Args;
+use super::walk_for_call;
+use crate::deps;
+use crate::scope::{self, ServerRoot};
+
+/// What a `tilth_deps` call asks for, read from its arguments.
+pub(super) struct Request<'a> {
+    path: &'a Path,
+    scope: Option<&'a str>,
+    root: Option<&'a Path>,
+    budget: Option<u64>,
+    full: bool,
+    gitignore: Option<bool>,
+}
+
+impl<'a> Request<'a> {
+    pub(super) fn parse(args: &Args<'a>) -> Result<Self, String> {
+        Ok(Self {
+            path: args
+                .string("path")?
+                .map(Path::new)
+                .ok_or("missing required parameter: path")?,
+            scope: args.string("scope")?,
+            root: args.root()?,
+            budget: args.whole_number("budget", 1)?,
+            full: args.boolean("full")?.unwrap_or(false),
+            gitignore: args.boolean("gitignore")?,
+        })
+    }
+}
 
 pub(in crate::mcp) fn tool_deps(
     args: &Value,
     bloom: &Arc<BloomFilterCache>,
+    walk: WalkConfig,
+    server_root: Option<&ServerRoot>,
 ) -> Result<String, String> {
-    let path_str = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .ok_or("missing required parameter: path")?;
-    let root = args
-        .get("root")
-        .and_then(|v| v.as_str())
-        .map(std::path::Path::new);
-    let path = super::resolve_read_path(&PathBuf::from(path_str), root)?;
-    // A file scope (#141) is accepted; `analyze_deps` collapses it to its parent directory, since
-    // deps has no single-file walk to gain from a file root and only needs a directory base.
-    let scope = resolve_scope(args, root)?;
-    let budget = args
-        .get("budget")
-        .and_then(serde_json::Value::as_u64)
-        .map(|b| b as usize);
+    let request = Request::parse(&Args::new(args)?)?;
+    let walk = walk_for_call(request.gitignore, walk);
+    let path = super::resolve_read_path(request.path, request.root)?;
+    let scope =
+        scope::mcp(request.scope, request.root, server_root, walk).map_err(|e| e.to_string())?;
+    let scope = scope
+        .into_dir(
+            Path::new(request.scope.unwrap_or_default()),
+            "tilth_deps analyzes the file named by path, and scope is the directory it looks \
+         for that file's dependents in",
+        )
+        .map_err(|e| e.to_string())?;
 
-    let deps_result =
-        crate::search::deps::analyze_deps(&path, &scope, bloom).map_err(|e| e.to_string())?;
-    Ok(crate::search::deps::format_deps(&deps_result, budget))
+    deps::deps(
+        &deps::Request {
+            path,
+            scope,
+            full: request.full,
+            budget: request.budget,
+        },
+        bloom,
+        walk,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     fn bloom() -> Arc<BloomFilterCache> {
         Arc::new(BloomFilterCache::new())
@@ -48,7 +87,7 @@ mod tests {
         // frozen server cwd before this spec. The `?` on the path resolution must
         // propagate the refusal, naming the path and the root escape hatch.
         let args = serde_json::json!({ "path": "src/foo.rs" });
-        let err = tool_deps(&args, &bloom()).unwrap_err();
+        let err = tool_deps(&args, &bloom(), WalkConfig::default(), None).unwrap_err();
         assert!(
             err.contains("src/foo.rs") && err.contains("root"),
             "relative deps path without root must refuse: {err}"
@@ -56,112 +95,26 @@ mod tests {
     }
 
     #[test]
-    fn absolute_path_omitted_scope_no_root_defaults_to_cwd() {
+    fn absolute_path_omitted_scope_no_root_defaults_to_the_server_root() {
         // WHY: the require-root discipline fires ONLY when a caller EXPLICITLY
         // passes a relative path/scope without an absolute root. `scope` is
         // never required by tilth_deps — an absolute `path` with an omitted
-        // `scope` must resolve scope to the server's default cwd (exactly as on
-        // main), not refuse. This inverts the PR's original (too strict)
-        // assertion, which broke the default flow (path-only tilth_deps calls).
+        // `scope` must resolve scope to the server's root, not refuse. That is
+        // the default flow of path-only tilth_deps calls.
         let tmp = tempfile::tempdir().unwrap();
         let abs = tmp.path().join("foo.rs");
         std::fs::write(&abs, "fn foo() {}\n").unwrap();
         let args = serde_json::json!({ "path": abs.to_str().unwrap() });
-        let out = tool_deps(&args, &bloom())
-            .expect("absolute path + omitted scope must default to cwd, not refuse");
+        let out = tool_deps(
+            &args,
+            &bloom(),
+            WalkConfig::default(),
+            Some(&ServerRoot::named(tmp.path())),
+        )
+        .expect("absolute path + omitted scope must default to the server root, not refuse");
         assert!(
             !out.contains("cannot be resolved"),
             "unexpected refusal: {out}"
-        );
-    }
-
-    /// A `scope` that does not exist is refused, not widened to `root`.
-    ///
-    /// This replaces `a_non_canonical_root_fallback_does_not_make_a_file_its_own_dependent`,
-    /// which drove #97 through this layer using the missing-directory root fallback — the one
-    /// spelling that reached `analyze_deps` uncanonicalized. That fallback is gone: it silently
-    /// substituted a search the caller never asked for, and on a real Unreal checkout turned a
-    /// one-file scope into a 2M-file walk.
-    ///
-    /// Deleting it costs no coverage, which was checked rather than assumed: on `main`, that test
-    /// **passed with #97's `scope.canonicalize()` reverted**. Its assertion could not fail against
-    /// that revert, because #98 had already moved the self-reference filter onto
-    /// `CallerMatch::identity` (a canonicalized path) and so made it independent of how `scope` is
-    /// spelled. What genuinely holds #97 down is the rendering pair in
-    /// `search::deps::scope_spelling_tests` — see the table on that module.
-    #[test]
-    fn a_missing_scope_is_refused_rather_than_widened_to_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("target.rs"), "pub fn shared() -> u32 { 1 }\n").unwrap();
-
-        let args = serde_json::json!({
-            "path": src.join("target.rs").to_str().unwrap(),
-            "scope": "no_such_dir",
-            "root": tmp.path().to_str().unwrap(),
-        });
-        let err = tool_deps(&args, &bloom())
-            .expect_err("a scope that does not exist must be refused, not silently widened");
-
-        assert!(
-            err.contains("no_such_dir") && err.contains("does not exist"),
-            "refusal must name the bad scope: {err}"
-        );
-    }
-
-    /// A file `scope` is refused here too, and — the point of the test — refused *before*
-    /// `analyze_deps` runs, so it cannot answer with the include-boundary defect.
-    ///
-    /// `scope` is deps' render/containment base and must be a directory: handing
-    /// `resolve_c_include` a file makes `is_within(dir, boundary)` false for every directory, so
-    /// local headers would resolve as external (measured: a UE-style
-    /// `#include "Module/Public/Thing.h"` flips `1 local, 0 external` → `0 local, 1 external`).
-    ///
-    /// deps has no single-file walk to gain from a file scope (it already takes an explicit
-    /// `path`), so a file scope (#141) collapses to its parent directory rather than being
-    /// refused. This pins that equivalence at the tool boundary: `scope: <file>` produces exactly
-    /// what `scope: <that file's parent>` produces. Deleting the `scope_base` collapse in
-    /// `tool_deps` breaks this — the file scope would then misclassify includes and diverge.
-    #[test]
-    fn a_file_scope_collapses_to_its_parent_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(
-            src.join("target.rs"),
-            "pub fn shared() -> u32 { 1 }\npub fn inner() -> u32 { shared() + 1 }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            src.join("caller.rs"),
-            "use crate::target;\npub fn go() -> u32 { target::shared() }\n",
-        )
-        .unwrap();
-
-        let target = src.join("target.rs");
-        let via_file = tool_deps(
-            &serde_json::json!({
-                "path": target.to_str().unwrap(),
-                "scope": target.to_str().unwrap(),
-                "root": tmp.path().to_str().unwrap(),
-            }),
-            &bloom(),
-        )
-        .expect("a file scope must be accepted, not refused");
-        let via_parent = tool_deps(
-            &serde_json::json!({
-                "path": target.to_str().unwrap(),
-                "scope": src.to_str().unwrap(),
-                "root": tmp.path().to_str().unwrap(),
-            }),
-            &bloom(),
-        )
-        .expect("parent-dir scope");
-
-        assert_eq!(
-            via_file, via_parent,
-            "a file scope must behave exactly like its parent-directory scope"
         );
     }
 
@@ -177,10 +130,109 @@ mod tests {
             "path": abs.to_str().unwrap(),
             "scope": "some/relative/dir",
         });
-        let err = tool_deps(&args, &bloom()).unwrap_err();
+        let err = tool_deps(&args, &bloom(), WalkConfig::default(), None).unwrap_err();
         assert!(
             err.contains("relative scope") && err.contains("root"),
             "explicit relative scope without root must refuse: {err}"
+        );
+    }
+
+    /// The output counts the dependents past the cap, and `full` lists
+    /// them, as the CLI's `--full` does; the tool had no way to.
+    #[test]
+    fn full_lists_the_dependents_past_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("lib.rs");
+        std::fs::write(&target, "pub fn shared_helper() {}\n").unwrap();
+        for i in 0..7 {
+            let user = format!("fn user{i}() {{ shared_helper(); }}\n");
+            std::fs::write(tmp.path().join(format!("user{i}.rs")), user).unwrap();
+        }
+        let rows = |out: &str| out.lines().filter(|l| l.starts_with("user")).count();
+        let args =
+            |full: bool| serde_json::json!({ "path": target.to_str().unwrap(), "full": full });
+        let capped = tool_deps(
+            &args(false),
+            &bloom(),
+            WalkConfig::default(),
+            Some(&ServerRoot::named(tmp.path())),
+        )
+        .unwrap();
+        assert_eq!(rows(&capped), 5, "{capped}");
+        assert!(capped.contains("... and 2 more by name only"), "{capped}");
+        let full = tool_deps(
+            &args(true),
+            &bloom(),
+            WalkConfig::default(),
+            Some(&ServerRoot::named(tmp.path())),
+        )
+        .unwrap();
+        assert_eq!(rows(&full), 7, "{full}");
+        assert!(!full.contains("more by name only"), "{full}");
+    }
+
+    /// #422: one dependent with 3,000 calling functions answered with
+    /// ~56,000 tokens. With `full` and no `budget` it fits the default cap,
+    /// keeps whole rows, lists the rows that fit and says what it left out.
+    #[test]
+    fn deps_without_budget_fits_the_default_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("lib.rs");
+        std::fs::write(&target, "pub fn shared_helper() {}\n").unwrap();
+        let mut user = String::new();
+        for i in 0..3000 {
+            let _ = writeln!(user, "fn user_function_number_{i}() {{ shared_helper(); }}");
+        }
+        std::fs::write(tmp.path().join("user.rs"), user).unwrap();
+        let args = serde_json::json!({ "path": target.to_str().unwrap(), "full": true });
+        let capped = tool_deps(
+            &args,
+            &bloom(),
+            WalkConfig::default(),
+            Some(&ServerRoot::named(tmp.path())),
+        )
+        .unwrap();
+        // The answer as the CLI asks for it.
+        let cli = |budget| {
+            let request = deps::Request {
+                path: target.clone(),
+                scope: tmp.path().to_path_buf(),
+                full: true,
+                budget,
+            };
+            deps::deps(&request, &bloom(), WalkConfig::default()).unwrap()
+        };
+        assert_eq!(cli(None), capped, "both doors have one default");
+        let full = cli(Some(u64::MAX));
+        // Both end in a `[~N tokens]` line whose count differs.
+        let body = |out: &str| out.rsplit_once("\n\n[~").unwrap().0.to_string();
+        assert!(crate::fit::fits(&capped, crate::fit::DEFAULT_BUDGET));
+        super::super::assert_fitted(&body(&capped), &body(&full));
+        assert!(capped.contains("\nuser.rs:2 "), "{capped:.400}");
+    }
+
+    /// #195: a file passed as `scope` used to fall back to the whole root.
+    /// `tilth_deps` takes the file as `path`, and its scope bounds where
+    /// dependents are looked for, so a file there is still refused (#515),
+    /// with what scope is for in this tool.
+    #[test]
+    fn file_scope_with_root_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        let abs = tmp.path().join("src/foo.rs");
+        std::fs::write(&abs, "pub fn foo() {}\n").unwrap();
+        let args = serde_json::json!({
+            "path": abs.to_str().unwrap(),
+            "scope": "src/foo.rs",
+            "root": tmp.path().to_str().unwrap(),
+        });
+        let err = tool_deps(&args, &bloom(), WalkConfig::default(), None)
+            .expect_err("a file scope must be refused, not widened to root");
+        assert_eq!(
+            err,
+            "scope \"src/foo.rs\" is a file: tilth_deps analyzes the file named by path, and \
+             scope is the directory it looks for that file's dependents in. Set scope to its \
+             directory (\"src\") instead."
         );
     }
 }

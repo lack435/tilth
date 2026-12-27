@@ -1,0 +1,27 @@
+# Diff: src/shapes.rs (+6/−2, 3 symbols)
+
+## [~:sig] area — signature changed (L8-10)
+  BEFORE: pub fn area(w: u32, h: u32) -> u32
+  AFTER:  pub fn area(w: u64, h: u64) -> u64
+  -   8| pub fn area(w: u32, h: u32) -> u32 {
+  +   8| pub fn area(w: u64, h: u64) -> u64 {
+      9|     w * h
+     10| }
+
+## [~] perimeter — body changed (L12-14)
+     12| pub fn perimeter(w: u32, h: u32) -> u32 {
+  -  13|     2 * (w + h)
+  +  13|     (w + h) * 2
+  +  14| }
+
+## [+] diagonal — added (L16-18)
+  +  16| pub fn diagonal(w: u32, h: u32) -> u32 {
+  +  17|     w + h
+     18| }
+
+## outside symbols
+      7| 
+  ... 2 unchanged lines and 2 changed lines in symbols of their own (L8-10)
+     11| 
+  ... 1 unchanged line and 3 changed lines in symbols of their own (L12-14)
+  +  15| 

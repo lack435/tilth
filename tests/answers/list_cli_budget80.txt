@@ -1,0 +1,4 @@
+# Glob: "*.rs" in TREE — 1 file
+  core/context.rs  (~29 tokens)
+
+... truncated: 283 files left out (budget: 80). Raise budget for up to 20, or narrow with scope.

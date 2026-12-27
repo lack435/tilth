@@ -1,34 +1,19 @@
-use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::Range;
+//! Which symbol of the old side became which of the new. The one home of
+//! when two bodies are the same or alike.
 
-use crate::lang::outline::outline_language;
-use crate::types::{Lang, OutlineEntry, OutlineKind};
+use std::collections::HashMap;
 
-use super::{ChangeType, DiffSymbol, MatchConfidence, SymbolChange, SymbolIdentity};
+use tilth_core::OutlineKind;
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-/// Build `DiffSymbol` entries from an outline and its source content.
-pub(crate) fn build_diff_symbols(
-    entries: &[OutlineEntry],
-    content: &str,
-    lang: Lang,
-) -> Vec<DiffSymbol> {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut out = Vec::new();
-    build_symbols_recursive(entries, &lines, lang, "", &mut out);
-    out
-}
+use super::change::{ChangeType, Edit, MatchConfidence, SymbolChange, Versions};
+use super::symbols::{DiffSymbol, SymbolIdentity};
 
 /// Pair entries within one identity bucket (same name+kind — i.e. overloads).
 /// Exact content-hash twins are paired first regardless of position, so an
 /// unchanged overload matches its real counterpart even after reordering or
 /// insertion; the remainder pair in positional order. Old/new entries left
-/// over (unequal counts) are simply absent from the result and fall through
-/// to the structural/fuzzy phases.
+/// over (unequal counts) are simply absent from the result and are left to
+/// the steps after.
 fn pair_overloads(
     old: &[DiffSymbol],
     new: &[DiffSymbol],
@@ -44,8 +29,9 @@ fn pair_overloads(
         let twin = new_indices
             .iter()
             .enumerate()
-            .find(|(slot, &ni)| !new_used[*slot] && old[oi].content_hash == new[ni].content_hash);
-        if let Some((slot, &ni)) = twin {
+            .map(|(slot, &ni)| (slot, ni))
+            .find(|&(slot, ni)| !new_used[slot] && old[oi].content_hash == new[ni].content_hash);
+        if let Some((slot, ni)) = twin {
             new_used[slot] = true;
             pairs.push((oi, ni));
         } else {
@@ -68,295 +54,266 @@ fn pair_overloads(
     pairs
 }
 
-/// Three-phase symbol matching: identity → structural → fuzzy.
-///
-/// Returns a `SymbolChange` for **every** matched pair (including unchanged)
-/// plus any unmatched old (Deleted) and unmatched new (Added).
-pub(crate) fn match_symbols(old: &[DiffSymbol], new: &[DiffSymbol]) -> Vec<SymbolChange> {
-    let mut old_matched = vec![false; old.len()];
-    let mut new_matched = vec![false; new.len()];
-    let mut changes: Vec<SymbolChange> = Vec::new();
+/// A change, and its symbol when only one side has it: a match in another
+/// file is still to be looked for.
+pub(super) type Matched<'a> = (SymbolChange, Option<&'a DiffSymbol>);
 
-    // ------------------------------------------------------------------
-    // Phase 1: Identity match
-    // ------------------------------------------------------------------
-    let old_by_id = index_by_identity(old);
-    let new_by_id = index_by_identity(new);
-
-    for (id, old_indices) in &old_by_id {
-        if let Some(new_indices) = new_by_id.get(id) {
-            // Pair overloads by exact content-hash first, then the remainder
-            // by position. Naive positional zip mis-pairs a reordered or
-            // mid-list-inserted overload with its positional neighbour and
-            // reports a spurious SignatureChanged/BodyChanged.
-            for (oi, ni) in pair_overloads(old, new, old_indices, new_indices) {
-                let o = &old[oi];
-                let n = &new[ni];
-                old_matched[oi] = true;
-                new_matched[ni] = true;
-
-                if o.content_hash == n.content_hash {
-                    changes.push(SymbolChange {
-                        name: n.identity.name.clone(),
-                        kind: n.identity.kind,
-                        change: ChangeType::Unchanged,
-                        match_confidence: MatchConfidence::Exact,
-                        line: n.entry.start_line,
-                        old_sig: None,
-                        new_sig: None,
-                        size_delta: Some((
-                            o.entry.end_line.saturating_sub(o.entry.start_line) + 1,
-                            n.entry.end_line.saturating_sub(n.entry.start_line) + 1,
-                        )),
-                    });
-                } else if o.entry.signature != n.entry.signature {
-                    changes.push(SymbolChange {
-                        name: n.identity.name.clone(),
-                        kind: n.identity.kind,
-                        change: ChangeType::SignatureChanged,
-                        match_confidence: MatchConfidence::Exact,
-                        line: n.entry.start_line,
-                        old_sig: o.entry.signature.clone(),
-                        new_sig: n.entry.signature.clone(),
-                        size_delta: Some((
-                            o.entry.end_line.saturating_sub(o.entry.start_line) + 1,
-                            n.entry.end_line.saturating_sub(n.entry.start_line) + 1,
-                        )),
-                    });
-                } else {
-                    changes.push(SymbolChange {
-                        name: n.identity.name.clone(),
-                        kind: n.identity.kind,
-                        change: ChangeType::BodyChanged,
-                        match_confidence: MatchConfidence::Exact,
-                        line: n.entry.start_line,
-                        old_sig: None,
-                        new_sig: None,
-                        size_delta: Some((
-                            o.entry.end_line.saturating_sub(o.entry.start_line) + 1,
-                            n.entry.end_line.saturating_sub(n.entry.start_line) + 1,
-                        )),
-                    });
-                }
-            }
-            // Leftover old with no new counterpart — handled in phase 3 remainders
-            // Leftover new with no old counterpart — handled in phase 3 remainders
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Phase 2: Structural hash match (unmatched only)
-    // ------------------------------------------------------------------
-    let mut struct_old: HashMap<(OutlineKind, u64), Vec<usize>> = HashMap::new();
-    for (i, sym) in old.iter().enumerate() {
-        if !old_matched[i] {
-            struct_old
-                .entry((sym.identity.kind, sym.structural_hash))
-                .or_default()
-                .push(i);
-        }
-    }
-    let mut struct_new: HashMap<(OutlineKind, u64), Vec<usize>> = HashMap::new();
-    for (i, sym) in new.iter().enumerate() {
-        if !new_matched[i] {
-            struct_new
-                .entry((sym.identity.kind, sym.structural_hash))
-                .or_default()
-                .push(i);
-        }
-    }
-
-    for (key, old_idxs) in &struct_old {
-        if let Some(new_idxs) = struct_new.get(key) {
-            if old_idxs.len() == 1 && new_idxs.len() == 1 {
-                let oi = old_idxs[0];
-                let ni = new_idxs[0];
-                old_matched[oi] = true;
-                new_matched[ni] = true;
-                changes.push(SymbolChange {
-                    name: new[ni].identity.name.clone(),
-                    kind: new[ni].identity.kind,
-                    change: ChangeType::Renamed {
-                        old_name: old[oi].identity.name.clone(),
-                    },
-                    match_confidence: MatchConfidence::Structural,
-                    line: new[ni].entry.start_line,
-                    old_sig: old[oi].entry.signature.clone(),
-                    new_sig: new[ni].entry.signature.clone(),
-                    size_delta: Some((
-                        old[oi]
-                            .entry
-                            .end_line
-                            .saturating_sub(old[oi].entry.start_line)
-                            + 1,
-                        new[ni]
-                            .entry
-                            .end_line
-                            .saturating_sub(new[ni].entry.start_line)
-                            + 1,
-                    )),
-                });
-            } else {
-                // Ambiguous — mark all new entries as Added with Ambiguous confidence
-                let count = (old_idxs.len() + new_idxs.len()) as u32;
-                for &ni in new_idxs {
-                    if !new_matched[ni] {
-                        new_matched[ni] = true;
-                        changes.push(SymbolChange {
-                            name: new[ni].identity.name.clone(),
-                            kind: new[ni].identity.kind,
-                            change: ChangeType::Added,
-                            match_confidence: MatchConfidence::Ambiguous(count),
-                            line: new[ni].entry.start_line,
-                            old_sig: None,
-                            new_sig: new[ni].entry.signature.clone(),
-                            size_delta: None,
-                        });
-                    }
-                }
-                for &oi in old_idxs {
-                    if !old_matched[oi] {
-                        old_matched[oi] = true;
-                        changes.push(SymbolChange {
-                            name: old[oi].identity.name.clone(),
-                            kind: old[oi].identity.kind,
-                            change: ChangeType::Deleted,
-                            match_confidence: MatchConfidence::Ambiguous(count),
-                            line: old[oi].entry.start_line,
-                            old_sig: old[oi].entry.signature.clone(),
-                            new_sig: None,
-                            size_delta: None,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Phase 3: Fuzzy similarity (still-unmatched)
-    // ------------------------------------------------------------------
-    let unmatched_old: Vec<usize> = old_matched
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| !**m)
-        .map(|(i, _)| i)
-        .collect();
-    let unmatched_new: Vec<usize> = new_matched
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| !**m)
-        .map(|(i, _)| i)
-        .collect();
-
-    // Build candidates
-    let mut candidates: Vec<(usize, usize, f32)> = Vec::new();
-    for &oi in &unmatched_old {
-        for &ni in &unmatched_new {
-            if old[oi].identity.kind != new[ni].identity.kind {
-                continue;
-            }
-            let len_a = old[oi].source_text.len();
-            let len_b = new[ni].source_text.len();
-            let (min_len, max_len) = if len_a < len_b {
-                (len_a, len_b)
-            } else {
-                (len_b, len_a)
-            };
-            #[allow(clippy::cast_precision_loss)]
-            if max_len == 0 || (min_len as f32 / max_len as f32) < 0.8 {
-                continue;
-            }
-            let score = strsim::sorensen_dice(&old[oi].source_text, &new[ni].source_text) as f32;
-            if score >= 0.8 {
-                candidates.push((oi, ni, score));
-            }
-        }
-    }
-
-    // Greedy: sort descending by score, match best pairs
-    candidates.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-    let mut fuzzy_old_used = HashSet::new();
-    let mut fuzzy_new_used = HashSet::new();
-
-    for (oi, ni, score) in candidates {
-        if fuzzy_old_used.contains(&oi) || fuzzy_new_used.contains(&ni) {
-            continue;
-        }
-        fuzzy_old_used.insert(oi);
-        fuzzy_new_used.insert(ni);
-        old_matched[oi] = true;
-        new_matched[ni] = true;
-
-        let change = if old[oi].identity.name == new[ni].identity.name {
-            ChangeType::BodyChanged
-        } else {
-            ChangeType::Renamed {
-                old_name: old[oi].identity.name.clone(),
-            }
-        };
-
-        changes.push(SymbolChange {
-            name: new[ni].identity.name.clone(),
-            kind: new[ni].identity.kind,
-            change,
-            match_confidence: MatchConfidence::Fuzzy(score),
-            line: new[ni].entry.start_line,
-            old_sig: old[oi].entry.signature.clone(),
-            new_sig: new[ni].entry.signature.clone(),
-            size_delta: Some((
-                old[oi]
-                    .entry
-                    .end_line
-                    .saturating_sub(old[oi].entry.start_line)
-                    + 1,
-                new[ni]
-                    .entry
-                    .end_line
-                    .saturating_sub(new[ni].entry.start_line)
-                    + 1,
-            )),
-        });
-    }
-
-    // ------------------------------------------------------------------
-    // Remaining: unmatched old → Deleted, unmatched new → Added
-    // ------------------------------------------------------------------
-    for (i, matched) in old_matched.iter().enumerate() {
-        if !matched {
-            changes.push(SymbolChange {
-                name: old[i].identity.name.clone(),
-                kind: old[i].identity.kind,
-                change: ChangeType::Deleted,
-                match_confidence: MatchConfidence::Exact,
-                line: old[i].entry.start_line,
-                old_sig: old[i].entry.signature.clone(),
-                new_sig: None,
-                size_delta: None,
-            });
-        }
-    }
-    for (i, matched) in new_matched.iter().enumerate() {
-        if !matched {
-            changes.push(SymbolChange {
-                name: new[i].identity.name.clone(),
-                kind: new[i].identity.kind,
-                change: ChangeType::Added,
-                match_confidence: MatchConfidence::Exact,
-                line: new[i].entry.start_line,
-                old_sig: None,
-                new_sig: new[i].entry.signature.clone(),
-                size_delta: None,
-            });
-        }
-    }
-
-    changes
+/// The change to `symbol`: a matched pair, or one side alone.
+fn change_of(
+    symbol: Versions<&DiffSymbol>,
+    change: ChangeType,
+    match_confidence: MatchConfidence,
+) -> Matched<'_> {
+    let (named, alone) = match symbol {
+        Versions::Both(_, new) => (new, None),
+        Versions::Old(only) | Versions::New(only) => (only, Some(only)),
+    };
+    let signature = |side: Option<&DiffSymbol>| side?.signature.clone();
+    let change = SymbolChange {
+        name: named.identity.name.clone(),
+        binds: named.binds.clone(),
+        is_prototype: named.is_prototype,
+        parent: named.parent.clone(),
+        kind: named.identity.kind,
+        change,
+        match_confidence,
+        spans: symbol.map(|side| side.span),
+        old_sig: signature(symbol.before()),
+        new_sig: signature(symbol.after()),
+        lines: Vec::new(),
+    };
+    (change, alone)
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
+/// The change to a symbol that was `old` under another name or in another
+/// type.
+fn renamed(old: &DiffSymbol, edit: Option<Edit>) -> ChangeType {
+    ChangeType::Renamed {
+        old_name: old.identity.name.clone(),
+        old_parent: old.parent.clone(),
+        edit,
+    }
+}
+
+/// The change to each symbol of a file, unchanged ones too, in file order.
+///
+/// Symbols pair by their identity, then by the structure of their text, then
+/// by how alike their texts are. One that nothing pairs was deleted or added.
+pub(crate) fn match_symbols(old: &[DiffSymbol], new: &[DiffSymbol]) -> Vec<SymbolChange> {
+    let matched = match_with_texts(old, new).into_iter();
+    matched.map(|(change, _)| change).collect()
+}
+
+/// [`match_symbols`], with the symbol of each change that only one side has.
+pub(super) fn match_with_texts<'a>(
+    old: &'a [DiffSymbol],
+    new: &'a [DiffSymbol],
+) -> Vec<Matched<'a>> {
+    let mut matching = Matching::new(old, new);
+    matching.pair_by_identity();
+    matching.pair_by_same_text();
+    matching.pair_by_similar_text();
+    matching.leave_the_rest_unpaired();
+    matching.in_file_order()
+}
+
+/// The symbols of a file on both sides, and what became of those taken so
+/// far.
+struct Matching<'a> {
+    old: &'a [DiffSymbol],
+    new: &'a [DiffSymbol],
+    /// Which of `old` and of `new` a change holds. Only [`Self::take`] sets
+    /// them.
+    old_taken: Vec<bool>,
+    new_taken: Vec<bool>,
+    changes: Vec<Matched<'a>>,
+}
+
+impl<'a> Matching<'a> {
+    fn new(old: &'a [DiffSymbol], new: &'a [DiffSymbol]) -> Self {
+        Self {
+            old,
+            new,
+            old_taken: vec![false; old.len()],
+            new_taken: vec![false; new.len()],
+            changes: Vec::new(),
+        }
+    }
+
+    /// Takes the symbol `at` its index on each side that has it, and records
+    /// what became of it.
+    fn take(&mut self, at: Versions<usize>, change: ChangeType, confidence: MatchConfidence) {
+        let symbol = match at {
+            Versions::Old(old) => Versions::Old(&self.old[old]),
+            Versions::New(new) => Versions::New(&self.new[new]),
+            Versions::Both(old, new) => Versions::Both(&self.old[old], &self.new[new]),
+        };
+        if let Some(old) = at.before() {
+            self.old_taken[old] = true;
+        }
+        if let Some(new) = at.after() {
+            self.new_taken[new] = true;
+        }
+        self.changes.push(change_of(symbol, change, confidence));
+    }
+
+    /// The old and the new symbols no change holds yet, by their index.
+    fn left(&self) -> [Vec<Keyed<'a, usize>>; 2] {
+        [(self.old, &self.old_taken), (self.new, &self.new_taken)].map(|(symbols, taken)| {
+            let symbols = symbols.iter().enumerate();
+            symbols.filter(|&(at, _)| !taken[at]).collect()
+        })
+    }
+
+    /// Overloads share an identity. Where one side has more of them, the rest
+    /// are left to the steps after.
+    fn pair_by_identity(&mut self) {
+        let new_by_id = index_by_identity(self.new);
+        for (id, old) in index_by_identity(self.old) {
+            let Some(new) = new_by_id.get(&id) else {
+                continue;
+            };
+            for (old, new) in pair_overloads(self.old, self.new, &old, new) {
+                let (before, after) = (&self.old[old], &self.new[new]);
+                let change = if before.content_hash == after.content_hash {
+                    ChangeType::Unchanged
+                } else {
+                    ChangeType::Edited(edit_between(before, after))
+                };
+                self.take(Versions::Both(old, new), change, MatchConfidence::Exact);
+            }
+        }
+    }
+
+    fn pair_by_same_text(&mut self) {
+        let [old, new] = self.left();
+        for (old, new) in same_text(&old, &new) {
+            if let (&[old], &[new]) = (&old[..], &new[..]) {
+                let change = renamed(&self.old[old], None);
+                self.take(
+                    Versions::Both(old, new),
+                    change,
+                    MatchConfidence::Structural,
+                );
+                continue;
+            }
+            for old in old {
+                let at = Versions::Old(old);
+                self.take(at, ChangeType::Deleted, MatchConfidence::Ambiguous);
+            }
+            for new in new {
+                let at = Versions::New(new);
+                self.take(at, ChangeType::Added, MatchConfidence::Ambiguous);
+            }
+        }
+    }
+
+    /// The most alike first.
+    fn pair_by_similar_text(&mut self) {
+        let [old, new] = self.left();
+        for ((old, before), (new, after), _) in similar_text(&old, &new) {
+            if self.old_taken[old] || self.new_taken[new] {
+                continue;
+            }
+            let has_more = !is_import_or_export(after.identity.kind);
+            let edit = has_more.then(|| edit_between(before, after));
+            let change = renamed(before, edit);
+            self.take(Versions::Both(old, new), change, MatchConfidence::Fuzzy);
+        }
+    }
+
+    fn leave_the_rest_unpaired(&mut self) {
+        let [old, new] = self.left();
+        for (old, _) in old {
+            let at = Versions::Old(old);
+            self.take(at, ChangeType::Deleted, MatchConfidence::Exact);
+        }
+        for (new, _) in new {
+            let at = Versions::New(new);
+            self.take(at, ChangeType::Added, MatchConfidence::Exact);
+        }
+    }
+
+    /// The steps walk hash maps, whose order changes from run to run, so the
+    /// changes are sorted.
+    fn in_file_order(self) -> Vec<Matched<'a>> {
+        let mut changes = self.changes;
+        changes.sort_by(|(a, _), (b, _)| {
+            let place = |c: &SymbolChange| (c.span(), c.qualified_name(), c.spans.before());
+            place(a).cmp(&place(b))
+        });
+        changes
+    }
+}
+
+/// How alike two texts are, from 0 to 1, when one symbol may have become the
+/// other.
+const SIMILAR: f32 = 0.8;
+
+/// A symbol to match, under the key its caller knows it by.
+pub(super) type Keyed<'a, K> = (K, &'a DiffSymbol);
+
+/// The old and the new symbols of one kind whose text has the same
+/// structure, by their keys: one of each is a pair, and more fit each other
+/// equally well.
+pub(super) fn same_text<K: Copy>(old: &[Keyed<K>], new: &[Keyed<K>]) -> Vec<(Vec<K>, Vec<K>)> {
+    let mut groups: HashMap<(OutlineKind, u64), (Vec<K>, Vec<K>)> = HashMap::new();
+    let structure = |symbol: &DiffSymbol| (symbol.identity.kind, symbol.structural_hash);
+    for &(key, symbol) in old {
+        groups.entry(structure(symbol)).or_default().0.push(key);
+    }
+    for &(key, symbol) in new {
+        groups.entry(structure(symbol)).or_default().1.push(key);
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.retain(|(old, new)| !old.is_empty() && !new.is_empty());
+    groups
+}
+
+/// Each old and new symbol of one kind whose texts are [`SIMILAR`], and how
+/// alike they are, the most alike first.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "by design: a size ratio; line lengths fit the f32 mantissa"
+)]
+pub(super) fn similar_text<'a, K: Copy>(
+    old: &[Keyed<'a, K>],
+    new: &[Keyed<'a, K>],
+) -> Vec<(Keyed<'a, K>, Keyed<'a, K>, f32)> {
+    let mut similar = Vec::new();
+    for &old in old {
+        for &new in new {
+            if old.1.identity.kind != new.1.identity.kind {
+                continue;
+            }
+            let (a, b) = (&old.1.source_text, &new.1.source_text);
+            let (shorter, longer) = (a.len().min(b.len()), a.len().max(b.len()));
+            if longer == 0 || (shorter as f32 / longer as f32) < SIMILAR {
+                continue;
+            }
+            let score = strsim::sorensen_dice(a, b) as f32;
+            if score >= SIMILAR {
+                similar.push((old, new, score));
+            }
+        }
+    }
+    similar.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    similar
+}
+
+/// Whether a symbol of `kind` is called by its own text and declares nothing.
+pub(super) fn is_import_or_export(kind: OutlineKind) -> bool {
+    matches!(kind, OutlineKind::Import | OutlineKind::Export)
+}
+
+/// What changed between two texts that differ.
+pub(super) fn edit_between(old: &DiffSymbol, new: &DiffSymbol) -> Edit {
+    if old.signature_key == new.signature_key {
+        Edit::Body
+    } else {
+        Edit::Signature
+    }
+}
 
 fn index_by_identity(symbols: &[DiffSymbol]) -> HashMap<SymbolIdentity, Vec<usize>> {
     let mut map: HashMap<SymbolIdentity, Vec<usize>> = HashMap::new();
@@ -366,257 +323,135 @@ fn index_by_identity(symbols: &[DiffSymbol]) -> HashMap<SymbolIdentity, Vec<usiz
     map
 }
 
-fn build_symbols_recursive(
-    entries: &[OutlineEntry],
-    lines: &[&str],
-    lang: Lang,
-    parent_path: &str,
-    out: &mut Vec<DiffSymbol>,
-) {
-    for entry in entries {
-        let source = extract_source(lines, entry.start_line, entry.end_line);
-        let content_hash = hash_string(&source);
-        let structural_hash = compute_structural_hash(&source, &entry.name, lang);
-
-        let identity = SymbolIdentity {
-            kind: entry.kind,
-            parent_path: parent_path.to_string(),
-            name: entry.name.clone(),
-        };
-
-        out.push(DiffSymbol {
-            entry: clone_entry_shallow(entry),
-            identity,
-            content_hash,
-            structural_hash,
-            source_text: source,
-        });
-
-        // Recurse into children with updated parent_path
-        if !entry.children.is_empty() {
-            let child_parent = if parent_path.is_empty() {
-                entry.name.clone()
-            } else {
-                format!("{parent_path}::{}", entry.name)
-            };
-            build_symbols_recursive(&entry.children, lines, lang, &child_parent, out);
-        }
-    }
-}
-
-fn clone_entry_shallow(entry: &OutlineEntry) -> OutlineEntry {
-    OutlineEntry {
-        kind: entry.kind,
-        name: entry.name.clone(),
-        start_line: entry.start_line,
-        end_line: entry.end_line,
-        signature: entry.signature.clone(),
-        children: Vec::new(),
-        doc: entry.doc.clone(),
-    }
-}
-
-fn extract_source(lines: &[&str], start_line: u32, end_line: u32) -> String {
-    let start = (start_line as usize).saturating_sub(1);
-    let end = (end_line as usize).min(lines.len());
-    if start >= lines.len() || start >= end {
-        return String::new();
-    }
-    lines[start..end].join("\n")
-}
-
-fn hash_string(s: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    s.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn compute_structural_hash(source: &str, symbol_name: &str, lang: Lang) -> u64 {
-    let Some(ts_lang) = outline_language(lang) else {
-        return hash_string(source);
-    };
-
-    // Budgeted for the same reason as `get_outline_entries`: reached from `compute_overlay`,
-    // which `diff` runs under `par_iter` (#70).
-    let Some(tree) = crate::lang::parse_budget::parse_budgeted(source, Some(lang), &ts_lang) else {
-        return hash_string(source);
-    };
-
-    let name_range = find_name_range(source, symbol_name);
-    let mut hasher = DefaultHasher::new();
-    walk_ast_for_hash(
-        tree.root_node(),
-        source.as_bytes(),
-        name_range.as_ref(),
-        &mut hasher,
-    );
-    hasher.finish()
-}
-
-fn find_name_range(source: &str, name: &str) -> Option<Range<usize>> {
-    // Find first occurrence of the symbol name as a whole word
-    let bytes = source.as_bytes();
-    let name_bytes = name.as_bytes();
-    if name_bytes.is_empty() {
-        return None;
-    }
-    let mut pos = 0;
-    while pos + name_bytes.len() <= bytes.len() {
-        if let Some(idx) = source[pos..].find(name) {
-            let abs = pos + idx;
-            let before_ok =
-                abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_';
-            let after = abs + name_bytes.len();
-            let after_ok = after >= bytes.len()
-                || !bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_';
-            if before_ok && after_ok {
-                return Some(abs..after);
-            }
-            pos = abs + 1;
-        } else {
-            break;
-        }
-    }
-    // Fallback: any occurrence
-    source.find(name).map(|i| i..i + name.len())
-}
-
-fn walk_ast_for_hash(
-    node: tree_sitter::Node,
-    source_bytes: &[u8],
-    name_range: Option<&Range<usize>>,
-    hasher: &mut DefaultHasher,
-) {
-    let kind = node.kind();
-
-    // Skip comment nodes entirely
-    if kind.contains("comment") {
-        return;
-    }
-
-    // Hash the node kind
-    kind.hash(hasher);
-
-    if node.child_count() == 0 {
-        // Leaf node — hash text, but exclude symbol name bytes
-        let start = node.start_byte();
-        let end = node.end_byte();
-        let text = &source_bytes[start..end];
-        let trimmed = trim_ascii(text);
-
-        if let Some(nr) = name_range {
-            // If this leaf overlaps the name range, skip its text
-            if start < nr.end && end > nr.start {
-                // Don't hash the text — it's the symbol name
-                return;
-            }
-        }
-
-        trimmed.hash(hasher);
-    } else {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            walk_ast_for_hash(child, source_bytes, name_range, hasher);
-        }
-    }
-}
-
-fn trim_ascii(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map_or(start, |p| p + 1);
-    &bytes[start..end]
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(super) mod tests {
+    use tilth_core::Lang;
 
-    fn make_sym(
-        kind: OutlineKind,
-        name: &str,
-        parent: &str,
-        source: &str,
-        sig: Option<&str>,
-    ) -> DiffSymbol {
-        let content_hash = hash_string(source);
-        let structural_hash = compute_structural_hash(source, name, Lang::Rust);
-        DiffSymbol {
-            entry: OutlineEntry {
-                kind,
-                name: name.to_string(),
-                start_line: 1,
-                end_line: 1,
-                signature: sig.map(ToString::to_string),
-                children: Vec::new(),
-                doc: None,
-            },
-            identity: SymbolIdentity {
-                kind,
-                parent_path: parent.to_string(),
-                name: name.to_string(),
-            },
-            content_hash,
-            structural_hash,
-            source_text: source.to_string(),
+    use super::*;
+    use crate::diff::symbols::build_diff_symbols;
+    use crate::diff::symbols::tests::make_sym;
+    use crate::diff::tests::{diff_at, last_commit, repo_with_two_runs_changed};
+
+    /// The name and change of each symbol an edit of `old` into `new` changed.
+    fn changed(lang: Lang, old: &str, new: &str) -> Vec<(String, ChangeType)> {
+        changes_for(lang, old, new)
+            .into_iter()
+            .filter(SymbolChange::is_changed)
+            .map(|c| (c.qualified_name(), c.change))
+            .collect()
+    }
+
+    #[test]
+    fn a_diff_names_the_php_constant_that_changed() {
+        let old =
+            "<?php\nclass Status {\n  const OPEN = 1;\n  const HELD = 2;\n  const SHUT = 3;\n}\n";
+        let edited = changed(Lang::Php, old, &old.replace("HELD = 2", "HELD = 5"));
+        assert!(
+            matches!(
+                &edited[..],
+                [(class, ChangeType::Edited(Edit::Body)), (constant, ChangeType::Edited(Edit::Body))]
+                    if class == "Status" && constant == "Status::HELD"
+            ),
+            "{edited:?}"
+        );
+        let removed = changed(Lang::Php, old, &old.replace("  const OPEN = 1;\n", ""));
+        assert!(
+            matches!(
+                &removed[..],
+                [(constant, ChangeType::Deleted), (class, ChangeType::Edited(Edit::Body))]
+                | [(class, ChangeType::Edited(Edit::Body)), (constant, ChangeType::Deleted)]
+                    if class == "Status" && constant == "Status::OPEN"
+            ),
+            "{removed:?}"
+        );
+    }
+
+    /// Entries without a name share one identity, so they pair as overloads
+    /// do: the unchanged ones by their content, wherever they moved.
+    #[test]
+    fn unnamed_enums_pair_by_their_content() {
+        let old = "enum { a = 1 };\nenum { b = 2 };\n";
+        let new = "enum { c = 3 };\nenum { a = 1 };\nenum { b = 9 };\n";
+        let edited = changed(Lang::Cpp, old, new);
+        assert_eq!(edited.len(), 2, "{edited:?}");
+        assert!(edited.iter().all(|(name, _)| name == "unnamed enum"));
+    }
+
+    pub(in crate::diff) fn changes_for(lang: Lang, old: &str, new: &str) -> Vec<SymbolChange> {
+        let symbols = |content: &str| build_diff_symbols(content, lang);
+        match_symbols(&symbols(old), &symbols(new))
+    }
+
+    #[test]
+    fn another_keyword_keeps_a_symbol_the_one_it_was() {
+        for (lang, old, new) in [
+            (Lang::JavaScript, "const total = 1;\n", "let total = 1;\n"),
+            (
+                Lang::Rust,
+                "const LIMIT: u8 = 1;\n",
+                "static LIMIT: u8 = 1;\n",
+            ),
+            (
+                Lang::C,
+                "struct word { int a; };\n",
+                "union word { int a; };\n",
+            ),
+            (Lang::Swift, "class Till {}\n", "actor Till {}\n"),
+            (
+                Lang::Php,
+                "<?php\ninterface Till {}\n",
+                "<?php\ntrait Till {}\n",
+            ),
+        ] {
+            let changes = changes_for(lang, old, new);
+            assert_eq!(changes.len(), 1, "{lang:?}: {changes:#?}");
+            assert!(matches!(changes[0].spans, Versions::Both(..)), "{lang:?}");
         }
     }
 
-    // 1. identity_match_body_changed
     #[test]
     fn identity_match_body_changed() {
         let old = vec![make_sym(
             OutlineKind::Function,
             "foo",
-            "",
             "fn foo() { 1 }",
             Some("fn foo()"),
         )];
         let new = vec![make_sym(
             OutlineKind::Function,
             "foo",
-            "",
             "fn foo() { 2 }",
             Some("fn foo()"),
         )];
         let changes = match_symbols(&old, &new);
         assert_eq!(changes.len(), 1);
-        assert!(matches!(changes[0].change, ChangeType::BodyChanged));
+        assert!(matches!(changes[0].change, ChangeType::Edited(Edit::Body)));
         assert!(matches!(
             changes[0].match_confidence,
             MatchConfidence::Exact
         ));
     }
 
-    // 2. identity_match_signature_changed
     #[test]
     fn identity_match_signature_changed() {
         let old = vec![make_sym(
             OutlineKind::Function,
             "foo",
-            "",
             "fn foo(x: i32) { x }",
             Some("fn foo(x: i32)"),
         )];
         let new = vec![make_sym(
             OutlineKind::Function,
             "foo",
-            "",
             "fn foo(x: i32, y: i32) { x + y }",
             Some("fn foo(x: i32, y: i32)"),
         )];
         let changes = match_symbols(&old, &new);
         assert_eq!(changes.len(), 1);
-        assert!(matches!(changes[0].change, ChangeType::SignatureChanged));
+        assert!(matches!(
+            changes[0].change,
+            ChangeType::Edited(Edit::Signature)
+        ));
         assert_eq!(changes[0].old_sig.as_deref(), Some("fn foo(x: i32)"));
         assert_eq!(
             changes[0].new_sig.as_deref(),
@@ -624,21 +459,18 @@ mod tests {
         );
     }
 
-    // 3. unchanged_symbol
     #[test]
     fn unchanged_symbol() {
         let src = "fn foo() { 42 }";
         let old = vec![make_sym(
             OutlineKind::Function,
             "foo",
-            "",
             src,
             Some("fn foo()"),
         )];
         let new = vec![make_sym(
             OutlineKind::Function,
             "foo",
-            "",
             src,
             Some("fn foo()"),
         )];
@@ -647,21 +479,18 @@ mod tests {
         assert!(matches!(changes[0].change, ChangeType::Unchanged));
     }
 
-    // 4. overloaded_methods
     #[test]
     fn overloaded_methods() {
         let old = vec![
             make_sym(
                 OutlineKind::Function,
                 "process",
-                "",
                 "fn process() { a }",
                 Some("fn process()"),
             ),
             make_sym(
                 OutlineKind::Function,
                 "process",
-                "",
                 "fn process() { b }",
                 Some("fn process()"),
             ),
@@ -670,28 +499,26 @@ mod tests {
             make_sym(
                 OutlineKind::Function,
                 "process",
-                "",
                 "fn process() { a_new }",
                 Some("fn process()"),
             ),
             make_sym(
                 OutlineKind::Function,
                 "process",
-                "",
                 "fn process() { b_new }",
                 Some("fn process()"),
             ),
         ];
         let changes = match_symbols(&old, &new);
         // Both should be matched (by position order) — both changed
-        let body_changes: Vec<_> = changes
+        let body_changes = changes
             .iter()
-            .filter(|c| matches!(c.change, ChangeType::BodyChanged))
-            .collect();
-        assert_eq!(body_changes.len(), 2);
+            .filter(|c| matches!(c.change, ChangeType::Edited(Edit::Body)))
+            .count();
+        assert_eq!(body_changes, 2);
     }
 
-    // 4b. reordered overload: the unchanged twin must match exactly, not
+    // Reordered overload: the unchanged twin must match exactly, not
     // mis-pair positionally and report a spurious BodyChanged.
     #[test]
     fn overload_reorder_matches_unchanged_twin() {
@@ -699,14 +526,12 @@ mod tests {
             make_sym(
                 OutlineKind::Function,
                 "process",
-                "",
                 "fn process() { a }",
                 Some("fn process()"),
             ),
             make_sym(
                 OutlineKind::Function,
                 "process",
-                "",
                 "fn process() { b }",
                 Some("fn process()"),
             ),
@@ -716,14 +541,12 @@ mod tests {
             make_sym(
                 OutlineKind::Function,
                 "process",
-                "",
                 "fn process() { b }",
                 Some("fn process()"),
             ),
             make_sym(
                 OutlineKind::Function,
                 "process",
-                "",
                 "fn process() { a_new }",
                 Some("fn process()"),
             ),
@@ -735,7 +558,7 @@ mod tests {
             .count();
         let body_changed = changes
             .iter()
-            .filter(|c| matches!(c.change, ChangeType::BodyChanged))
+            .filter(|c| matches!(c.change, ChangeType::Edited(Edit::Body)))
             .count();
         assert_eq!(
             unchanged, 1,
@@ -747,27 +570,24 @@ mod tests {
         );
     }
 
-    // 5. rename_detection_structural_hash
     #[test]
     fn rename_detection_structural_hash() {
         let old = vec![make_sym(
             OutlineKind::Function,
             "foo",
-            "",
             "fn foo(x: i32) -> i32 { x + 1 }",
             Some("fn foo(x: i32) -> i32"),
         )];
         let new = vec![make_sym(
             OutlineKind::Function,
             "bar",
-            "",
             "fn bar(x: i32) -> i32 { x + 1 }",
             Some("fn bar(x: i32) -> i32"),
         )];
         let changes = match_symbols(&old, &new);
         assert_eq!(changes.len(), 1);
         assert!(
-            matches!(&changes[0].change, ChangeType::Renamed { old_name } if old_name == "foo")
+            matches!(&changes[0].change, ChangeType::Renamed { old_name, .. } if old_name == "foo")
         );
         assert!(matches!(
             changes[0].match_confidence,
@@ -775,38 +595,6 @@ mod tests {
         ));
     }
 
-    // 6. structural_hash_excludes_name
-    #[test]
-    fn structural_hash_excludes_name() {
-        let hash_a = compute_structural_hash("fn foo(x: i32) -> i32 { x + 1 }", "foo", Lang::Rust);
-        let hash_b = compute_structural_hash("fn bar(x: i32) -> i32 { x + 1 }", "bar", Lang::Rust);
-        assert_eq!(hash_a, hash_b, "structural hash should exclude symbol name");
-    }
-
-    // 7. structural_hash_differs_for_bodies
-    #[test]
-    fn structural_hash_differs_for_bodies() {
-        let hash_a = compute_structural_hash("fn foo() { 1 + 2 }", "foo", Lang::Rust);
-        let hash_b = compute_structural_hash("fn foo() { 3 * 4 }", "foo", Lang::Rust);
-        assert_ne!(
-            hash_a, hash_b,
-            "different bodies should produce different hashes"
-        );
-    }
-
-    // 8. structural_hash_skips_comments
-    #[test]
-    fn structural_hash_skips_comments() {
-        let hash_a = compute_structural_hash("fn foo() { x + 1 }", "foo", Lang::Rust);
-        let hash_b = compute_structural_hash(
-            "// this is a comment\nfn foo() { x + 1 }",
-            "foo",
-            Lang::Rust,
-        );
-        assert_eq!(hash_a, hash_b, "comments should not affect structural hash");
-    }
-
-    // 9. ambiguity_multiple_structural
     #[test]
     fn ambiguity_multiple_structural() {
         // Two old and two new with same structural hash
@@ -814,14 +602,12 @@ mod tests {
             make_sym(
                 OutlineKind::Function,
                 "alpha",
-                "",
                 "fn alpha(x: i32) -> i32 { x + 1 }",
                 None,
             ),
             make_sym(
                 OutlineKind::Function,
                 "beta",
-                "",
                 "fn beta(x: i32) -> i32 { x + 1 }",
                 None,
             ),
@@ -830,75 +616,95 @@ mod tests {
             make_sym(
                 OutlineKind::Function,
                 "gamma",
-                "",
                 "fn gamma(x: i32) -> i32 { x + 1 }",
                 None,
             ),
             make_sym(
                 OutlineKind::Function,
                 "delta",
-                "",
                 "fn delta(x: i32) -> i32 { x + 1 }",
                 None,
             ),
         ];
         let changes = match_symbols(&old, &new);
-        let ambiguous: Vec<_> = changes
+        let ambiguous = changes
             .iter()
-            .filter(|c| matches!(c.match_confidence, MatchConfidence::Ambiguous(_)))
-            .collect();
+            .filter(|c| matches!(c.match_confidence, MatchConfidence::Ambiguous))
+            .count();
         assert!(
-            ambiguous.len() >= 2,
+            ambiguous >= 2,
             "multiple structural matches should produce Ambiguous entries"
         );
     }
 
-    // 10. fuzzy_match
     #[test]
     fn fuzzy_match() {
-        // >80% Jaccard similar, different names, same kind, no identity match.
-        // Bodies must differ structurally (different AST) so Phase 2 doesn't catch them,
-        // but share enough tokens for Jaccard ≥0.8.
+        // Different names, so not one identity, and different trees, so not
+        // the same text; but alike enough to be `SIMILAR`.
         let old = vec![make_sym(
             OutlineKind::Function,
             "handle_request",
-            "",
             "fn handle_request(a: i32, b: i32, c: i32) { let x = a + b + c; println!(x); x }",
             None,
         )];
         let new = vec![make_sym(
             OutlineKind::Function,
             "process_request",
-            "",
             "fn process_request(a: i32, b: i32, c: i32) { let x = a + b + c; println!(x); x + 0 }",
             None,
         )];
         let changes = match_symbols(&old, &new);
         let fuzzy: Vec<_> = changes
             .iter()
-            .filter(|c| matches!(c.match_confidence, MatchConfidence::Fuzzy(_)))
+            .filter(|c| matches!(c.match_confidence, MatchConfidence::Fuzzy))
             .collect();
         assert_eq!(fuzzy.len(), 1);
         assert!(matches!(
             &fuzzy[0].change,
-            ChangeType::Renamed { old_name } if old_name == "handle_request"
+            ChangeType::Renamed { old_name, .. } if old_name == "handle_request"
         ));
     }
 
-    // 11. below_fuzzy_threshold
+    /// A method whose type was renamed says so, and what of it was edited.
+    #[test]
+    fn a_method_whose_type_was_renamed_says_what_was_edited() {
+        let old = "impl A {\n    pub fn total(first: i32, second: i32) -> i32 {\n        \
+                   let sum = first + second;\n        sum\n    }\n}\n";
+        let renamed = old.replace("impl A", "impl B");
+        for (edit, edited) in [
+            (
+                Edit::Signature,
+                renamed.replace("second: i32", "second: u8"),
+            ),
+            (
+                Edit::Body,
+                renamed.replace("        sum\n", "        sum + 1\n"),
+            ),
+        ] {
+            let changes = changes_for(Lang::Rust, old, &edited);
+            let total = changes.iter().find(|c| c.name == "total").unwrap();
+            assert!(
+                matches!(
+                    &total.change,
+                    ChangeType::Renamed { old_parent, edit: Some(what), .. }
+                        if old_parent == "A" && *what == edit
+                ),
+                "{total:#?}"
+            );
+        }
+    }
+
     #[test]
     fn below_fuzzy_threshold() {
         let old = vec![make_sym(
             OutlineKind::Function,
             "aaa",
-            "",
             "fn aaa() { completely different code here with unique tokens alpha beta gamma }",
             None,
         )];
         let new = vec![make_sym(
             OutlineKind::Function,
             "bbb",
-            "",
             "fn bbb() { nothing similar at all with other words delta epsilon zeta }",
             None,
         )];
@@ -913,67 +719,63 @@ mod tests {
         assert!(deleted, "unmatched old should be Deleted");
     }
 
-    // 12. prefilter_token_ratio
     #[test]
     fn prefilter_token_ratio() {
         let old = vec![make_sym(
             OutlineKind::Function,
             "tiny",
-            "",
             "fn tiny() { x }",
             None,
         )];
         let new = vec![make_sym(
             OutlineKind::Function,
             "huge",
-            "",
             "fn huge() { a b c d e f g h i j k l m n o p q r s t u v w x y z aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt uu vv ww xx }",
             None,
         )];
         let changes = match_symbols(&old, &new);
         // Should not fuzzy-match due to size ratio pre-filter
-        let fuzzy: Vec<_> = changes
+        let any_fuzzy = changes
             .iter()
-            .filter(|c| matches!(c.match_confidence, MatchConfidence::Fuzzy(_)))
-            .collect();
+            .any(|c| matches!(c.match_confidence, MatchConfidence::Fuzzy));
         assert!(
-            fuzzy.is_empty(),
+            !any_fuzzy,
             "vastly different sizes should be skipped by pre-filter"
         );
     }
 
-    // 13. added_and_deleted
     #[test]
     fn added_and_deleted() {
         let old = vec![make_sym(
             OutlineKind::Function,
             "old_fn",
-            "",
             "fn old_fn() { removed }",
             None,
         )];
         let new = vec![make_sym(
             OutlineKind::Function,
             "new_fn",
-            "",
             "fn new_fn() { completely brand new unique code that is nothing like the old }",
             None,
         )];
         let changes = match_symbols(&old, &new);
-        assert!(changes
-            .iter()
-            .any(|c| matches!(c.change, ChangeType::Deleted) && c.name == "old_fn"));
-        assert!(changes
-            .iter()
-            .any(|c| matches!(c.change, ChangeType::Added) && c.name == "new_fn"));
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c.change, ChangeType::Deleted) && c.name == "old_fn")
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c.change, ChangeType::Added) && c.name == "new_fn")
+        );
     }
 
-    // 14. empty_inputs
     #[test]
     fn empty_inputs() {
         assert!(match_symbols(&[], &[]).is_empty());
         // One side empty
-        let sym = vec![make_sym(OutlineKind::Function, "f", "", "fn f() {}", None)];
+        let sym = vec![make_sym(OutlineKind::Function, "f", "fn f() {}", None)];
         let del = match_symbols(&sym, &[]);
         assert_eq!(del.len(), 1);
         assert!(matches!(del[0].change, ChangeType::Deleted));
@@ -982,53 +784,21 @@ mod tests {
         assert!(matches!(add[0].change, ChangeType::Added));
     }
 
-    // 15. impl_block_parent_path
     #[test]
-    fn impl_block_parent_path() {
-        let src = "impl Foo {\n    fn bar(&self) { 1 }\n}";
-        let entries = crate::lang::outline::get_outline_entries(src, Lang::Rust);
-        let symbols = build_diff_symbols(&entries, src, Lang::Rust);
-        let bar = symbols
-            .iter()
-            .find(|s| s.identity.name == "bar")
-            .expect("should find bar method");
-        assert!(
-            bar.identity.parent_path.contains("impl Foo"),
-            "parent_path should contain 'impl Foo', got: {}",
-            bar.identity.parent_path
-        );
-    }
-
-    // 16. build_diff_symbols_rust
-    #[test]
-    fn build_diff_symbols_rust() {
-        let src = "fn hello() -> i32 { 42 }\nstruct Point { x: f64, y: f64 }";
-        let entries = crate::lang::outline::get_outline_entries(src, Lang::Rust);
-        let symbols = build_diff_symbols(&entries, src, Lang::Rust);
-        assert!(symbols.len() >= 2);
-        let hello = symbols.iter().find(|s| s.identity.name == "hello");
-        assert!(hello.is_some());
-        let point = symbols.iter().find(|s| s.identity.name == "Point");
-        assert!(point.is_some());
-    }
-
-    // 17. build_diff_symbols_impl_children
-    #[test]
-    fn build_diff_symbols_impl_children() {
-        let src = "impl MyStruct {\n    fn method_a(&self) { }\n    fn method_b(&self) { }\n}";
-        let entries = crate::lang::outline::get_outline_entries(src, Lang::Rust);
-        let symbols = build_diff_symbols(&entries, src, Lang::Rust);
-        let methods: Vec<_> = symbols
-            .iter()
-            .filter(|s| s.identity.name == "method_a" || s.identity.name == "method_b")
+    fn diff_lists_symbols_in_file_order() {
+        let dir = repo_with_two_runs_changed();
+        let out = diff_at(dir.path(), last_commit(), None).unwrap();
+        let names: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("  ["))
+            .filter_map(|l| l.split_whitespace().nth(1))
             .collect();
-        assert_eq!(methods.len(), 2);
-        for m in &methods {
-            assert!(
-                m.identity.parent_path.contains("impl MyStruct"),
-                "method {} should have parent_path containing 'impl MyStruct', got: {}",
-                m.identity.name,
-                m.identity.parent_path
+        assert_eq!(names, ["A", "A::run", "B", "B::run"], "{out}");
+        let detail = diff_at(dir.path(), last_commit(), Some("src/service.ts")).unwrap();
+        for _ in 0..5 {
+            assert_eq!(
+                diff_at(dir.path(), last_commit(), Some("src/service.ts")).unwrap(),
+                detail
             );
         }
     }

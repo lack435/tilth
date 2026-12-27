@@ -1,116 +1,158 @@
 [package]
 name = "tilth"
-# Fork of upstream v0.9.0, carrying C++ type support. The `-lack.N` pre-release
-# suffix keeps `tilth --version` and any pinned SHA unambiguously distinct from an
-# upstream v0.9.0 build.
-version = "0.9.0-lack.17"
-edition = "2021"
-description = "Tree-sitter indexed lookups — smart code reading for AI agents"
+version = "0.18.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Smart code reading for AI agents. Definitions, callers, deps and function-level diffs from tree-sitter."
 license = "MIT"
 repository = "https://github.com/jahala/tilth"
+homepage = "https://plotplot.ai/tilth/"
 readme = "README.md"
 keywords = ["mcp", "code-search", "tree-sitter", "developer-tools"]
 categories = ["command-line-utilities", "development-tools"]
+
+[workspace]
+members = ["crates/tilth-core"]
+exclude = ["fuzz"]
+
+# The oldest Rust both crates build on. The rust-version job in ci.yml checks
+# both on exactly this version, so a change that needs a newer one raises it.
+[workspace.package]
+rust-version = "1.91"
+
+# Each dependency both crates use is declared here once, so the two can
+# never drift to different requirements.
+[workspace.dependencies]
+tree-sitter = "0.27"
+streaming-iterator = "0.1"
+ignore = "0.4"
+memchr = "2"
+globset = "0.4"
+toml = "1.1"
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
+thiserror = "2"
+
+# One lint policy for both crates. CI runs clippy with -D warnings, so every
+# warning here fails the build. An exception is an item-level
+# #[expect(lint, reason = "...")], which itself fails once the code it
+# excuses is gone.
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Project conventions, allowed everywhere. tree-sitter reports rows and
+# columns as usize, while its own APIs and our line numbers use u32 and i32.
+# tilth targets 64-bit hosts and source files far below 4 GiB, so these
+# conversions cannot lose a real value.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+# Parser and search code names related values alike (start and end, node and
+# nodes).
+similar_names = "allow"
+# The pub items are internal API between the two crates. Their error and
+# panic behaviour is documented where it is surprising, not by rote.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+# A curated nursery subset, each precise on this codebase.
+redundant_clone = "warn"
+use_self = "warn"
+or_fun_call = "warn"
+needless_collect = "warn"
+option_if_let_else = "warn"
+
+# Restrictions. clippy.toml exempts #[test] functions and #[cfg(test)]
+# modules from the unwrap, expect, print and dbg lints; a helper function in
+# tests/*.rs needs its own #[expect]. An exception is an #[expect] with a
+# reason on the item or statement it excuses, which fails once its violation
+# is gone; allow_attributes forbids #[allow]. The reason starts with
+# "by design: "; tests/expect_reasons.rs holds that.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 [[bin]]
 name = "tilth"
 path = "src/main.rs"
 
-# Lints live here, not as `#![warn(..)]` in src/lib.rs, because an inner attribute reaches only its
-# own crate root. `src/main.rs`, `tests/oracle.rs`, and `examples/*` are separate crate roots, so
-# for as long as this config sat in lib.rs they inherited none of it: `--all-targets` compiled them
-# but pedantic never reached them, and 23 warnings accumulated where nobody could see them —
-# including in the differential oracle, the most load-bearing test asset in the repo. A package-level
-# `[lints]` table applies to every target, which is what makes "the whole package is linted" a fact
-# about the build rather than a promise about where attributes were placed.
-#
-# `priority = -1` on the group is required: without it the group and the individual allows below sit
-# at the same precedence and the allows do not reliably win.
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
-cast_possible_truncation = "allow" # line numbers as u32, token counts — we target 64-bit
-cast_sign_loss = "allow"           # same
-cast_possible_wrap = "allow"       # u32→i32 for tree-sitter APIs
-module_name_repetitions = "allow"  # Rust naming conventions
-similar_names = "allow"            # common in parser/search code
-too_many_lines = "allow"           # crate-wide to cover find_definitions in src/search/symbol.rs;
-                                   # narrow to a per-function allow once a refactor shrinks that file
-too_many_arguments = "allow"       # internal recursive AST walker
-unnecessary_wraps = "allow"        # Result return for API consistency
-struct_excessive_bools = "allow"   # CLI struct derives clap
-missing_errors_doc = "allow"       # internal pub(crate) fns don't need error docs
-missing_panics_doc = "allow"       # same
+# A program of its own, because it is also the p4 that its checks start.
+[[test]]
+name = "perforce"
+harness = false
+
+[features]
+# Panics on purpose where the MCP server must survive one: a tool call
+# whose arguments hold panic_probe, and the start-up overview of a root
+# named tilth-panic-probe. Only tests/mcp/panic.rs enables it; a shipped
+# build has neither.
+panic-probe = []
+
+[lints]
+workspace = true
 
 [dependencies]
+# The parsing substrate: language detection, outlines, imports, callers, deps.
+# Pinned exactly: the binary uses `tilth_core::program`, which a patch release
+# may change.
+tilth-core = { path = "crates/tilth-core", version = "=0.18.0" }
+
 # CLI
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 
-# Tree-sitter (AST outlines)
-tree-sitter = "0.26"
-streaming-iterator = "0.1"
-tree-sitter-rust = "0.24"
-tree-sitter-javascript = "0.25"
-tree-sitter-typescript = "0.23"
-tree-sitter-python = "0.25"
-tree-sitter-go = "0.25"
-tree-sitter-java = "0.23"
-tree-sitter-c = "0.24"
-tree-sitter-cpp = "0.23"
-tree-sitter-ruby = "0.23"
-tree-sitter-php = "0.24"
-tree-sitter-scala = "0.26"
-tree-sitter-c-sharp = "0.23"
-tree-sitter-swift = "0.7"
-tree-sitter-kotlin-ng = "1.1"
-tree-sitter-elixir = "0.3"
-tree-sitter-bash = "0.25.1"
-tree-sitter-md = "0.5"
+# Tree-sitter types the read, search, diff and edit layers still name
+tree-sitter = { workspace = true }
 
 # Search (ripgrep internals)
+grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
-# The `Matcher` trait `grep-regex`'s `RegexMatcher` implements. Already in the tree as a
-# transitive dependency of both crates above; named directly so `symbol.rs` can ask one
-# already-compiled matcher whether a single line matches, without a `Searcher` to split lines.
-grep-matcher = "0.1"
-ignore = "0.4"
-globset = "0.4"
+ignore = { workspace = true }
+globset = { workspace = true }
+
+# Error types
+thiserror = { workspace = true }
 
 # Regex escaping (transitive dep of grep-regex, used directly for literal search)
 regex-syntax = "0.8"
 
+# Grapheme boundaries, so a cut line never splits a user-perceived character
+unicode-segmentation = "1"
+
 # Byte scanning (SIMD-accelerated)
-memchr = "2"
-memmap2 = "0.9"
+memchr = { workspace = true }
 
 # Parallelism
 rayon = "1"
 
-# Channel with select! for the timeout wrapper (sibling of crossbeam-deque/-utils
-# already pulled in transitively by rayon; gives the closer-to-Java-Future
-# ergonomics that std::sync::mpsc::recv_timeout cannot express on multiple arms).
+# The channel the MCP server reads its input lines from: it waits for the next
+# one until a deadline, which stable std::sync::mpsc cannot (`recv_deadline`).
 crossbeam-channel = "0.5"
-
-# Concurrent cache
-dashmap = "6"
 
 # Structured data parsing
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "1.1"
+toml = { workspace = true }
 
-# Error types
-thiserror = "2"
-
-# Bloom filter (fast SIMD-optimized impl)
-fastbloom = "0.17"
+# Edits to a host's config that keep its comments, order and layout (`tilth install`)
+jsonc-parser = { version = "0.34", features = ["cst"] }
+toml_edit = "0.25"
 
 # MCP protocol (JSON-RPC over stdio)
 # (handled manually — no framework needed)
 
 # String similarity (char-aware Levenshtein for filename / heading suggestions)
 strsim = "0.11"
+
+# The lines that differ between a file and the revision a Perforce workspace has
+similar = "2"
 
 # URI percent-decoding (file:// roots from MCP host)
 percent-encoding = "2.3"
@@ -121,25 +163,36 @@ home = "0.5"
 # Terminal size detection (TIOCGWINSZ ioctl, falls back to env vars)
 terminal_size = "0.4"
 
-# O_NOFOLLOW open flag for tilth_write's overwrite path (refuse symlink follow)
+# O_NOFOLLOW, with which tilth_write refuses to write through a link
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+rustix = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
+# tests/expect_reasons.rs parses every source file to read its #[expect] reasons
+syn = { version = "2", features = ["full", "visit"] }
+tilth-core = { path = "crates/tilth-core", version = "=0.18.0", features = ["test-fixtures"] }
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
+# Panics unwind, the default: the MCP server turns a panic in a tool call
+# into an error result and goes on serving. tests/mcp/panic.rs holds that in
+# this profile.
 overflow-checks = false
 
 [profile.release.build-override]
 opt-level = 2
 
-# Optimized but fast to compile — for benchmarking during development
+# The tests run in this profile, checks for overflow and debug assertions
+# included. Unoptimized, the library's tests took four times as long (58 s
+# against 15 s on a Mac), and a rebuild after a change was no quicker.
+[profile.dev]
+opt-level = 1
+
+# Optimized but fast to compile, for timing runs during development
 [profile.fast]
 inherits = "release"
 lto = "thin"

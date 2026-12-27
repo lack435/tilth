@@ -11,47 +11,75 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# A new push to a pull request ends the run of the push before it. Any other
+# run has a group of its own, and nothing ends it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # ratchet:actions/checkout@v6
-      # With no argument this installs what rust-toolchain.toml pins.
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # ratchet:Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      # `--locked` here mirrors what the release matrix enforces with
-      # `cargo build --release --locked`. Without it, a PR that changes dependencies but
-      # forgets to commit Cargo.lock passes CI — cargo just updates the lockfile in the
-      # runner and throws it away — and the disagreement only surfaces at tag time, where
-      # it fails five build jobs across three operating systems. This job already resolves
-      # and downloads the dependency graph, so enforcing the lockfile costs nothing.
-      #
-      # `cargo fmt` above is left alone: it does not resolve dependencies, so it has no
-      # lockfile to disagree with.
-      #
-      # `--all-targets` covers the test, example and bin targets, not just the lib. Without it the
-      # pedantic config never reached anything behind `#[cfg(test)]`, so test code accumulated 87
-      # warnings no gate could see — including a detached `///` block documenting the wrong item.
-      #
-      # Two halves are needed and neither is sufficient. `--all-targets` decides which targets are
-      # *compiled*; `[lints.clippy]` in Cargo.toml decides which get the pedantic config. It lives
-      # there rather than as `#![warn(..)]` in src/lib.rs because an inner attribute reaches only its
-      # own crate root — with it in lib.rs, `--all-targets` compiled src/main.rs, tests/oracle.rs and
-      # examples/* while pedantic reached none of them, and 23 further warnings hid there.
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-      # `cargo test` has just built the target/debug/tilth this reads.
-      - run: python benchmark/accuracy/accuracy.py fixture --check
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
+      - run: python3 scripts/check/size.py --self-test
+      # Installs the toolchain rust-toolchain.toml pins, then the two
+      # components only this job uses.
+      - run: rustup toolchain install --no-self-update
+      - run: rustup component add clippy rustfmt
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # ratchet:Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      # The panic-probe feature adds code only, so linting with it on covers
+      # the build without it too.
+      - run: cargo clippy --locked --workspace --all-targets --features tilth/panic-probe -- -D warnings
+      # The fuzz crate is outside the workspace, so the lines above skip it.
+      # A check, not a fuzz run: it builds the targets against this change.
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml
+      # The test suite runs in test.yml, on Linux, macOS and Windows.
+      # tilth-core must package on its own: tilth depends on it by version, so
+      # a release publishes it to crates.io first.
+      - run: cargo publish --dry-run --locked -p tilth-core
+      # The documentation of both crates builds with no warning: a link to
+      # an item that moved, or to a private one, fails here.
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # The release profile ships. Its panic strategy decides whether the MCP
+  # server survives a panic in a tool call, and its stack frames decide how
+  # deep a tree the walks can go down. Only this job builds that profile, for
+  # the two tests that check it.
+  release-panic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # ratchet:Swatinem/rust-cache@v2
+      - run: 'cargo test --locked --release --features panic-probe --test mcp -- panic:: nesting::'
+
+  # Both crates declare the oldest Rust they build on, in the root
+  # Cargo.toml. This job checks them on exactly that version, so a change
+  # that needs a newer one fails here until it raises the field.
+  rust-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
+      - run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # ratchet:Swatinem/rust-cache@v2
+      - run: cargo check --locked -p tilth-core
+      - run: cargo check --locked -p tilth
 
   markdown:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # ratchet:actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
       - uses: nosborn/github-action-markdown-cli@508d6cefd8f0cc99eab5d2d4685b1d5f470042c1 # ratchet:nosborn/github-action-markdown-cli@v3.5.0
         with:
           files: prompts/ AGENTS.md

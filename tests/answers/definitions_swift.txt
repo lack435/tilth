@@ -1,0 +1,125 @@
+                                            search                      scope                           outline
+// function_declaration
+func post() {                               post 100                    function post                   Function post
+work()                                      -                           function post                   -
+}                                           -                           function post                   -
+
+// class_declaration
+class Ledger {                              Ledger 100                  class Ledger                    Class Ledger
+func open() {                               open 100                    function Ledger.open            Function open
+work()                                      -                           function Ledger.open            -
+}                                           -                           function Ledger.open            -
+init() {                                    init 100                    function Ledger.init            Function init
+work()                                      -                           function Ledger.init            -
+}                                           -                           function Ledger.init            -
+}                                           -                           class Ledger                    -
+
+// class_declaration
+struct Purse {                              Purse 100                   struct Purse                    Struct Purse
+}                                           -                           struct Purse                    -
+
+// class_declaration
+enum Side {                                 Side 100                    enum Side                       Enum Side
+case left                                   left 70                     enum Side                       -
+func turned() {                             turned 100                  function Side.turned            Function turned
+}                                           -                           function Side.turned            -
+}                                           -                           enum Side                       -
+
+// class_declaration
+actor Clerk {                               Clerk 100                   actor Clerk                     Actor Clerk
+func stamp() {                              stamp 100                   function Clerk.stamp            Function stamp
+}                                           -                           function Clerk.stamp            -
+}                                           -                           actor Clerk                     -
+
+// class_declaration
+extension Purse {                           Purse 90                    extension Purse                 Extension Purse
+func empty() {                              empty 100                   function Purse.empty            Function empty
+}                                           -                           function Purse.empty            -
+}                                           -                           extension Purse                 -
+
+// protocol_declaration
+protocol Report {                           Report 100                  protocol Report                 Protocol Report
+}                                           -                           protocol Report                 -
+
+// protocol_function_declaration
+protocol Audit {                            Audit 100                   protocol Audit                  Protocol Audit
+func check(                                 check 50                    function Audit.check            Function check, bodiless
+)                                           -                           function Audit.check            -
+}                                           -                           protocol Audit                  -
+
+// protocol_property_declaration
+protocol Page {                             Page 100                    protocol Page                   Protocol Page
+var width: Int { get }                      width 70                    property Page.width             Property width
+}                                           -                           protocol Page                   -
+
+// property_declaration
+let limit =                                 limit 70                    property limit                  Property limit
+1                                           -                           property limit                  -
+
+// property_declaration
+class Bank {                                Bank 100                    class Bank                      Class Bank
+var coins = 1                               coins 70                    property Bank.coins             Property coins
+}                                           -                           class Bank                      -
+
+// property_declaration
+func locals() {                             locals 100                  function locals                 Function locals
+let localLet =                              -                           function locals                 -
+1                                           -                           function locals                 -
+func nested() {                             nested 100                  function nested                 -
+}                                           -                           function nested                 -
+}                                           -                           function locals                 -
+
+// init_declaration
+class Vault {                               Vault 100                   class Vault                     Class Vault
+init() {                                    init 100                    function Vault.init             Function init
+work()                                      -                           function Vault.init             -
+}                                           -                           function Vault.init             -
+}                                           -                           class Vault                     -
+
+// init_declaration
+protocol Safe {                             Safe 100                    protocol Safe                   Protocol Safe
+init(size: Int)                             init 50                     function Safe.init              Function init, bodiless
+}                                           -                           protocol Safe                   -
+
+// deinit_declaration
+class Till {                                Till 100                    class Till                      Class Till
+deinit {                                    deinit 100                  function Till.deinit            Function deinit
+work()                                      -                           function Till.deinit            -
+}                                           -                           function Till.deinit            -
+}                                           -                           class Till                      -
+
+// typealias_declaration
+typealias Money = Int                       Money 100                   type Money                      TypeAlias Money
+
+// property_declaration
+let (left, right) = pair                    left 70, right 70           property left                   Property (left, right)
+
+// import_declaration
+import Shop                                 -                           -                               Import import Shop
+
+// associatedtype_declaration
+protocol Shelf {                            Shelf 100                   protocol Shelf                  Protocol Shelf
+associatedtype Item: Equatable              Item 100                    type Shelf.Item                 TypeAlias Item
+}                                           -                           protocol Shelf                  -
+
+// subscript_declaration
+struct Drawer {                             Drawer 100                  struct Drawer                   Struct Drawer
+subscript(at: Int) -> Int {                 subscript 100               function Drawer.subscript       Function subscript
+work()                                      -                           function Drawer.subscript       -
+}                                           -                           function Drawer.subscript       -
+}                                           -                           struct Drawer                   -
+
+// subscript_declaration
+protocol Indexed {                          Indexed 100                 protocol Indexed                Protocol Indexed
+subscript(at: Int) -> Int { get }           subscript 50                function Indexed.subscript      Function subscript, bodiless
+}                                           -                           protocol Indexed                -
+
+// enum_entry
+enum Payment {                              Payment 100                 enum Payment                    Enum Payment
+case cash, card(number: Int)                card 70, cash 70            enum Payment                    -
+case none = 1                               none 70                     enum Payment                    -
+}                                           -                           enum Payment                    -
+
+// property_declaration
+let width = 1, height = 2                   height 70, width 70         property width                  Property width, height
+let (inner, (deep, _)) = pair               deep 70, inner 70           property inner                  Property (inner, (deep, _))

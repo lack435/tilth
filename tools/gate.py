@@ -1,9 +1,10 @@
 """Run every local check and exit non-zero if any fails: `py -3 tools/gate.py`.
 
-Compiles once, then runs the suites side by side. CI also lints the markdown and checks that
-AGENTS.md matches prompts/.
+Compiles once, then runs the checks side by side. CI also runs what needs another toolchain, the
+release profile, the network or Linux: see the workflow table in CLAUDE.md.
 """
 
+import os
 import subprocess
 import sys
 import time
@@ -12,29 +13,33 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CHECKS = {
-    "fmt": ["cargo", "fmt", "--check"],
-    "clippy": ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
-    "lib tests": ["cargo", "test", "--locked", "--lib"],
-    "bin and oracle tests": ["cargo", "test", "--locked", "--bins", "--test", "oracle"],
-    "doc tests": ["cargo", "test", "--locked", "--doc"],
-    "benchmark tests": [sys.executable, "-m", "unittest", "discover", "-s", "benchmark", "-p", "test_*.py"],
-    # Uses target/debug/tilth, which the build step brings up to date for the oracle tests.
+    "fmt": ["cargo", "fmt", "--all", "--check"],
+    "clippy": ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--features", "tilth/panic-probe",
+               "--", "-D", "warnings"],
+    "tests": ["cargo", "test", "--locked", "--workspace", "--no-fail-fast"],
+    "docs": ["cargo", "doc", "--workspace", "--no-deps", "--locked"],
+    "size self-test": [sys.executable, "scripts/check/size.py", "--self-test"],
+    "accuracy script tests": [sys.executable, "-m", "unittest", "discover", "-s", "benchmark", "-p", "test_*.py"],
+    # Uses target/debug/tilth, which the build step brings up to date.
     "definition accuracy": [sys.executable, "benchmark/accuracy/accuracy.py", "fixture", "--check"],
 }
 
 
 def run(command):
+    # Only rustdoc reads RUSTDOCFLAGS, but doc tests do too, so it is set for `cargo doc` alone.
+    env = {**os.environ, "RUSTDOCFLAGS": "-D warnings"} if command[:2] == ["cargo", "doc"] else None
     return subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, encoding="utf-8", errors="replace")
+                          text=True, encoding="utf-8", errors="replace", env=env)
 
 
 def main():
     started = time.monotonic()
-    build = run(["cargo", "test", "--locked", "--no-run"])
-    if build.returncode != 0:
-        print(build.stdout)
-        print("GATE FAILED: build")
-        return 1
+    for command in (["cargo", "build", "--locked"], ["cargo", "test", "--locked", "--workspace", "--no-run"]):
+        build = run(command)
+        if build.returncode != 0:
+            print(build.stdout)
+            print("GATE FAILED: build")
+            return 1
     with ThreadPoolExecutor() as pool:
         results = dict(zip(CHECKS, pool.map(run, CHECKS.values())))
     failed = [name for name, result in results.items() if result.returncode != 0]

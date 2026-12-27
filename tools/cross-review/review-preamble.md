@@ -17,7 +17,7 @@ tilth is an MCP server and CLI that agents use to search, read and edit code, mo
 - Not findings: theoretical hardening, a defensive check for a state that cannot occur, or languages the change does not touch.
 - Two code paths that should agree and no longer do are a common defect here. When a change fixes one path, look for its sibling.
 - Do not ask for more verification than the change warrants: one normal path, the boundaries that matter, and the credible failure modes. A bug fix needs a test that fails on the old code.
-- Never ask for a test that reads source text. The byte locks on the MCP instructions in `src/mcp/mod.rs` are the deliberate exception.
+- Never ask for a test that reads source text. The structure tests in `tests/` and the tests of the MCP instructions in `src/mcp/mod.rs` are the deliberate exceptions.
 - Suggest the smallest fix that makes the behaviour correct, not a redesign, a new abstraction or a new option.
 - The repository is public. Never quote or name anything you read outside it.
 - Proportional is not lenient: a correctness, concurrency or security defect is still a finding.

@@ -3,6 +3,13 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A change to the pipeline itself builds and smoke-checks every target on
+  # the pull request. The jobs that publish run on a tag only.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/check/release_smoke.py
+      - scripts/check/release_smoke/**
 
 permissions:
   contents: read
@@ -10,54 +17,69 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# A new push to a pull request ends the run of the push before it. Any other
+# run has a group of its own, and nothing ends it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
-  # Fail fast if Cargo.toml, npm/package.json, or Cargo.lock don't match the tag.
-  #
-  # All three matter. The `build` matrix compiles with `--locked`, which refuses a lockfile
-  # whose recorded version disagrees with the manifest, so a release commit that bumps two of
-  # the three places CLAUDE.md names would clear this gate and then fail all five build jobs —
-  # across three operating systems, after the cross toolchain has been installed on each — with
-  # a lockfile error that names no missed step. Checking the lock here turns that into one
-  # message from one cheap job.
-  #
-  # Scope: this compares the version field only — the thing the three-place bump ritual gets
-  # wrong. A lock that is stale some other way (a dependency added without relocking) still
-  # reaches `--locked` in the matrix; `ci.yml` builds with `--locked` to catch that at PR time,
-  # while the developer is still iterating.
+  # Fail fast if any version in the release disagrees with the tag. tilth and
+  # tilth-core move in lockstep: the crate versions equal the tag, and tilth
+  # requires exactly that version of tilth-core, because it reaches into the
+  # library's hidden modules. A pull request has no tag, so there the
+  # versions are checked against tilth's own.
   version-check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.versions.outputs.version }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # ratchet:actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
       - name: Verify versions match tag
+        id: versions
         run: |
-          TAG="${GITHUB_REF#refs/tags/v}"
           CARGO_VER=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            TAG="${GITHUB_REF#refs/tags/v}"
+          else
+            TAG="$CARGO_VER"
+          fi
+          CORE_VER=$(grep '^version' crates/tilth-core/Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          CORE_REQS=$(grep '^tilth-core = ' Cargo.toml | sed 's/.*version = "\([^"]*\)".*/\1/' | sort -u)
           NPM_VER=$(node -p "require('./npm/package.json').version")
-          # The lock records every package; the one that tracks the manifest is tilth's own
-          # entry, whose `version` is the line after `name = "tilth"`.
-          LOCK_VER=$(awk '/^name = "tilth"$/{getline; print}' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
-          echo "Tag: $TAG  Cargo: $CARGO_VER  npm: $NPM_VER  Cargo.lock: $LOCK_VER"
+          echo "Tag: $TAG  Cargo: $CARGO_VER  tilth-core: $CORE_VER  tilth-core required: $CORE_REQS  npm: $NPM_VER"
           if [ "$CARGO_VER" != "$TAG" ]; then
             echo "::error::Cargo.toml version ($CARGO_VER) does not match tag ($TAG)"
+            exit 1
+          fi
+          if [ "$CORE_VER" != "$TAG" ]; then
+            echo "::error::crates/tilth-core/Cargo.toml version ($CORE_VER) does not match tag ($TAG)"
+            exit 1
+          fi
+          if [ "$CORE_REQS" != "=$TAG" ]; then
+            echo "::error::Cargo.toml requires tilth-core $CORE_REQS, not exactly the tag's version (=$TAG)"
             exit 1
           fi
           if [ "$NPM_VER" != "$TAG" ]; then
             echo "::error::npm/package.json version ($NPM_VER) does not match tag ($TAG)"
             exit 1
           fi
-          if [ -z "$LOCK_VER" ]; then
-            echo "::error::Could not read tilth's version from Cargo.lock — the file may be missing, or its [[package]] entry moved or changed shape"
-            exit 1
-          fi
-          if [ "$LOCK_VER" != "$TAG" ]; then
-            echo "::error::Cargo.lock version ($LOCK_VER) does not match tag ($TAG) — run \`cargo update --workspace\` and commit Cargo.lock"
-            exit 1
-          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+      # The version also covers what changed in the library's public API
+      # since the last one published. semver.yml holds it on pull requests.
+      # A fork publishes no library, so its version promises nothing.
+      - if: github.repository == 'jahala/tilth'
+        run: rustup toolchain install --no-self-update
+      - if: github.repository == 'jahala/tilth'
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # ratchet:taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - if: github.repository == 'jahala/tilth'
+        run: cargo semver-checks -p tilth-core
 
   build:
     needs: version-check
-    permissions:
-      contents: write # softprops/action-gh-release uploads release assets
     strategy:
       fail-fast: false
       matrix:
@@ -79,15 +101,17 @@ jobs:
             cross: false
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # ratchet:actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
 
-      # With no argument this installs what rust-toolchain.toml pins.
-      - run: rustup toolchain install
+      # The release builds on the toolchain rust-toolchain.toml pins, the one
+      # CI lints and tests on.
+      - run: rustup toolchain install --no-self-update
       - run: rustup target add ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # ratchet:Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # ratchet:Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
@@ -106,128 +130,147 @@ jobs:
           fi
         shell: bash
 
-      # Package — unix
+      # An archive holds the binary, garden.json and the skill it names.
       - name: Package (unix)
         if: matrix.os != 'windows-latest'
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../tilth-${{ matrix.target }}.tar.gz tilth
-          cd ../../..
+          tar czf tilth-${{ matrix.target }}.tar.gz garden.json skills/SKILL.md \
+            -C target/${{ matrix.target }}/release tilth
 
-      # Package — windows
       - name: Package (windows)
         if: matrix.os == 'windows-latest'
         shell: bash
         run: |
-          cd target/${{ matrix.target }}/release
-          7z a ../../../tilth-${{ matrix.target }}.zip tilth.exe
-          cd ../../..
+          7z a tilth-${{ matrix.target }}.zip garden.json skills/SKILL.md \
+            ./target/${{ matrix.target }}/release/tilth.exe
 
-      # Upload to GitHub release.
-      #
-      # Assets only. DO NOT add `generate_release_notes` or a `body` here: this step runs once
-      # per matrix target, and either input would rewrite the release body five times over —
-      # `generate_release_notes` by appending a fresh "What's Changed" block each time (#117).
-      # With neither input the action reads the existing body and writes it back unchanged, so
-      # whichever target creates the release leaves the body empty and the rest leave it alone.
-      # The `release-notes` job below fills it in once every target has uploaded.
-      - uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # ratchet:softprops/action-gh-release@v3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
+        with:
+          name: tilth-${{ matrix.target }}
+          path: tilth-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  # Each packaged binary runs on its own platform before anything ships:
+  # its version, an MCP initialize and one search. A cross-built target
+  # gets a runner of its own architecture.
+  smoke:
+    needs: [version-check, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      VERSION: ${{ needs.version-check.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8
+        with:
+          name: tilth-${{ matrix.target }}
+
+      - name: Smoke check (unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir unpacked
+          tar xzf tilth-${{ matrix.target }}.tar.gz -C unpacked
+          cmp garden.json unpacked/garden.json
+          cmp skills/SKILL.md unpacked/skills/SKILL.md
+          python3 scripts/check/release_smoke.py unpacked/tilth "$VERSION"
+
+      - name: Smoke check (windows)
+        if: runner.os == 'Windows'
+        run: |
+          7z x tilth-${{ matrix.target }}.zip -ounpacked
+          cmp garden.json unpacked/garden.json
+          cmp skills/SKILL.md unpacked/skills/SKILL.md
+          python scripts/check/release_smoke.py unpacked/tilth.exe "$VERSION"
+
+  # One upload of every archive, once all of them ran, so a failed smoke
+  # check leaves no partial release behind.
+  github-release:
+    needs: smoke
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # softprops/action-gh-release uploads release assets
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8
+        with:
+          pattern: tilth-*
+          merge-multiple: true
+      # `sha256sum --check --ignore-missing SHA256SUMS` checks a download.
+      - name: Checksums of the archives
+        run: sha256sum tilth-*.tar.gz tilth-*.zip > SHA256SUMS
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # ratchet:softprops/action-gh-release@v3
         with:
           files: |
             tilth-*.tar.gz
             tilth-*.zip
+            SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true
 
-  # After all builds, write the release notes — exactly once.
-  #
-  # The notes cannot be generated in `build`: that job is a matrix, so its upload step runs
-  # once per target, and `generate_release_notes: true` against an already-existing release
-  # *appends* another generated block rather than replacing the body. Five targets meant five
-  # "What's Changed" sections on every release (#117), and the count tracked the matrix, so
-  # adding a target made it worse.
-  #
-  # This runs after the matrix rather than before it so that the release is only ever created
-  # by a build job, with an asset already attached. Creating it up front would publish a
-  # release that is immediately the `releases/latest` target and fires `release: published` —
-  # notifying every watcher — while it still has nothing to download, for the whole build.
-  #
-  # The notes are fetched explicitly and passed as `body` rather than via
-  # `generate_release_notes: true`. `body` replaces on update, so re-running the workflow for a
-  # tag rewrites the same notes; asking the action to generate them would append a second copy
-  # and reintroduce the bug from a single job.
-  release-notes:
-    needs: build
-    # Run even when a target failed. `fail-fast: false` means the surviving targets still
-    # publish a release, and that release should carry notes — before this job existed, they
-    # did. The `gh release view` guard below is what makes this safe: on a run where *every*
-    # target failed there is no release, and without the guard the action would take its
-    # create path and publish an assetless release for a build that produced nothing.
-    if: ${{ !cancelled() }}
-    permissions:
-      contents: write # writes the release body
-    runs-on: ubuntu-latest
-    steps:
-      - name: Generate release notes
-        id: notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::warning::No release exists for $TAG, so no build target uploaded one. Skipping notes."
-            echo "release_exists=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "release_exists=true" >> "$GITHUB_OUTPUT"
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-            -f tag_name="$TAG" --jq .body > release-notes.md
-          # An empty file is indistinguishable from "no body" to the action: it would fall back
-          # to preserving the existing body, which is empty, and still exit green — leaving a
-          # release with no notes and nothing to show it failed.
-          test -s release-notes.md
-
-      - name: Set the release body
-        if: steps.notes.outputs.release_exists == 'true'
-        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # ratchet:softprops/action-gh-release@v3
-        with:
-          body_path: release-notes.md
-
-  # After all builds, publish to crates.io.
-  #
-  # Fork guard: this job publishes the `tilth` crate, a name this fork does not own,
-  # so it must never run here. Gating on the upstream repository keeps the job inert
-  # in every fork while leaving it untouched for upstream — a fork only needs the
-  # `build` job, which attaches the per-target binaries to the GitHub release.
+  # After the release assets, publish to crates.io. tilth depends on
+  # tilth-core by version, so the library goes first; cargo waits until the
+  # registry serves it before the binary's publish resolves the dependency.
   publish-crate:
-    needs: build
-    if: github.repository == 'jahala/tilth'
+    needs: github-release
+    # A fork owns neither the crates nor the npm names.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'jahala/tilth'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # ratchet:actions/checkout@v6
-      - run: rustup toolchain install
-      - run: cargo publish --locked
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
+      - run: rustup toolchain install --no-self-update
+      - name: Publish tilth-core
+        run: cargo publish --locked -p tilth-core
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Publish tilth
+        run: cargo publish --locked -p tilth
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
-  # After all builds, publish to npm.
-  #
-  # Fork guard: publishes the unscoped `tilth` package and the `@plotplot` scope,
-  # neither of which this fork owns. Same gate as `publish-crate` above.
+  # After the release assets, publish to npm. The npm package downloads its
+  # binary from them on install.
   publish-npm:
-    needs: build
-    if: github.repository == 'jahala/tilth'
+    needs: github-release
+    # A fork owns neither the crates nor the npm names.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'jahala/tilth'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Trusted publishing (OIDC): no NPM_TOKEN needed; provenance is automatic.
     permissions:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # ratchet:actions/checkout@v6
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # ratchet:actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # ratchet:actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org
-      # Trusted publishing needs npm >= 11.5.1 (node 20 ships npm 10.x).
-      - run: npm install -g npm@latest
+      # Trusted publishing needs npm >= 11.5.1. Major-pinned: `latest` moved to
+      # npm 12, which requires a newer node than the runner guarantees.
+      - run: npm install -g npm@11
       # Primary package: unscoped `tilth`
       - run: npm publish ./npm
       # Anchor the @plotplot org: dual-publish the SAME artifact as `@plotplot/tilth`.

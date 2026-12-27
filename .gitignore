@@ -22,20 +22,14 @@ Thumbs.db
 __pycache__/
 *.pyc
 
-# Benchmark
-benchmark/fixtures/repo/
-benchmark/fixtures/repos/
-benchmark/results/*.jsonl
-benchmark/results/*.md
-!benchmark/results/.gitkeep
 # Probes and details of real source trees, which are private
-benchmark/accuracy/local/
-
-# Brand (petals) — pulled from the plotplot umbrella, kept local (never committed)
-.petalsrc
-.brand/
+/benchmark/accuracy/local/
 
 # Cross-review binary (downloaded, see tools/cross-review/README.md) and agent worktrees
 /tools/cross-review/cross-review.exe
 /.claude/worktrees/
 /.claude/settings.local.json
+
+# Brand (petals) — pulled from the plotplot umbrella, kept local (never committed)
+.petalsrc
+.brand/

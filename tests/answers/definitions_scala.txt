@@ -1,0 +1,94 @@
+                                            search                      scope                           outline
+// function_definition
+def post() = {                              post 100                    function post                   Function post
+work()                                      -                           function post                   -
+}                                           -                           function post                   -
+
+// class_definition
+class Ledger {                              Ledger 100                  class Ledger                    Class Ledger
+}                                           -                           class Ledger                    -
+
+// object_definition
+object Books {                              Books 90                    object Books                    Object Books
+def open() =                                open 100                    function Books.open             Function open
+1                                           -                           function Books.open             -
+}                                           -                           object Books                    -
+
+// trait_definition
+trait Report {                              Report 100                  trait Report                    Trait Report
+}                                           -                           trait Report                    -
+
+// function_declaration
+trait Audit {                               Audit 100                   trait Audit                     Trait Audit
+def check(                                  check 50                    function Audit.check            Function check, bodiless
+): Unit                                     -                           function Audit.check            -
+}                                           -                           trait Audit                     -
+
+// type_definition
+type Money = Int                            Money 100                   type Money                      TypeAlias Money
+
+// enum_definition
+enum Side {                                 Side 100                    enum Side                       Enum Side
+case Left                                   Left 70                     enum Side                       -
+def turned() =                              turned 100                  function Side.turned            Function turned
+1                                           -                           function Side.turned            -
+}                                           -                           enum Side                       -
+
+// simple_enum_case
+enum Coin {                                 Coin 100                    enum Coin                       Enum Coin
+case Penny, Dime                            Dime 70, Penny 70           enum Coin                       -
+// full_enum_case
+case Note(size: Int)                        Note 70                     enum Coin                       -
+}                                           -                           enum Coin                       -
+
+// val_declaration
+trait Page {                                Page 100                    trait Page                      Trait Page
+val width: Int                              width 70                    property Page.width             ImmutableVariable width
+val left, right: Int                        left 70, right 70           property Page.left              ImmutableVariable left, right
+}                                           -                           trait Page                      -
+
+// var_declaration
+trait Sheet {                               Sheet 100                   trait Sheet                     Trait Sheet
+var height: Int                             height 70                   property Sheet.height           Variable height
+}                                           -                           trait Sheet                     -
+
+// val_definition
+val first, Second = 1                       Second 70, first 70         property first                  ImmutableVariable first, Second
+val Some(inner) = pair                      inner 70                    property inner                  ImmutableVariable Some(inner)
+val whole @ (part: Int, None) = pair        part 70, whole 70           property whole                  ImmutableVariable whole @ (part: Int, None)
+
+// import_declaration
+import shop.Till                            -                           -                               Import import shop.Till
+
+// using_directive
+//> using dep "shop"                        -                           -                               -
+
+// val_definition
+val rate = 1                                rate 70                     property rate                   ImmutableVariable rate
+
+// val_definition
+val (top, bottom) = pair                    bottom 70, top 70           property top                    ImmutableVariable (top, bottom)
+
+// var_definition
+var total = 1                               total 70                    property total                  Variable total
+
+// val_definition
+val limit =                                 limit 70                    property limit                  ImmutableVariable limit
+1                                           -                           property limit                  -
+
+// val_definition
+val (left, right) = pair                    left 70, right 70           property left                   -
+
+// var_definition
+var count =                                 count 70                    property count                  -
+1                                           -                           property count                  -
+
+// val_definition
+def locals() = {                            locals 100                  function locals                 -
+val localVal =                              -                           function locals                 -
+1                                           -                           function locals                 -
+var localVar =                              -                           function locals                 -
+1                                           -                           function locals                 -
+def nested() =                              nested 100                  function nested                 -
+1                                           -                           function nested                 -
+}                                           -                           function locals                 -

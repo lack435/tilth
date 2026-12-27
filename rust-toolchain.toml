@@ -1,7 +1,8 @@
-# The one place the Rust version is chosen: rustup reads it here, in CI and in the release build.
-# Unpinned, a new stable release could fail CI on code a PR never touched. To upgrade, change the
-# version on a branch of its own and fix what the new clippy finds.
+# The toolchain every build, lint and test runs on, locally and in CI.
+# Clippy's lints change between releases, so bumping this is a deliberate
+# PR that re-runs `cargo clippy --workspace --all-targets -- -D warnings`.
+# Clippy and rustfmt are not listed, so the release builds do not download
+# them; the CI check job adds them itself.
 [toolchain]
-channel = "1.101.0"
+channel = "1.99.1"
 profile = "minimal"
-components = ["clippy", "rustfmt"]

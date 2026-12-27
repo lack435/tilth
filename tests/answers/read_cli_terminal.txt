@@ -1,0 +1,19 @@
+# TREE/jobs/report.py (1609 lines, ~8.3k tokens) [outline]
+
+[1-]   imports: .queue
+[4-135]      def report_00()
+[138-269]    def report_01()
+[272-403]    def report_02()
+[406-537]    def report_03()
+[540-671]    def report_04()
+[674-805]    def report_05()
+[808-939]    def report_06()
+[942-1073]   def report_07()
+[1076-1207]  def report_08()
+[1210-1341]  def report_09()
+[1344-1475]  def report_10()
+[1478-1609]  def report_11()
+
+> Read lines with section "4-135", or several with sections ["4-135", "138-269"].
+
+> Related: jobs/queue.py

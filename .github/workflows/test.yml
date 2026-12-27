@@ -1,0 +1,57 @@
+name: Test
+
+# The test suite on every platform a release ships a binary for, macOS only
+# after a merge. It runs when a change can alter a test's outcome: the code,
+# the tests, the fuzz targets, the prompts the binary embeds, the documents
+# and `garden.json`, which tests compare with the code, the toolchain, the
+# manifests or a workflow.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "src/**"
+      - "crates/**"
+      - "tests/**"
+      - "fuzz/**"
+      - "benchmark/**"
+      - "prompts/**"
+      - "**.md"
+      - "garden.json"
+      - "Cargo.*"
+      - "rust-toolchain.toml"
+      - ".github/workflows/**"
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# A new push to a pull request ends the run of the push before it. Any other
+# run has a group of its own, and nothing ends it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS runs after a merge: a pull request waited too long for a runner.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # ratchet:Swatinem/rust-cache@v2
+      # Every failing test, not only the first failing test binary's.
+      - run: cargo test --locked --workspace --no-fail-fast
+      # The tests have just built the target/debug/tilth this reads.
+      - run: python3 -m unittest discover -s benchmark -p 'test_*.py'
+        shell: bash
+      - run: python3 benchmark/accuracy/accuracy.py fixture --check
+        shell: bash

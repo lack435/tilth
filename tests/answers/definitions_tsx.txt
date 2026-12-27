@@ -1,0 +1,206 @@
+                                            search                      scope                           outline
+// function_declaration
+function post() {                           post 100                    function post                   Function post
+work();                                     -                           function post                   -
+}                                           -                           function post                   -
+
+// generator_function_declaration
+function* pages() {                         pages 100                   function pages                  Function pages
+work();                                     -                           function pages                  -
+}                                           -                           function pages                  -
+
+// function_signature
+function sign(a: string): void;             sign 50                     function sign                   Function sign, bodiless
+
+// class_declaration
+class Ledger {                              Ledger 100                  class Ledger                    Class Ledger
+}                                           -                           class Ledger                    -
+
+// abstract_class_declaration
+abstract class Book {                       Book 100                    class Book                      Class Book
+}                                           -                           class Book                      -
+
+// class
+const Shelf =                               Shelf 80                    const Shelf                     Constant Shelf
+class Rack {                                Rack 100                    class Rack                      -
+};                                          -                           class Rack                      -
+
+// method_definition
+class Bank {                                Bank 100                    class Bank                      Class Bank
+open() {                                    open 100                    function Bank.open              Function open
+work();                                     -                           function Bank.open              -
+}                                           -                           function Bank.open              -
+}                                           -                           class Bank                      -
+
+// abstract_method_signature
+abstract class Audit {                      Audit 100                   class Audit                     Class Audit
+abstract check(): void;                     check 50                    function Audit.check            Function check, bodiless
+}                                           -                           class Audit                     -
+
+// public_field_definition
+class Purse {                               Purse 100                   class Purse                     Class Purse
+coins = 1;                                  coins 70                    class Purse                     -
+abstract size: number;                      size 70                     class Purse                     -
+}                                           -                           class Purse                     -
+
+// interface_declaration
+interface Report {                          Report 100                  interface Report                Interface Report
+}                                           -                           interface Report                -
+
+// method_signature
+interface Printer {                         Printer 100                 interface Printer               Interface Printer
+print(): void;                              print 50                    function Printer.print          Function print, bodiless
+}                                           -                           interface Printer               -
+
+// property_signature
+interface Page {                            Page 100                    interface Page                  Interface Page
+width: number;                              width 70                    property Page.width             Property width
+}                                           -                           interface Page                  -
+
+// type_alias_declaration
+type Money = number;                        Money 100                   type Money                      TypeAlias Money
+
+// enum_declaration
+enum Side { Left }                          Left 70, Side 100           enum Side                       Enum Side
+
+// lexical_declaration
+const LIMIT = 1, FLOOR = 0;                 FLOOR 80, LIMIT 80          const LIMIT                     Constant LIMIT, FLOOR
+
+// variable_declaration
+var count = 1;                              count 40                    variable count                  Variable count
+
+// internal_module
+namespace Books {                           Books 70                    module Books                    Module Books
+function inside() {}                        inside 100                  function Books.inside           Function inside
+}                                           -                           module Books                    -
+
+// module
+module Store {                              Store 70                    module Store                    Module Store
+function within() {}                        within 100                  function Store.within           Function within
+}                                           -                           module Store                    -
+
+// export_statement
+export function send() {}                   send 100                    export send                     Function send
+
+// export_statement
+export const RATE = 1;                      RATE 80                     export RATE                     Constant RATE
+
+// export_statement
+export default class Till {                 Till 100                    export Till                     Class Till
+}                                           -                           class Till                      -
+
+// export_statement
+export default () => {                      -                           -                               Export default () => {
+work();                                     -                           -                               -
+};                                          -                           -                               -
+
+// export_statement
+export { post };                            -                           -                               Export post
+
+// ambient_declaration
+declare function native(): void;            native 50                   function native                 Function native, bodiless
+
+// arrow_function
+const settle =                              settle 80                   const settle                    Constant settle
+() => {                                     -                           function settle                 -
+work();                                     -                           function settle                 -
+};                                          -                           function settle                 -
+
+// arrow_function
+class Clerk {                               Clerk 100                   class Clerk                     Class Clerk
+stamp =                                     stamp 70                    class Clerk                     -
+() => {                                     -                           function Clerk.stamp            -
+work();                                     -                           function Clerk.stamp            -
+};                                          -                           function Clerk.stamp            -
+}                                           -                           class Clerk                     -
+
+// assignment_expression
+shelf.stock =                               stock 100                   -                               Function stock
+function () {                               -                           function shelf.stock            -
+work();                                     -                           function shelf.stock            -
+};                                          -                           function shelf.stock            -
+
+// assignment_expression
+shelf.first = shelf.head =                  first 100, head 100         -                               Function first, Function head
+function first() {                          -                           function shelf.first            -
+work();                                     -                           function shelf.first            -
+};                                          -                           function shelf.first            -
+
+// assignment_expression
+module.exports =                            -                           -                               -
+function () {                               -                           function module.exports         -
+work();                                     -                           function module.exports         -
+};                                          -                           function module.exports         -
+
+// assignment_expression
+shelf.size = 1;                             -                           -                               -
+
+// function_expression
+exports.close =                             close 100                   -                               Function close
+function () {                               -                           function close                  -
+work();                                     -                           function close                  -
+};                                          -                           function close                  -
+
+// function_expression
+work(                                       -                           -                               -
+function () {                               -                           -                               -
+work();                                     -                           -                               -
+});                                         -                           -                               -
+
+// generator_function
+const table = {                             table 80                    const table                     Constant table
+rows:                                       -                           const table                     -
+function* () {                              -                           function rows                   -
+work();                                     -                           function rows                   -
+}                                           -                           function rows                   -
+};                                          -                           const table                     -
+
+// lexical_declaration
+function locals(shape: {                    locals 100                  function locals                 Function locals
+localSize: number;                          -                           function locals                 -
+}) {                                        -                           function locals                 -
+const localConst = 1;                       -                           function locals                 -
+var localVar = 1;                           -                           function locals                 -
+function nested() {}                        nested 100                  function nested                 -
+}                                           -                           function locals                 -
+
+// export_statement
+export default class {                      -                           -                               Class unnamed class
+}                                           -                           -                               -
+
+// export_statement
+export namespace Loft {                     Loft 70                     export Loft                     Module Loft
+function above() {}                         above 100                   function Loft.above             Function above
+}                                           -                           module Loft                     -
+
+// export_statement
+export * from "shop";                       -                           -                               Export * from "shop";
+
+// lexical_declaration
+const { left, right } = pair;               left 80, right 80           const left                      Constant { left, right }
+
+// import_statement
+import { sum } from "shop";                 -                           -                               Import import { sum } from "shop";
+
+// object_pattern
+export const { drawer, floor: ceiling } = pair;ceiling 80, drawer 80       export drawer                   Constant { drawer, floor: ceiling }
+
+// statement_block
+declare global {                            -                           -                               -
+interface Window {                          Window 100                  interface Window                Interface Window
+till: number;                               till 70                     property Window.till            Property till
+}                                           -                           interface Window                -
+function ring(): void;                      ring 50                     function ring                   Function ring, bodiless
+}                                           -                           -                               -
+
+// module
+declare module "shop" {                     -                           module "shop"                   Module "shop"
+export function sell(): void;               sell 50                     export "shop".sell              Function sell, bodiless
+}                                           -                           module "shop"                   -
+
+// enum_assignment
+enum Coin {                                 Coin 100                    enum Coin                       Enum Coin
+Penny = 1,                                  Penny 70                    enum Coin                       -
+// property_identifier
+Dime,                                       Dime 70                     enum Coin                       -
+}                                           -                           enum Coin                       -

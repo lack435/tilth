@@ -1,0 +1,4 @@
+# Diff: one..two — 1 file; symbols: 1 changed (~41 tokens)
+
+## src/shapes.rs (+6/−2, 1 symbol)
+  [~]      perimeter                                L12  (body, 3→3 lines)

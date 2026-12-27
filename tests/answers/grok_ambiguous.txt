@@ -1,0 +1,10 @@
+# grok: render [views/a.py:1]
+
+> ambiguous: 1 other definition matches this name; set the target to `path:line` or `Type.name` for one of them
+
+## signature
+def render(page)
+
+## body
+def render(page):
+    return page

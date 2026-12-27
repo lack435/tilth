@@ -1,0 +1,14 @@
+# Diff: src/shapes.rs (+6/−2, 3 symbols)
+
+## [~:sig] area — signature changed (L8-10)
+  BEFORE: pub fn area(w: u32, h: u32) -> u32
+  ... and 5 more
+
+## [~] perimeter — body changed (L12-14)
+     12| pub fn perimeter(w: u32, h: u32) -> u32 {
+  ... and 3 more
+
+## [+] diagonal — added (L16-18)
+  ... and 3 more
+
+... truncated: 11 lines and 5 lines outside symbols left out (budget: 120). Raise budget, or scope to src/shapes.rs:<symbol> for one symbol.

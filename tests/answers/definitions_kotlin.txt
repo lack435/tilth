@@ -1,0 +1,94 @@
+                                            search                      scope                           outline
+// import
+import shop.Till                            -                           -                               Import import shop.Till
+
+// function_declaration
+fun post() {                                post 100                    function post                   Function post
+work()                                      -                           function post                   -
+}                                           -                           function post                   -
+
+// class_declaration
+class Ledger {                              Ledger 100                  class Ledger                    Class Ledger
+fun open() {                                open 100                    function Ledger.open            Function open
+work()                                      -                           function Ledger.open            -
+}                                           -                           function Ledger.open            -
+}                                           -                           class Ledger                    -
+
+// class_declaration
+interface Audit {                           Audit 100                   interface Audit                 Interface Audit
+fun check()                                 check 50                    function Audit.check            Function check, bodiless
+}                                           -                           interface Audit                 -
+
+// class_declaration
+fun interface Check {                       Check 100                   interface Check                 Interface Check
+}                                           -                           interface Check                 -
+
+// class_declaration
+enum class Side {                           Side 100                    enum Side                       Enum Side
+LEFT;                                       LEFT 70                     enum Side                       -
+fun turned() {                              turned 100                  function Side.turned            Function turned
+}                                           -                           function Side.turned            -
+}                                           -                           enum Side                       -
+
+// class_declaration
+annotation class Audited                    Audited 100                 class Audited                   Class Audited
+
+// class_declaration
+data class Line(val amount: Int)            Line 100                    class Line                      Class Line
+
+// object_declaration
+object Books {                              Books 90                    object Books                    Object Books
+}                                           -                           object Books                    -
+
+// companion_object
+class Bank {                                Bank 100                    class Bank                      Class Bank
+companion object Vault {                    Vault 90                    object Bank.Vault               Object Vault
+fun close() {}                              close 100                   function Vault.close            Function close
+}                                           -                           object Bank.Vault               -
+}                                           -                           class Bank                      -
+
+// property_declaration
+val limit = 1                               limit 70                    property limit                  Property limit
+
+// property_declaration
+class Purse {                               Purse 100                   class Purse                     Class Purse
+var coins = 1                               coins 70                    property Purse.coins            Property coins
+}                                           -                           class Purse                     -
+
+// property_declaration
+fun locals() {                              locals 100                  function locals                 Function locals
+val localVal = 1                            -                           function locals                 -
+fun nested() {}                             nested 100                  function nested                 -
+}                                           -                           function locals                 -
+
+// property_declaration
+val (left, right) = pair                    left 70, right 70           property left                   Property (left, right)
+
+// variable_declaration
+val ceiling = 1                             ceiling 70                  property ceiling                Property ceiling
+
+// secondary_constructor
+class Drawer(val size: Int) {               Drawer 100                  class Drawer                    Class Drawer
+constructor() : this(1) {                   constructor 100             function Drawer.constructor     Function constructor
+work()                                      -                           function Drawer.constructor     -
+}                                           -                           function Drawer.constructor     -
+}                                           -                           class Drawer                    -
+
+// companion_object
+class Shelf {                               Shelf 100                   class Shelf                     Class Shelf
+companion object {                          -                           class Shelf                     -
+val width = 1                               width 70                    property Shelf.width            Property width
+fun make() {}                               make 100                    function Shelf.make             Function make
+}                                           -                           class Shelf                     -
+}                                           -                           class Shelf                     -
+
+// multi_variable_declaration
+val (first, _, third) = pair                first 70, third 70          property first                  Property (first, _, third)
+
+// enum_entry
+enum class Coin {                           Coin 100                    enum Coin                       Enum Coin
+PENNY, DIME,                                DIME 70, PENNY 70           enum Coin                       -
+NOTE {                                      NOTE 70                     enum Coin                       -
+fun worth() = 5                             worth 100                   function Coin.worth             -
+}                                           -                           enum Coin                       -
+}                                           -                           enum Coin                       -

@@ -1,0 +1,107 @@
+//! What the `tilth` program uses beyond the documented items, by the module
+//! each is from. It carries no promise to anyone else.
+
+pub mod cache {
+    pub use crate::cache::OutlineCache;
+}
+pub mod callees {
+    pub use crate::search::callees::{
+        Callees, ResolvedCallee, ResolvedCalleeNode, resolve_callees, resolve_second_hops,
+    };
+}
+pub mod callers {
+    pub use crate::search::callers::oversized_code_holding;
+    pub use crate::search::leads::{Callable, Lead, Sought, find_callers};
+}
+pub mod canonical {
+    pub use crate::canonical::{normalize_path, path};
+}
+pub mod conflict {
+    pub use crate::conflict::find;
+}
+pub mod definitions {
+    pub use crate::lang::definitions::{Name, Reader, Thing};
+}
+pub mod deps {
+    pub use crate::search::deps::MAX_EXPORTED_SYMBOLS;
+}
+pub mod detection {
+    pub use crate::lang::detection::{
+        MINIFIED_CHECK_THRESHOLD, is_generated_by_content, is_minified_by_content,
+        is_minified_by_name, read_head, read_prefix,
+    };
+}
+pub mod lang {
+    pub use crate::lang::{
+        is_generated, is_too_large, outline_language, package_root, refine_lang, test_convention,
+        test_dir,
+    };
+}
+pub mod lines {
+    pub use crate::lines::{line_of, lines_between};
+}
+pub mod manifests {
+    pub use crate::manifests::{cargo_members, go_module_path, npm_members, pnpm_members};
+}
+pub mod markdown {
+    pub use crate::markdown::{Heading, Markdown, heading_text};
+}
+pub mod outline {
+    pub use crate::outline::{Declared, walk_top_level};
+}
+pub mod scope {
+    pub use crate::search::scope::{
+        Holder, Linked, base_type_name, builds_on, decorated_definition_line, definition_holder_at,
+        definition_owner, enclosing_definition_at, matched_by_name, names_definition, names_module,
+        split_qualified,
+    };
+}
+pub mod shown {
+    pub use crate::shown::path;
+}
+pub mod siblings {
+    pub use crate::search::siblings::{ResolvedSibling, resolve_siblings};
+}
+pub mod source {
+    pub use crate::source::{
+        BINARY_WINDOW, LineBlocks, MAX_DATA_SIZE, MAX_FILE_SIZE, MAX_LINE_LEN, OpenFile,
+        STREAM_CHUNK, file_holds, file_mentions, into_text, is_binary, max_file_size_label, read,
+        read_chunks, read_source, read_to_string, strip_bom, strip_bom_bytes,
+    };
+}
+pub mod spec {
+    pub use crate::lang::spec::{OutlineWords, StripFamily, words};
+}
+pub mod table {
+    pub use crate::lang::table::spec;
+}
+pub mod treesitter {
+    pub use crate::lang::treesitter::{
+        WRAPPER_KINDS, decorators_start, extract_impl_type, is_comment, rebinds,
+    };
+}
+pub mod types {
+    pub use crate::types::truncate_str;
+}
+pub mod walk {
+    pub use crate::search::walk::{ParallelWalk, base_walk_builder, narrow, walk_builder, walker};
+}
+
+/// Source and readers the tests of both crates share.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures {
+    pub use crate::conflict::UNREAD_THEIRS_FIXTURE;
+    pub use crate::lang::c::C_DEFINITIONS_FIXTURE;
+    pub use crate::lang::cpp::CPP_DEFINITIONS_FIXTURE;
+    pub use crate::lang::go::GO_DECLARATIONS_FIXTURE;
+}
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod parses {
+    pub use crate::parsed::parses::of;
+}
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_readers {
+    pub use crate::test_readers::{OneByte, ThenFail, set_modified};
+    #[cfg(unix)]
+    pub use crate::test_readers::{make_pipe, unless_blocked_on};
+}

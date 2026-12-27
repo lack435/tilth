@@ -1,354 +1,719 @@
+//! Text and regex search: the lines of the files that hold a pattern, with
+//! exact counts.
+
+use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::path::Path;
 
-use super::file_metadata;
-use super::retain::{BoundedRetain, FileOffer, MAX_RETAINED};
+use super::{file_metadata, match_cap};
 
-use crate::error::TilthError;
-use crate::search::rank;
-use crate::types::{CaseMode, FacetTotals, Match, SearchResult};
-use grep_regex::RegexMatcherBuilder;
-use grep_searcher::sinks::UTF8;
+use crate::error::{Error, QueryFault};
+use crate::search::rank::{Best, Near, Ranking};
+use crate::types::{FacetTotals, FileMatches, Hit, HitKind, SearchResult, Skipped, UsagesAre};
+use grep_matcher::Matcher;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::Searcher;
+use grep_searcher::sinks::UTF8;
+use tilth_core::Walk;
+use tilth_core::program::source::{LineBlocks, MAX_LINE_LEN, OpenFile, STREAM_CHUNK, file_holds};
 
-const MAX_MATCHES: usize = 10;
-const FULL_MAX_MATCHES: usize = 100;
-/// Content search runs no parser (ripgrep internals), so this is *not* the AST parse gate
-/// (`lang::parse_budget::MAX_PARSE_FILE_SIZE`) and carries none of its budget coupling — it only
-/// bounds bytes scanned per file. Kept at 1 MB to match the parse gate so both surfaces reach the
-/// same large source files; retention past that is bounded separately by `MAX_RETAINED`.
-const MAX_SEARCH_FILE_SIZE: u64 = 1_000_000;
+/// Which letter case a text or regex search matches. An inline `(?i)` or
+/// `(?-i)` in a regex wins over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Case {
+    /// Any case, unless the query holds an upper-case letter. An escape or a
+    /// class such as `\S` is none.
+    #[default]
+    Smart,
+    Ignored,
+    Exact,
+}
 
-// This walk used to stop once a shared `AtomicUsize` crossed `EARLY_QUIT_THRESHOLD`
-// (30, or 300 under `--full`), which made content search **non-deterministic** for the
-// same reason as the symbol and caller walks: parallel walk, counter read once per file
-// callback, many matches addable per file. Measured on a 176k-file C++ tree: three
-// distinct renderings in six identical runs.
-//
-// It hid better here than on the symbol path, because the header reported the display
-// cap rather than a total, so the instability was only visible by diffing full output.
-// Both halves of that are fixed: the walk completes, and `facet_totals` below is
-// computed on the pre-cap set so the rendered `shown/total` labels are true totals.
-//
-// Cost of completing the walk, measured over MCP `tilth_search` with `kind: "content"`
-// and `expand: 0` on that tree. Three reps each:
-//
-//   query                            bounded                       walk completes
-//   literal, 137 matches             0.59-0.79s, 3 of 3 distinct   2.23-2.41s / 27 MB
-//   literal, 34290 matches           0.043s,     3 of 3 distinct   4.56-4.74s / 34 MB
-//
-// Note what the bounded column bought on the second row: 43ms for an answer that was
-// different every single time it was asked. An agent that asks the same question twice
-// and gets two different answers cannot reason about either. The honest cost is that
-// a search for something common goes from instant to ~4.6s, because "how many are
-// there" cannot be answered without looking.
-//
-// Neither row was the worst case, and for a while the worst case was unbounded. 34290
-// matches over 176k files is only 0.2 matches per file; the per-file size gate bounds bytes
-// rather than matches, and `is_minified_by_content` only inspects the first 2 KB, so a 499 KB
-// file of short lines is searched in full and can contribute ~150k matches by itself. On a
-// deliberately dense 400-file, 49 MB fixture — a match on every line, ~2.4M matches — that
-// reached 420-462 MB resident.
-//
-// Retention is now bounded at `MAX_RETAINED` candidates, selected by rank rather than by
-// arrival, while the *counts* stay exact. So the reported totals are still true totals, which
-// is the half of this that a naive cap gets wrong.
-//
-// That bound, its heap, its inverted `Ord` and its exact counters all live in `search::retain`
-// now, shared with the symbol path (#62). This file carried a second copy for a while, with its
-// own `Candidate` whose key was three levels where `retain`'s is five — harmless on this input,
-// where every match has `is_definition: false` and a unique `(path, line)`, but an invariant
-// stated in two places and enforced in one. It has already been the source of one bug on the
-// other copy (the inverted `Ord` shipped backwards, keeping the worst ties), and a fix to either
-// had to be applied to both. `retain::Candidate` is now the only implementation; the three
-// properties that make a bound safe here are argued there, at the type that enforces them.
-//
-// What this file still owns is the *facet* mapping, and it is exact rather than approximate:
-// every content match has `is_definition: false`, so `facets::primary_package` finds no primary
-// definition, `is_same_package` short-circuits to false, and every non-test match lands in
-// `usages_cross`. Two of the five buckets are reachable, and `retain`'s tallies count both.
-
-/// Content search using ripgrep crates. Literal by default, regex if `is_regex`.
-///
-/// `case` selects the matcher's case behaviour. It is applied identically to the literal and regex
-/// paths: `Smart` inspects the (escaped or raw) pattern's literal characters, so `[A-Z]` in a regex
-/// correctly forces sensitivity and an inline `(?i)` flag still overrides the matcher default for
-/// the span it scopes.
-pub fn search(
-    pattern: &str,
-    scope: &Path,
-    is_regex: bool,
-    context: Option<&Path>,
-    glob: Option<&str>,
-    full: bool,
-    case: CaseMode,
-) -> Result<SearchResult, TilthError> {
-    let max_matches = if full { FULL_MAX_MATCHES } else { MAX_MATCHES };
-    // Literal queries are regex-escaped so metacharacters match verbatim; regex queries pass
-    // through untouched. Case is then a matcher-builder setting rather than anything baked into
-    // the pattern, so the two paths share one build site.
-    let escaped;
-    let effective_pattern = if is_regex {
-        pattern
-    } else {
-        escaped = regex_syntax::escape(pattern);
-        escaped.as_str()
-    };
-    let mut builder = RegexMatcherBuilder::new();
-    match case {
-        CaseMode::Sensitive => {}
-        CaseMode::Insensitive => {
-            builder.case_insensitive(true);
-        }
-        // Only one arm ever sets a flag, so `case_smart` and `case_insensitive` are never both
-        // enabled here. (grep-regex does accept both at once, letting `case_insensitive` win — we
-        // simply never rely on that precedence.)
-        CaseMode::Smart => {
-            builder.case_smart(true);
+impl From<Option<bool>> for Case {
+    /// The `ignore_case` of a call.
+    fn from(ignore_case: Option<bool>) -> Self {
+        match ignore_case {
+            None => Self::Smart,
+            Some(true) => Self::Ignored,
+            Some(false) => Self::Exact,
         }
     }
-    let matcher = builder
-        .build(effective_pattern)
-        .map_err(|e| TilthError::InvalidQuery {
-            query: pattern.to_string(),
-            reason: e.to_string(),
-        })?;
+}
 
-    let sink = BoundedRetain::new(MAX_RETAINED);
+/// Content search using ripgrep crates. Literal by default, regex if `is_regex`.
+pub fn search(
+    pattern: &str,
+    walk: Walk<'_>,
+    is_regex: bool,
+    case: Case,
+    context: Option<&Path>,
+    full: bool,
+) -> Result<SearchResult, Error> {
+    let max_matches = match_cap(full);
+    search_capped(
+        pattern,
+        walk,
+        is_regex,
+        case,
+        context,
+        max_matches,
+        max_matches,
+    )
+}
 
-    // `scope` is the walk root (a file scope walks exactly that file, #141); `base` is the
-    // directory results render against and ranking measures proximity to. They differ only for a
-    // file scope, where `base` is its parent — a directory scope has `base == scope`.
-    let base = super::scope_base(scope);
-    let walker = super::walker(scope, glob)?;
+/// The display cap and the per-file collection bound are the same number in
+/// production. They are separate parameters so a test can raise one without
+/// the other and show that the bound leaves the displayed set untouched.
+fn search_capped(
+    pattern: &str,
+    walk: Walk<'_>,
+    is_regex: bool,
+    case: Case,
+    context: Option<&Path>,
+    max_matches: usize,
+    per_file_cap: usize,
+) -> Result<SearchResult, Error> {
+    let regex = if is_regex {
+        Cow::Borrowed(pattern)
+    } else {
+        Cow::Owned(regex_syntax::escape(pattern))
+    };
+    let matcher = |case| {
+        RegexMatcherBuilder::new()
+            .case_smart(case == Case::Smart)
+            .case_insensitive(case == Case::Ignored)
+            .build(&regex)
+            .map_err(|e| Error::InvalidQuery {
+                query: pattern.to_string(),
+                reason: QueryFault::Syntax(e.to_string()),
+            })
+    };
+    let as_written = matcher(Case::Exact)?;
+    let matcher = matcher(case)?;
 
-    super::run_walk(walker, || {
-        let matcher = &matcher;
-        let sink = &sink;
-        // One scorer per worker thread. It memoises package-root lookups, and omitting the
-        // recency term makes it independent of when it runs — so two threads scoring the
-        // same match always agree, and so do two runs.
-        let mut scorer = rank::Scorer::new(pattern, base, context);
-
-        Box::new(move |entry| {
-            let Ok(entry) = entry else {
-                return ignore::WalkState::Continue;
-            };
-
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-
-            let path = entry.path();
-
-            // Skip files that look minified by filename — `.min.js`, `app-min.css`.
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(crate::lang::detection::is_minified_by_name)
-            {
-                return ignore::WalkState::Continue;
-            }
-
-            // Skip oversized files — tree-sitter and ripgrep shouldn't spend time on minified bundles
-            let file_size = match std::fs::metadata(path) {
-                Ok(meta) => {
-                    if meta.len() > MAX_SEARCH_FILE_SIZE {
-                        return ignore::WalkState::Continue;
-                    }
-                    meta.len()
-                }
-                Err(_) => 0,
-            };
-
-            // Read the file once. Use `search_slice` instead of `search_path`
-            // so the minified-check (when triggered) and the actual search
-            // share a single kernel read — no double I/O, no TOCTOU window
-            // between the heuristic and the search.
-            let Ok(bytes) = std::fs::read(path) else {
-                return ignore::WalkState::Continue;
-            };
-
-            // Catch unmarked minified bundles in the 100KB–1MB range.
-            if file_size >= crate::lang::detection::MINIFIED_CHECK_THRESHOLD
-                && crate::lang::detection::is_minified_by_content(&bytes)
-            {
-                return ignore::WalkState::Continue;
-            }
-
-            let (file_lines, mtime) = file_metadata(path);
-
-            // Matches go straight into the sink as they are found, `OFFER_CHUNK` at a time,
-            // rather than accumulating this file's whole `Vec<Match>` first. That per-file
-            // term was #59: it is multiplied by the walk's thread count and is independent
-            // of `MAX_RETAINED`, so it reached 422 MB on a dense fixture while retention was
-            // doing exactly what it promised. Where the chunk boundaries fall cannot change
-            // which matches survive — see `FileOffer`.
-            let mut offer = FileOffer::new(sink);
-            let mut searcher = Searcher::new();
-
-            let _ = searcher.search_slice(
-                matcher,
-                &bytes,
-                UTF8(|line_num, line| {
-                    offer.push(
-                        Match {
-                            path: path.to_path_buf(),
-                            line: line_num as u32,
-                            text: crate::types::match_text(line),
-                            is_definition: false,
-                            exact: false,
-                            file_lines,
-                            mtime,
-                            def_range: None,
-                            def_name: None,
-                            def_weight: 0,
-                            impl_target: None,
-                        },
-                        &mut scorer,
-                    );
-                    Ok(true)
-                }),
-            );
-            offer.finish(&mut scorer);
-
-            ignore::WalkState::Continue
-        })
+    let now = std::time::SystemTime::now();
+    let near = Near::to(context);
+    let ranking = Ranking::new(pattern, walk.scope, &near, now);
+    let best = Best::new(ranking, max_matches);
+    // Each file offers only its own first `per_file_cap`. The first
+    // `max_matches` of all are among them, since both follow one total
+    // order, so the bound changes nothing displayed.
+    let keep_best = |hits: &mut Vec<Hit>| best.ranking().retain_top_k(hits, per_file_cap);
+    let files = tilth_core::program::walk::walker(walk)?.collect(|| {
+        let mut blocks = LineBlocks::new();
+        let (matcher, as_written, best) = (&matcher, &as_written, &best);
+        let keep_best = &keep_best;
+        move |path: &Path| {
+            let found = hits_in_file(path, matcher, as_written, &mut blocks, keep_best);
+            ControlFlow::Continue(found.map(|(hits, found)| {
+                best.offer(hits);
+                found
+            }))
+        }
     });
 
-    // True totals, read once after `walker.run` has joined every thread. The sink is the only
-    // thing that sees every match, so it is where they are kept; they only ever *report* —
-    // nothing above reads them to decide whether to keep walking, which is the distinction
-    // that made the old match-count cutoffs non-deterministic.
-    let (mut all_matches, tallies) = sink.finish();
-    let total = tallies.total();
-    let tests = tallies.tests;
-    // The invariant this file used to argue in prose, now asserted where it is relied on: a
-    // content match is never a definition, so only the test/usage split is reachable and the
-    // facet mapping below is exact rather than approximate.
-    debug_assert_eq!(
-        (tallies.definitions, tallies.implementations),
-        (0, 0),
-        "content search produced a definition match; the facet mapping below assumes it cannot"
-    );
-
-    // `into_matches` returns the retained set in no particular order. That costs nothing:
-    // `rank::sort`'s key is a total order over these matches, so the page is a function of the
-    // tree rather than of the order the walk's threads arrived in.
-    rank::sort(&mut all_matches, pattern, base, context);
-
-    // Per-facet totals. Content search used to return `FacetTotals::default()`, i.e. all
-    // zeros, which made `count_label` print a bare `10` and suppressed every hidden-count
-    // tail — a query with 34290 matches rendered exactly like one with 10.
-    //
-    // These come from the sink's exact tallies rather than from the retained set, and they are
-    // exact rather than approximate for the reason asserted above: only two of the five
-    // buckets are reachable, and the sink counts both.
-    let facet_totals = FacetTotals {
-        definitions: 0,
-        implementations: 0,
-        tests,
-        usages_local: 0,
-        usages_cross: tallies.usages,
-    };
-
-    all_matches.truncate(max_matches);
+    let mut places = Vec::new();
+    let mut past_line_bound = Vec::new();
+    for (file, found) in files {
+        if found.is_past_line_bound {
+            past_line_bound.push(file.path().to_path_buf());
+        }
+        if !found.lines.is_empty() {
+            places.push(FileMatches {
+                path: file.into_path(),
+                lines: found.lines,
+            });
+        }
+    }
+    let total = FileMatches::total(&places);
 
     Ok(SearchResult {
         query: pattern.to_string(),
-        scope: base.to_path_buf(),
-        walk_root: scope.to_path_buf(),
-        matches: all_matches,
+        scope: walk.scope.to_path_buf(),
+        searched: walk.searched().to_path_buf(),
+        matches: best.into_hits(),
+        places: places.into(),
         total_found: total,
         definitions: 0,
+        candidates: 0,
         usages: total,
-        facet_totals,
+        usages_are: UsagesAre::Text,
+        facet_totals: FacetTotals::default(),
+        skipped: Skipped {
+            ignored: walk.config.has_skipped(),
+            ..Skipped::default()
+        },
+        past_line_bound,
+        held: vec![pattern.to_string()],
+        other_owners: Vec::new(),
+        hits: matcher,
+    })
+}
+
+/// What a text search counts in one file.
+struct FileHits {
+    /// The line of every hit.
+    lines: Vec<u32>,
+    /// See [`hit_past_bound`].
+    is_past_line_bound: bool,
+}
+
+/// The hits of `matcher` in the file at `path`, read through `blocks`, if it
+/// has any: those that `keep_best` does not drop, and the count of all.
+/// `as_written` matches the query in its own letter case.
+fn hits_in_file(
+    path: &Path,
+    matcher: &RegexMatcher,
+    as_written: &RegexMatcher,
+    blocks: &mut LineBlocks,
+    keep_best: impl Fn(&mut Vec<Hit>),
+) -> Option<(Vec<Hit>, FileHits)> {
+    let mut file = OpenFile::open(path).ok()??;
+    let reader = file.reader().ok()?;
+    let (file_lines, mtime) = file_metadata(path);
+
+    let mut best = Vec::new();
+    let mut lines = Vec::new();
+    let mut searcher = Searcher::new();
+
+    // The file streams in blocks of whole lines, so a file of any size costs
+    // a block of memory, and a binary one has no text. A minified bundle is
+    // one long line: it is searched like any other, and the renderer shows a
+    // window of the matched line. A read error ends the file's search with
+    // the matches so far.
+    let _ = blocks.read(reader, |lines_before, text| {
+        // The sink fails only on a line that is not UTF-8, and the text holds
+        // none, so the search cannot fail.
+        let _ = searcher.search_slice(
+            matcher,
+            text.as_bytes(),
+            UTF8(|line_num, line| {
+                let line_num = (lines_before as u64 + line_num) as u32;
+                lines.push(line_num);
+                let mut hit = Hit::new(path, line_num, line, file_lines, mtime, HitKind::Usage);
+                let line = line.trim_end_matches('\n');
+                hit.cut = line.len() >= MAX_LINE_LEN;
+                hit.other_case = !as_written.is_match(line.as_bytes()).unwrap_or(true);
+                best.push(hit);
+                Ok(true)
+            }),
+        );
+        // After each block, so one file holds at most a block's hits.
+        keep_best(&mut best);
+        ControlFlow::Continue(())
+    });
+
+    // A line of exactly the bound's length was read whole.
+    for hit in &mut best {
+        hit.cut &= blocks.cut_a_line();
+    }
+    let is_past_line_bound = blocks.cut_a_line() && hit_past_bound(path, matcher);
+    let found = FileHits {
+        lines,
+        is_past_line_bound,
+    };
+    (is_past_line_bound || !found.lines.is_empty()).then_some((best, found))
+}
+
+/// Whether the file at `path` holds a hit of `hits` that ends more than
+/// `MAX_LINE_LEN` bytes into its line, past the part the line search reads.
+/// The file streams through a window of two chunks, and the check stops at
+/// the first such hit, so it costs at most one more read of the file, in
+/// bounded memory. A hit up to one chunk (64 KB) long is judged whole.
+fn hit_past_bound(path: &Path, hits: &RegexMatcher) -> bool {
+    const _: () = assert!(
+        3 * STREAM_CHUNK < MAX_LINE_LEN,
+        "a window is shorter than a line's bound"
+    );
+    // Only a hit on the line a window starts in can end past the bound. That
+    // line starts one past the last line break before the window.
+    let mut breaks = Vec::new();
+    let mut line_start = 0;
+    file_holds(path, STREAM_CHUNK, |window, from, offset| {
+        if let Some(&at) = breaks.iter().rev().find(|&&at| at < offset) {
+            line_start = at + 1;
+        }
+        breaks.clear();
+        breaks.extend(memchr::memchr_iter(b'\n', window).map(|at| offset + at));
+        let line_end = breaks.first().map_or(window.len(), |at| at - offset);
+        // The line ends before its break, so no hit crosses into the next.
+        let mut past = None;
+        let _ = hits.find_iter_at(&window[..line_end], from, |hit| {
+            if offset + hit.end() - line_start > MAX_LINE_LEN {
+                past = Some(hit.start()..hit.end());
+            }
+            past.is_none()
+        });
+        past
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::search;
-    use crate::types::CaseMode;
+mod completeness_tests {
+    use super::*;
+    use std::fmt::Write;
+    use tilth_core::WalkConfig;
 
-    /// One file, three lines, deliberately varied in case so a case decision is
-    /// observable in the match count.
+    /// One needle per file, in more files than the old shared-counter quit
+    /// could ever have read: it stopped at 30 counted hits, and at the default
+    /// thread count (clamped to 6) at most ~36 files were ever opened. A large
+    /// `TILTH_THREADS` raises that ceiling, so the margin here is deliberate.
+    const FILES: usize = 60;
+
     fn fixture() -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("notes.txt"),
-            "ALERT THRESHOLD marker\n\
-             alert threshold here\n\
-             Mixed Alert text\n",
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..FILES {
+            std::fs::write(
+                d.path().join(format!("f{i:02}.rs")),
+                format!("fn f{i}() {{}}\n// needle_alpha marker line\n"),
+            )
+            .unwrap();
+        }
+        d
+    }
+
+    /// The walk must visit EVERY file before capping — quitting on a racy
+    /// shared counter made the discovered SET thread-timing dependent:
+    /// identical calls returned different totals and silently missed whole
+    /// files while the result read as complete.
+    #[test]
+    fn content_search_totals_are_complete_and_deterministic() {
+        let d = fixture();
+        let r1 = search(
+            "needle_alpha",
+            Walk::new(d.path(), WalkConfig::default()),
+            false,
+            Case::Smart,
+            None,
+            false,
         )
         .unwrap();
-        tmp
+        assert_eq!(
+            r1.total_found, FILES,
+            "must count the needle in ALL files, not quit mid-walk"
+        );
+        let first: Vec<_> = r1.matches.iter().map(|m| (&m.path, m.line)).collect();
+        for _ in 0..4 {
+            let r = search(
+                "needle_alpha",
+                Walk::new(d.path(), WalkConfig::default()),
+                false,
+                Case::Smart,
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                r.total_found, r1.total_found,
+                "totals must not vary run-to-run"
+            );
+            let shown: Vec<_> = r.matches.iter().map(|m| (&m.path, m.line)).collect();
+            assert_eq!(
+                shown, first,
+                "the displayed match set must be identical run-to-run"
+            );
+        }
     }
 
-    fn count(pattern: &str, is_regex: bool, case: CaseMode) -> usize {
-        let tmp = fixture();
-        search(pattern, tmp.path(), is_regex, None, None, false, case)
+    /// The per-file collection bound must be invisible in the result: at the
+    /// production bound and at a raised one, the exact total and the displayed
+    /// set are the same. Dropping the bound to one match per file shows it is
+    /// live — and that the count is kept separately from the collection.
+    #[test]
+    fn per_file_cap_bounds_collection_without_changing_results() {
+        let d = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        for i in 0..11 {
+            let _ = writeln!(body, "// needle_gamma mentioned {i}");
+        }
+        // Highest-ranked line, and deliberately the LAST one: a "first k per
+        // file" bound would drop exactly this match.
+        body.push_str("pub fn needle_gamma() {}\n");
+        std::fs::write(d.path().join("one.rs"), body).unwrap();
+
+        let shown = |r: &SearchResult| -> Vec<(u32, String)> {
+            r.matches.iter().map(|m| (m.line, m.text.clone())).collect()
+        };
+        let run = |cap| {
+            search_capped(
+                "needle_gamma",
+                Walk::new(d.path(), WalkConfig::default()),
+                false,
+                Case::Smart,
+                None,
+                10,
+                cap,
+            )
             .unwrap()
-            .total_found
+        };
+
+        let bounded = run(10);
+        let unbounded = run(usize::MAX);
+        assert_eq!(
+            bounded.total_found, 12,
+            "the count must stay exact under the bound"
+        );
+        assert_eq!(unbounded.total_found, 12);
+        assert_eq!(
+            shown(&bounded),
+            shown(&unbounded),
+            "the bound must not change the displayed set"
+        );
+        assert_eq!(
+            bounded.matches[0].line, 12,
+            "the definition-shaped line outranks the comments above it"
+        );
+
+        let one_per_file = run(1);
+        assert_eq!(
+            one_per_file.matches.len(),
+            1,
+            "a per-file bound of 1 must bound what is collected"
+        );
+        assert_eq!(
+            one_per_file.total_found, 12,
+            "and the count must still be exact"
+        );
     }
 
-    /// Sensitive: an all-lowercase literal matches only the lowercase line.
-    /// This is the pre-2026 behaviour — the class of failure reported in #138.
+    /// The few hits a search of a common word holds are the first of them all,
+    /// whatever its threads find first, and the total counts every one.
     #[test]
-    fn sensitive_matches_exact_case_only() {
-        assert_eq!(count("alert threshold", false, CaseMode::Sensitive), 1);
+    fn a_common_word_lists_the_first_of_all_its_hits_on_any_threads() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..FILES {
+            let comment = "// needle_beta\n".repeat(i % 4);
+            let text = format!("{comment}needle_beta();\npub fn f{i}() {{ needle_beta(); }}\n");
+            let dir = d.path().join(format!("d{}", i % 7));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("f{i}.rs")), text).unwrap();
+        }
+        let run = |threads, most| {
+            let config = WalkConfig {
+                threads: std::num::NonZeroUsize::new(threads),
+                ..WalkConfig::default()
+            };
+            let walk = Walk::new(d.path(), config);
+            search_capped("needle_beta", walk, false, Case::Smart, None, most, most).unwrap()
+        };
+        let shown = |r: &SearchResult| -> Vec<_> {
+            let hits = r.matches.iter();
+            hits.map(|m| (m.path.clone(), m.line, m.text.clone()))
+                .collect()
+        };
+        let all = run(1, usize::MAX);
+        assert_eq!(all.matches.len(), all.total_found);
+        for (threads, most) in [(1, 10), (2, 10), (8, 10), (8, 10), (8, 100)] {
+            let found = run(threads, most);
+            assert_eq!(found.total_found, 2 * FILES + 90, "{threads} threads");
+            assert_eq!(shown(&found), shown(&all)[..most], "{threads} threads");
+        }
     }
 
-    /// Smart on an all-lowercase query behaves case-insensitively: it also
-    /// matches the uppercase line. Mutating the `Smart` arm back to sensitive
-    /// (or dropping the `case` plumbing) drops this to 1.
-    #[test]
-    fn smart_all_lowercase_is_case_insensitive() {
-        assert_eq!(count("alert threshold", false, CaseMode::Smart), 2);
+    /// The matched lines of `pattern` under `dir`, as `(file, line, text)`.
+    fn hits(dir: &Path, pattern: &str) -> Vec<(String, u32, String)> {
+        let result = search(
+            pattern,
+            Walk::new(dir, WalkConfig::default()),
+            false,
+            Case::Smart,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut hits: Vec<_> = result
+            .matches
+            .iter()
+            .map(|m| {
+                let name = m.path.file_name().unwrap().to_str().unwrap().to_owned();
+                (name, m.line, m.text.clone())
+            })
+            .collect();
+        hits.sort();
+        assert_eq!(result.total_found, hits.len());
+        hits
     }
 
-    /// Smart on a query that carries an uppercase letter stays case-sensitive.
-    /// `"ALERT threshold"` matches neither `"ALERT THRESHOLD"` (differs on
-    /// THRESHOLD) nor `"alert threshold"` (differs on ALERT), so a correct
-    /// smart-case gives zero. A smart arm wrongly wired to `case_insensitive`
-    /// would return 2.
+    /// A byte that is not UTF-8 reads as U+FFFD and costs nothing else: a
+    /// matched line that holds one does not end the file's search.
     #[test]
-    fn smart_with_uppercase_stays_sensitive() {
-        assert_eq!(count("ALERT threshold", false, CaseMode::Smart), 0);
+    fn a_matched_line_that_is_not_utf8_does_not_end_the_search() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("notes.txt"),
+            b"find me caf\xe9\nfind me two\nfind me three\n",
+        )
+        .unwrap();
+        let line = |n: u32, text: &str| ("notes.txt".to_string(), n, text.to_string());
+        assert_eq!(
+            hits(d.path(), "find me"),
+            [
+                line(1, "find me caf\u{fffd}"),
+                line(2, "find me two"),
+                line(3, "find me three"),
+            ]
+        );
     }
 
-    /// Insensitive forces case-folding even when the query carries uppercase —
-    /// the behaviour that distinguishes it from `Smart` on the same input
-    /// (`smart_with_uppercase_stays_sensitive` gets 0 for this very query).
+    /// A line longer than `MAX_LINE_LEN` in a big file is found and shown
+    /// as its first `MAX_LINE_LEN` bytes, and the lines after it keep their
+    /// numbers.
     #[test]
-    fn insensitive_ignores_case_even_with_uppercase_query() {
-        assert_eq!(count("ALERT threshold", false, CaseMode::Insensitive), 2);
+    fn a_line_over_the_line_bound_is_found_and_shown_cut() {
+        use tilth_core::program::source::MAX_LINE_LEN;
+        let d = tempfile::tempdir().unwrap();
+        let filler = "an ordinary line of text\n";
+        let pad = filler.repeat(1_000_000 / filler.len());
+        let long = format!("needle_long {}", "x".repeat(2 * MAX_LINE_LEN));
+        std::fs::write(
+            d.path().join("big.txt"),
+            format!("{pad}{long}\nneedle_after\n"),
+        )
+        .unwrap();
+        let long_line = u32::try_from(pad.lines().count() + 1).unwrap();
+
+        let result = search(
+            "needle",
+            Walk::new(d.path(), WalkConfig::default()),
+            false,
+            Case::Smart,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut found: Vec<_> = result.matches.iter().map(|m| (m.line, &m.text)).collect();
+        found.sort();
+        assert_eq!(found.len(), 2);
+        let (line, text) = found[0];
+        assert_eq!(line, long_line);
+        assert_eq!(text.len(), MAX_LINE_LEN, "the line is cut to its bound");
+        assert!(long.starts_with(text.as_str()));
+        assert_eq!(found[1], (long_line + 1, &"needle_after".to_string()));
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
     }
 
-    /// An inline `(?i)` flag is honoured on the regex path regardless of the
-    /// requested `CaseMode` — the flag scopes case-insensitivity in the pattern
-    /// itself. This is issue #138's requested feature (3). Passing `Sensitive`
-    /// proves the flag, not the mode, is what folds case here.
+    /// A file is binary when a NUL byte falls in its first 512 bytes, the
+    /// rule a read uses, and a binary file has no matches. A NUL further
+    /// on is a stray byte in a text file.
     #[test]
-    fn regex_inline_case_flag_is_honoured() {
-        assert_eq!(count("(?i)alert threshold", true, CaseMode::Sensitive), 2);
+    fn a_binary_file_has_no_matches() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("blob.bin"), b"find me\0\nfind me again\n").unwrap();
+        let mut late = vec![b'x'; 600];
+        late.extend_from_slice(b"\nfind me\0\n");
+        std::fs::write(d.path().join("late.txt"), &late).unwrap();
+        assert_eq!(
+            hits(d.path(), "find me"),
+            [("late.txt".to_string(), 2, "find me\0".to_string())]
+        );
     }
 
-    /// The sharp interaction: `(?i)` followed by an *uppercase* literal under
-    /// `Smart`. `case_smart` sees the uppercase `A` and would set the matcher
-    /// default to sensitive, but the inline flag must still win and fold case.
-    /// All three fixture lines contain "alert"/"ALERT"/"Alert", so a correct
-    /// result is 3; if smart-case sensitivity wrongly overrode the flag, only
-    /// the `"Mixed Alert text"` line would match and this would be 1.
-    #[test]
-    fn regex_inline_flag_overrides_smart_case_on_uppercase() {
-        assert_eq!(count("(?i)Alert", true, CaseMode::Smart), 3);
+    /// A file of one line, `var a=1;` over and over, of `len` bytes.
+    fn one_line(len: usize) -> String {
+        "var a=1;".repeat(len / 8)
     }
 
-    /// The same `(?i)` text on the *literal* path is escaped, so it matches the
-    /// literal characters `(?i)…` — which no line contains. Guards against the
-    /// literal path accidentally interpreting regex metacharacters.
+    /// A one-line file holds the query and is found at every size, and so
+    /// is a file named as minified. A one-line file is one matched line,
+    /// however many hits it holds: the 4 MB file holds half a million. One
+    /// longer than the line bound is named for its hits past the bound.
     #[test]
-    fn literal_path_escapes_inline_flag() {
-        assert_eq!(count("(?i)alert threshold", false, CaseMode::Sensitive), 0);
+    fn a_one_line_or_minified_file_is_searched() {
+        let d = tempfile::tempdir().unwrap();
+        let files = [
+            ("100k.js", one_line(100_000)),
+            ("600k.js", one_line(600_000)),
+            ("4m.js", one_line(4_000_000)),
+            ("x.min.js", "var a=1;\n".to_string()),
+        ];
+        for (name, text) in &files {
+            std::fs::write(d.path().join(name), text).unwrap();
+        }
+        for (pattern, is_regex) in [("var a=1", false), (r"var a=\d", true)] {
+            let walk = Walk::new(d.path(), WalkConfig::default());
+            let result = search(pattern, walk, is_regex, Case::Smart, None, false).unwrap();
+            let mut found: Vec<_> = result
+                .matches
+                .iter()
+                .map(|m| (m.path.file_name().unwrap().to_str().unwrap(), m.line))
+                .collect();
+            found.sort_unstable();
+            assert_eq!(
+                found,
+                [
+                    ("100k.js", 1),
+                    ("4m.js", 1),
+                    ("600k.js", 1),
+                    ("x.min.js", 1)
+                ],
+                "{pattern}"
+            );
+            assert_eq!(result.total_found, 4, "{pattern}");
+            let named: Vec<_> = result
+                .past_line_bound
+                .iter()
+                .map(|p| p.file_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(named, ["4m.js", "600k.js"], "{pattern}");
+        }
+    }
+
+    /// A search reads a line up to `MAX_LINE_LEN`. A file whose only hit
+    /// lies past that bound on a line has no match, so the result names it
+    /// as holding the query; a file that holds no hit anywhere is not named.
+    #[test]
+    fn a_hit_past_the_line_bound_names_its_file() {
+        use tilth_core::program::source::MAX_LINE_LEN;
+        let d = tempfile::tempdir().unwrap();
+        let past = d.path().join("past.js");
+        let pad = "x".repeat(4 * MAX_LINE_LEN);
+        std::fs::write(&past, format!("first line\n{pad}needle_past;\n")).unwrap();
+        std::fs::write(d.path().join("none.js"), &pad).unwrap();
+        for (pattern, is_regex) in [("needle_past", false), (r"needle_p\w+;", true)] {
+            let walk = Walk::new(d.path(), WalkConfig::default());
+            let result = search(pattern, walk, is_regex, Case::Smart, None, false).unwrap();
+            assert!(result.matches.is_empty(), "{pattern}");
+            assert_eq!(
+                result.past_line_bound,
+                std::slice::from_ref(&past),
+                "{pattern}"
+            );
+        }
+    }
+
+    /// The matched lines and the files named for a hit past the line bound,
+    /// by file name, after a search of `dir` for `pattern`.
+    fn lines_and_named(
+        dir: &Path,
+        pattern: &str,
+        is_regex: bool,
+    ) -> (Vec<(String, u32)>, Vec<String>) {
+        let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_string();
+        let result = search(
+            pattern,
+            Walk::new(dir, WalkConfig::default()),
+            is_regex,
+            Case::Smart,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut lines: Vec<_> = result
+            .matches
+            .iter()
+            .map(|m| (name(&m.path), m.line))
+            .collect();
+        lines.sort();
+        let named = result.past_line_bound.iter().map(|p| name(p)).collect();
+        (lines, named)
+    }
+
+    /// A regex hit that spans a line break is no hit on any line, so a long
+    /// line before or after it does not get the file named.
+    #[test]
+    fn a_regex_hit_across_a_line_break_is_not_past_the_bound() {
+        let d = tempfile::tempdir().unwrap();
+        let pad = "x".repeat(700_000);
+        std::fs::write(d.path().join("f.js"), format!("foo\nbar\n{pad}\n")).unwrap();
+        std::fs::write(d.path().join("g.js"), format!("{pad}foo\nbar\n")).unwrap();
+        assert_eq!(
+            lines_and_named(d.path(), r"foo\s+bar", true),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    /// A file is named when a hit on one of its lines ends past the line
+    /// bound, whether or not it has matches before the bound; a hit that
+    /// ends before the bound of a line that starts deep in the file is a
+    /// match and no more.
+    #[test]
+    fn a_file_is_named_when_a_hit_ends_past_the_line_bound() {
+        use tilth_core::program::source::MAX_LINE_LEN;
+        let d = tempfile::tempdir().unwrap();
+        let pad = |len: usize| "y".repeat(len);
+        let files = [
+            (
+                "both.js",
+                format!("short needle_q\n{}needle_q\n", pad(3 * MAX_LINE_LEN)),
+            ),
+            (
+                "before.js",
+                format!(
+                    "{}{}needle_q{}\n",
+                    "short\n".repeat(1000),
+                    pad(MAX_LINE_LEN - 20),
+                    pad(MAX_LINE_LEN)
+                ),
+            ),
+            (
+                "crossing.js",
+                format!("{}needle_q{}", pad(MAX_LINE_LEN - 4), pad(10)),
+            ),
+        ];
+        for (name, text) in &files {
+            std::fs::write(d.path().join(name), text).unwrap();
+        }
+        let both_lines = vec![("before.js".to_string(), 1001), ("both.js".to_string(), 1)];
+        let named = vec!["both.js".to_string(), "crossing.js".to_string()];
+        for (pattern, is_regex) in [("needle_q", false), (r"needle_\w", true)] {
+            assert_eq!(
+                lines_and_named(d.path(), pattern, is_regex),
+                (both_lines.clone(), named.clone()),
+                "{pattern}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::*;
+    use tilth_core::WalkConfig;
+
+    /// The first `cap` lines of `text` a search lists.
+    fn lines(text: &str, pattern: &str, is_regex: bool, case: Case, cap: usize) -> Vec<u32> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.log"), text).unwrap();
+        let walk = Walk::new(dir.path(), WalkConfig::default());
+        let found = search_capped(pattern, walk, is_regex, case, None, cap, cap).unwrap();
+        found.matches.iter().map(|hit| hit.line).collect()
+    }
+
+    #[test]
+    fn a_query_without_an_upper_case_letter_matches_any_case() {
+        const TEXT: &str = "Alert Fired\nalert fired\nALERT FIRED\nalert Fired\n";
+        let any = [2, 1, 3, 4];
+        for (pattern, is_regex, case, want) in [
+            ("alert fired", false, Case::Smart, &any[..]),
+            ("Alert Fired", false, Case::Smart, &[1]),
+            ("Alert Fired", false, Case::Ignored, &[1, 2, 3, 4]),
+            ("alert fired", false, Case::Exact, &[2]),
+            // An escape is no upper-case letter, and neither is a class.
+            (r"alert\Sfired|alert\Wfired", true, Case::Smart, &any),
+            (r"\bale[[:alpha:]]t\b", true, Case::Smart, &[2, 4, 1, 3]),
+            (r"alert fired$", true, Case::Smart, &any),
+            (r"\bA\w+", true, Case::Smart, &[1, 3]),
+            (r"alert\x20\x46", true, Case::Smart, &[4]),
+            // The pattern's own flag wins.
+            ("(?i)Alert", true, Case::Smart, &[1, 2, 3, 4]),
+            ("(?i)alert", true, Case::Exact, &[1, 2, 3, 4]),
+            ("(?-i)alert", true, Case::Smart, &[2, 4]),
+            ("(?-i)alert", true, Case::Ignored, &[2, 4]),
+        ] {
+            assert_eq!(
+                lines(TEXT, pattern, is_regex, case, 9),
+                want,
+                "{pattern} {case:?}"
+            );
+        }
+    }
+
+    /// The first three of six lines are listed, and those in the query's own
+    /// case are among them wherever they stand.
+    #[test]
+    fn lines_in_the_query_s_own_case_come_first() {
+        let text = "Needle\nNEEDLE\npub fn Needle\nNeedle\n// a needle\nneedle\n";
+        assert_eq!(lines(text, "needle", false, Case::Smart, 3), [6, 5, 3]);
+        assert_eq!(lines(text, "needle|zzz", true, Case::Smart, 2), [6, 5]);
     }
 }

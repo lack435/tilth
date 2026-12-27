@@ -1,1413 +1,207 @@
-pub mod imports;
+//! One file, lines of it, or several files, each read once and printed to a
+//! budget.
+//!
+//! [`answer`] does every read, by what the request asks for: `file` a file
+//! whole or as its outline, `views` its signatures or its stripped text, and
+//! `sections` lines of it. [`print`] writes what they found.
+
+mod answer;
+mod ends;
+mod file;
+mod fit;
+mod headings;
+mod open;
 pub mod outline;
+mod print;
+mod related;
+mod sections;
+mod size;
+mod stream;
+#[cfg(test)]
+pub(crate) mod tests;
+mod views;
 
-use std::fmt::Write;
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use memmap2::Mmap;
+use crate::error::Error;
+pub(crate) use answer::{Answer, Related};
+use answer::{Batch, Body, FileAnswer};
+use file::answer_file;
+use related::related_units;
+use sections::{answer_ranges, answer_section};
+pub(crate) use sections::{is_heading, is_line_range};
+use tilth_core::program::cache::OutlineCache;
 
-use crate::cache::OutlineCache;
-use crate::error::TilthError;
-use crate::format;
-use crate::lang::detect_file_type;
-use crate::lang::outline::{heading_level, heading_text, parse_markdown};
-use crate::types::{estimate_tokens, FileType, ViewMode};
-
-pub(crate) const TOKEN_THRESHOLD: u64 = 6_000;
-/// Minimum compression ratio required to prefer the outline over full content.
-/// If `outline_tokens >= full_tokens * OUTLINE_MIN_COMPRESSION / 100`, the
-/// outline saves too few tokens to be worth the information loss, so the full
-/// file is returned instead. Integer arithmetic: 80 means 80%.
-const OUTLINE_MIN_COMPRESSION: u64 = 80;
-const FILE_SIZE_CAP: u64 = 500_000; // 500KB
-
-/// Max file size for `full=true` reads. Files above this threshold get a
-/// warning header + outline instead of raw content, preventing multi-megabyte
-/// responses that cause MCP client timeouts.
-/// Override with `TILTH_FULL_SIZE_CAP` env var (bytes). Default: 2MB.
-fn full_read_size_cap() -> u64 {
-    std::env::var("TILTH_FULL_SIZE_CAP")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(2_000_000)
+/// One read, as both doors ask it.
+pub(crate) enum Request {
+    /// One file, shown as `show` says.
+    One {
+        path: PathBuf,
+        show: Show,
+        /// Tokens the response may take; `None` prints it whole.
+        budget: Option<u64>,
+    },
+    /// Up to 20 files in one `view`, which share `budget` fairly.
+    Batch {
+        paths: Vec<PathBuf>,
+        view: View,
+        budget: Option<u64>,
+        /// When to stop reading further files, read from the clock by the door.
+        deadline: Option<Instant>,
+    },
 }
 
-/// Main entry point for read mode. Routes through the decision tree.
-pub fn read_file(
+/// What a read of one file shows.
+pub(crate) enum Show {
+    /// The whole file, and the "Related:" hint where it fits under what the
+    /// view shows.
+    View { view: View, related: Related },
+    /// One line range or heading, whatever its size: its first lines that
+    /// fit the budget.
+    /// `anchors` prefixes each line with its hash anchor, for `tilth_write`.
+    Section { range: String, anchors: bool },
+    /// Line ranges or headings, sharing the budget in the order given.
+    Sections { ranges: Vec<String>, anchors: bool },
+}
+
+/// How a read shows a whole file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    /// The whole file when it is small or fits, else its outline. `anchors`
+    /// prefixes each line of the whole file with its hash anchor.
+    Auto { anchors: bool },
+    /// The whole file when it is at most `cap` bytes, else its outline under
+    /// a banner.
+    Full { cap: u64, anchors: bool },
+    /// A code file's declaration lines, with hash anchors.
+    Signature,
+    /// A code file without plain comments, debug logs and extra blank lines.
+    Stripped,
+}
+
+/// The text that answers `request`, cut to its budget: [`answer`], then
+/// [`print`].
+pub(crate) fn read(request: &Request, cache: &OutlineCache) -> Result<String, Error> {
+    answer(request, cache).map(|answer| print(&answer))
+}
+
+/// Answer `request`. Every read of the disk happens here; none happens in
+/// [`print`].
+pub(crate) fn answer<'r>(request: &'r Request, cache: &OutlineCache) -> Result<Answer<'r>, Error> {
+    match request {
+        Request::One { path, show, budget } => answer_one(path, show, *budget, cache),
+        Request::Batch {
+            paths,
+            view,
+            budget,
+            deadline,
+        } => Ok(Answer::Batch {
+            batch: answer_batch(paths, *view, *budget, *deadline, cache),
+            budget: *budget,
+        }),
+    }
+}
+
+/// The text of `answer`, cut to its budget.
+pub(crate) fn print(answer: &Answer) -> String {
+    match answer {
+        Answer::One {
+            file,
+            units,
+            related,
+            budget,
+        } => print::one(file, units, related, *budget),
+        Answer::Batch { batch, budget } => print::batch(batch, *budget),
+    }
+}
+
+/// Read one file once, into what `show` needs to print in `budget`.
+fn answer_one<'r>(
     path: &Path,
-    section: Option<&str>,
-    full: bool,
+    show: &'r Show,
+    budget: Option<u64>,
     cache: &OutlineCache,
-    edit_mode: bool,
-) -> Result<String, TilthError> {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(TilthError::NotFound {
-                path: path.to_path_buf(),
-                suggestion: suggest_similar(path),
-            });
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(TilthError::PermissionDenied {
-                path: path.to_path_buf(),
-            });
-        }
-        Err(e) => {
-            return Err(TilthError::IoError {
-                path: path.to_path_buf(),
-                source: e,
-            });
-        }
+) -> Result<Answer<'r>, Error> {
+    let lines = |file| Answer::One {
+        file,
+        units: Vec::new(),
+        related: &Related::Off,
+        budget,
     };
-
-    // Directory → list contents
-    if meta.is_dir() {
-        return list_directory(path);
-    }
-
-    let byte_len = meta.len();
-
-    // Empty check before mmap — mmap on 0-byte file may fail on some platforms
-    if byte_len == 0 {
-        return Ok(format::file_header(path, 0, 0, ViewMode::Empty));
-    }
-
-    // Section param → return those lines verbatim, any size
-    if let Some(range) = section {
-        return read_ranges(path, &[range], edit_mode);
-    }
-
-    // Binary detection
-    let file = fs::File::open(path).map_err(|e| TilthError::IoError {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| TilthError::IoError {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let buf = &mmap[..];
-
-    if crate::lang::detection::is_binary(buf) {
-        let mime = mime_from_ext(path);
-        return Ok(format::binary_header(path, byte_len, mime));
-    }
-
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-    // Generated
-    if crate::lang::detection::is_generated_by_name(name)
-        || crate::lang::detection::is_generated_by_content(buf)
-    {
-        let line_count = memchr::memchr_iter(b'\n', buf).count() as u32 + 1;
-        return Ok(format::file_header(
-            path,
-            byte_len,
-            line_count,
-            ViewMode::Generated,
-        ));
-    }
-
-    // Minified — filename convention or, for big files, newline-density heuristic.
-    if crate::lang::detection::is_minified_by_name(name)
-        || (byte_len >= crate::lang::detection::MINIFIED_CHECK_THRESHOLD
-            && crate::lang::detection::is_minified_by_content(buf))
-    {
-        let line_count = memchr::memchr_iter(b'\n', buf).count() as u32 + 1;
-        return Ok(format::file_header(
-            path,
-            byte_len,
-            line_count,
-            ViewMode::Minified,
-        ));
-    }
-
-    let tokens = estimate_tokens(byte_len);
-    let content = String::from_utf8_lossy(buf);
-    let line_count = memchr::memchr_iter(b'\n', buf).count() as u32 + 1;
-
-    // Guard: full=true on very large files. Return outline + warning instead of
-    // dumping megabytes that would blow up the MCP client's timeout/memory.
-    let cap = full_read_size_cap();
-    if full && byte_len > cap {
-        let file_type = detect_file_type(path);
-        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        #[allow(clippy::cast_precision_loss)] // cap and file sizes fit in f64 mantissa for display
-        let cap_mb = cap as f64 / 1_000_000.0;
-        #[allow(clippy::cast_precision_loss)]
-        let file_mb = byte_len as f64 / 1_000_000.0;
-
-        let outline = cache.get_or_compute(path, mtime, || {
-            outline::generate(path, file_type, &content, buf, true)
-        });
-
-        let header = format::file_header(path, byte_len, line_count, ViewMode::Outline);
-        return Ok(format!(
-            "{header}\n\n> **full=true skipped**: file is {file_mb:.1}MB (cap: {cap_mb:.1}MB). \
-             Use `section` to read specific ranges, or set TILTH_FULL_SIZE_CAP={byte_len} to override.\n\n{outline}"
-        ));
-    }
-
-    // Canonical full-content view — shared by the small-file gate and OGATE below.
-    //
-    // A leading BOM is deliberately NOT stripped here, in *either* branch, unlike in the
-    // outline funnel (#42).
-    //
-    // The edit-mode branch has no choice. It emits `hashlines(&content, 1)`, and
-    // `edit::apply_batch` verifies an anchor by hashing the line as `fs::read_to_string`
-    // yields it — BOM included. Stripping would hand the caller a hash for `name,age` while
-    // verification computes one for `\u{feff}name,age`, so every hash-mode edit touching
-    // line 1 of a BOM'd file would be rejected with a stale-anchor error: a cosmetic defect
-    // traded for a correctness one.
-    //
-    // The plain branch *could* strip — nothing downstream of it hashes, and stripping only
-    // it was a live option. It does not, so that the two branches say the same thing about
-    // the same file. A full view that renders one way for a read and another way for an
-    // edit-mode read is a worse defect than the glyph: it makes "what does this file start
-    // with?" depend on which mode you asked in, and agents diff these outputs against each
-    // other. Consistency was the explicit call here, not a consequence of the hash
-    // constraint, which is why it gets its own test rather than riding on the edit one.
-    //
-    // Section reads (`collect_blocks`) follow the same rule for the same reasons — they
-    // slice the raw mmap and hash the slice, so a line-1 section keeps the BOM and its
-    // edit-mode anchor agrees with verification. So the rule across the read surface is:
-    // rendered file content keeps the BOM (full view, section reads), the outline funnel
-    // strips it (a derived view, no hash), and synthesised text strips it (heading
-    // suggestions, the query in `resolve_range`). Search rendering strips too, since #51 —
-    // it carries no hash, and `types::match_text` has to strip anyway because the same string
-    // is what `search::rank` scores. The rule is therefore hash contract, not surface: a
-    // rendered line keeps the BOM exactly where an anchor is computed over it.
-    //
-    // Pinned by `hash_mode_edits_line_one_of_a_bom_file` and
-    // `hash_mode_section_read_of_line_one_of_a_bom_file` (the hash contract) and
-    // `both_full_view_modes_agree_about_a_bom` (the consistency call).
-    let full_view = || {
-        let header = format::file_header(path, byte_len, line_count, ViewMode::Full);
-        if edit_mode {
-            let numbered = format::hashlines(&content, 1);
-            format!("{header}\n\n{numbered}")
-        } else {
-            format!("{header}\n\n{content}")
-        }
-    };
-
-    // Full mode or small file → return full content (skip smart view)
-    if full || tokens <= TOKEN_THRESHOLD {
-        return Ok(full_view());
-    }
-
-    // Large file → smart view by file type
-    let file_type = detect_file_type(path);
-    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-
-    let capped = byte_len > FILE_SIZE_CAP;
-
-    let outline = cache.get_or_compute(path, mtime, || {
-        outline::generate(path, file_type, &content, buf, capped)
-    });
-
-    // OGATE: if the outline is not meaningfully smaller than the full file,
-    // return the full file — same token cost with less information is strictly
-    // worse and forces the caller to do a second read.
-    let outline_tokens = estimate_tokens(outline.len() as u64);
-    if outline_tokens >= tokens * OUTLINE_MIN_COMPRESSION / 100 {
-        return Ok(full_view());
-    }
-
-    let mode = match file_type {
-        FileType::StructuredData => ViewMode::Keys,
-        _ => ViewMode::Outline,
-    };
-    let header = format::file_header(path, byte_len, line_count, mode);
-    Ok(format!("{header}\n\n{outline}"))
-}
-
-/// Would this file produce an outline (rather than full content) in default read mode?
-/// Used by the MCP layer to decide whether to append related-file hints.
-pub fn would_outline(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && estimate_tokens(m.len()) > TOKEN_THRESHOLD)
-}
-
-/// Resolve a heading address to a line range in a markdown file.
-/// Returns `(start_line, end_line)` as 1-indexed inclusive range.
-/// Returns `None` if heading not found.
-///
-/// Walks the `tree-sitter-md` `section` tree: each ATX heading owns a
-/// `section` node spanning from the heading line through the line before
-/// the next same-or-higher-level heading (sub-headings nest as child
-/// sections and don't terminate the parent). Headings inside fenced /
-/// indented code blocks aren't emitted as `atx_heading` nodes, so the
-/// fence-state tracking the previous hand-rolled scanner needed is now
-/// the parser's responsibility.
-fn resolve_heading(buf: &[u8], heading: &str) -> Option<(usize, usize)> {
-    // Same strip as `read::outline::generate` applies before parsing, and it has to be: the
-    // outline is where an agent gets the heading anchors it then passes back here. While
-    // only the outline stripped, a doubled-BOM markdown file outlined its headings and then
-    // had every one of them rejected as "heading not found". A BOM carries no newline, so
-    // the line numbers this returns are unaffected.
-    let buf = crate::lang::outline::strip_bom_bytes(buf);
-    // The query can carry a BOM too, when it was lifted from a BOM'd file. `resolve_range`
-    // already strips it before the `#` gate, but strip here as well so a direct caller —
-    // the tests, and any future one — is not silently told the heading is absent because the
-    // BOM made `query_level` count zero `#`s.
-    let heading = crate::lang::outline::strip_bom(heading);
-    let heading_trimmed = heading.trim_end();
-    let query_level = heading_trimmed.chars().take_while(|&c| c == '#').count();
-    if query_level == 0 || query_level > 6 {
-        return None;
-    }
-    // Normalise the query the same way `heading_text` normalises an
-    // `atx_heading` node — strip leading `#`s, surrounding whitespace,
-    // and any ATX-close `#`s — so `## Foo`, `## Foo ##`, and `##  Foo`
-    // all match the same node.
-    let query_text = heading_trimmed[query_level..]
-        .trim()
-        .trim_end_matches('#')
-        .trim();
-    if query_text.is_empty() {
-        return None;
-    }
-
-    let content = std::str::from_utf8(buf).ok()?;
-    let tree = parse_markdown(content)?;
-    let lines: Vec<&str> = content.lines().collect();
-
-    #[allow(clippy::cast_possible_truncation)]
-    let level = query_level as u8;
-    find_section(tree.root_node(), &lines, level, query_text)
-}
-
-/// Recursive section-tree walk for `resolve_heading`. Returns the first
-/// section whose `atx_heading` matches `(level, text)`.
-fn find_section(
-    node: tree_sitter::Node,
-    lines: &[&str],
-    target_level: u8,
-    target_text: &str,
-) -> Option<(usize, usize)> {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "section" => {
-                if let Some(hit) = match_section(child, lines, target_level, target_text) {
-                    return Some(hit);
-                }
-                if let Some(hit) = find_section(child, lines, target_level, target_text) {
-                    return Some(hit);
-                }
+    match show {
+        Show::View { view, related } => {
+            let mut file = answer_view(path, *view, cache)?;
+            let over = |budget| !print::fits(&file, budget);
+            if file.is_small(*view) && budget.is_some_and(over) {
+                file.add_outline(cache);
             }
-            // The parser owns these — no headings hide inside.
-            "fenced_code_block" | "indented_code_block" | "html_block" => {}
-            _ => {
-                if let Some(hit) = find_section(child, lines, target_level, target_text) {
-                    return Some(hit);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn match_section(
-    section: tree_sitter::Node,
-    lines: &[&str],
-    target_level: u8,
-    target_text: &str,
-) -> Option<(usize, usize)> {
-    let mut cursor = section.walk();
-    let heading = section
-        .children(&mut cursor)
-        .find(|c| c.kind() == "atx_heading")?;
-    if heading_level(heading) != Some(target_level) {
-        return None;
-    }
-    if heading_text(heading, lines) != target_text {
-        return None;
-    }
-    let start_line = heading.start_position().row + 1;
-    let end_line = section_end_line(section);
-    Some((start_line, end_line))
-}
-
-/// 1-indexed inclusive last line of a tree-sitter `section` node.
-/// `end_position` is exclusive; col 0 means we landed on the next line's
-/// row, so the section's last line is `end.row` itself.
-fn section_end_line(section: tree_sitter::Node) -> usize {
-    let end = section.end_position();
-    if end.column == 0 {
-        end.row
-    } else {
-        end.row + 1
-    }
-}
-
-/// Return up to `top_n` markdown headings ranked by edit distance to `query`.
-///
-/// Used when a heading lookup misses — agents typo'd anchors, or the heading
-/// renamed since they last read. Returning the closest matches lets them
-/// retry with the right anchor without re-reading the whole file.
-///
-/// Walks `atx_heading` nodes from `tree-sitter-md`, which by construction
-/// covers `CommonMark` §4.6 (1–6 `#`s followed by space/EOL) and excludes
-/// headings inside fenced or indented code blocks. `Setext` headings
-/// (`Title\n===`) are silently ignored — see `stream_defs_markdown` for
-/// the same trade-off; the block grammar puts them at document scope so
-/// span computation doesn't apply.
-///
-/// Caveat on ranking: Levenshtein favours candidates of similar length to
-/// the query, so very short queries against long headings can rank tighter
-/// matches first; this is acceptable for a hint and aligned with the rest
-/// of the project's `edit_distance` use.
-fn suggest_headings(buf: &[u8], query: &str, top_n: usize) -> Vec<String> {
-    // These suggestions are rendered verbatim as "Closest matches", and an agent pastes one
-    // straight back as `section`. Unstripped, a BOM'd file suggested `\u{feff}# Title` — and
-    // `resolve_range` gates on `range.starts_with('#')`, which the BOM defeats, so the retry
-    // did not even reach the heading resolver: tilth answered its own suggestion with
-    // "expected format: start-end or heading". A hint is a string tilth synthesised, not the
-    // file's bytes, so unlike the full view there is nothing here to preserve.
-    let buf = crate::lang::outline::strip_bom_bytes(buf);
-    let q_text = query.trim_end().trim_start_matches('#').trim();
-    if q_text.is_empty() {
-        return Vec::new();
-    }
-    let q_lower = q_text.to_ascii_lowercase();
-
-    let Ok(content) = std::str::from_utf8(buf) else {
-        return Vec::new();
-    };
-    let Some(tree) = parse_markdown(content) else {
-        return Vec::new();
-    };
-    let lines: Vec<&str> = content.lines().collect();
-
-    let mut scored: Vec<(usize, String)> = Vec::new();
-    collect_atx_headings(tree.root_node(), &lines, &q_lower, &mut scored);
-    scored.sort_by_key(|(d, _)| *d);
-    scored.into_iter().take(top_n).map(|(_, h)| h).collect()
-}
-
-/// Recursively collect `atx_heading` nodes scored by edit distance to
-/// `q_lower`. Code blocks are skipped — the grammar already guarantees
-/// no `atx_heading` nests inside them, but we elide the recursion to
-/// avoid walking large fenced bodies.
-fn collect_atx_headings(
-    node: tree_sitter::Node,
-    lines: &[&str],
-    q_lower: &str,
-    out: &mut Vec<(usize, String)>,
-) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "atx_heading" => {
-                let h_text = heading_text(child, lines);
-                // Strip kramdown attr blocks before scoring (e.g. `## Foo {#id}`).
-                let h_clean = h_text.split('{').next().unwrap_or(&h_text).trim();
-                if h_clean.is_empty() {
-                    continue;
-                }
-                let dist = edit_distance(q_lower, &h_clean.to_ascii_lowercase());
-                let row = child.start_position().row;
-                let line_text = lines.get(row).copied().unwrap_or("").trim_end().to_string();
-                out.push((dist, line_text));
-            }
-            "fenced_code_block" | "indented_code_block" | "html_block" => {}
-            _ => collect_atx_headings(child, lines, q_lower, out),
-        }
-    }
-}
-
-/// Resolve a single range string (line range like "45-89" or heading like
-/// "## Architecture") to a 1-indexed inclusive `(start, end)` pair.
-fn resolve_range(buf: &[u8], range: &str) -> Result<(usize, usize), TilthError> {
-    // The BOM comes off the *query* here, at the consumer, and this is the load-bearing
-    // half of #42's heading fix. Fixing only the producers — `suggest_headings`, the
-    // outline — leaves this gate rejecting any heading string that carries one, and a BOM'd
-    // heading reaches an agent from more than one place: `search::symbol`'s markdown
-    // definition matcher renders line 1 verbatim too. Whatever the source, `starts_with('#')`
-    // failed and the caller was told `expected format: "start-end" ... or heading` for a
-    // string that *is* a heading — a format error for a routing failure.
-    //
-    // Stripped before the gate rather than inside `resolve_heading` alone, because the gate
-    // decides which of the two error messages the caller gets. `resolve_heading` strips the
-    // query again for callers that reach it directly.
-    let range = crate::lang::outline::strip_bom(range);
-    if range.starts_with('#') {
-        resolve_heading(buf, range).ok_or_else(|| {
-            let suggestions = suggest_headings(buf, range, 5);
-            let reason = if suggestions.is_empty() {
-                "heading not found in file".to_string()
+            let room = |budget| print::takes_hint(&file, budget);
+            let units = if *related != Related::Off && budget.is_none_or(room) {
+                related_units(path, cache)
             } else {
-                format!(
-                    "heading not found in file. Closest matches:\n  {}",
-                    suggestions.join("\n  ")
-                )
+                Vec::new()
             };
-            TilthError::InvalidQuery {
-                query: range.to_string(),
-                reason,
-            }
-        })
-    } else {
-        parse_range(range).ok_or_else(|| TilthError::InvalidQuery {
-            query: range.to_string(),
-            reason: "expected format: \"start-end\" (e.g. \"45-89\") or heading (e.g. \"## Architecture\")".into(),
-        })
-    }
-}
-
-/// One resolved range, ready to format.
-struct Block {
-    start: usize, // 1-indexed inclusive
-    end: usize,   // 1-indexed inclusive (clamped to file length)
-    text: String,
-}
-
-/// Read one or more line ranges from a file. Each range is "start-end"
-/// (e.g. "45-89") or a heading anchor (e.g. "## Architecture") for
-/// markdown files. Mmaps the file once and emits a single `[section]`
-/// header followed by the formatted blocks; when more than one range is
-/// requested, each block is preceded by a `─── lines X-Y ───` delimiter.
-///
-/// Ranges are emitted in the order supplied — overlapping or out-of-order
-/// ranges are honored verbatim, not coalesced or sorted. Any invalid
-/// range fails the whole call.
-pub fn read_ranges(path: &Path, ranges: &[&str], edit_mode: bool) -> Result<String, TilthError> {
-    let (blocks, total_bytes, total_lines) = collect_blocks(path, ranges, edit_mode)?;
-    let header = format::file_header(path, total_bytes, total_lines, ViewMode::Section);
-
-    if blocks.len() == 1 {
-        let b = &blocks[0];
-        return Ok(format!("{header}\n\n{}", b.text));
-    }
-
-    let mut out = String::with_capacity(header.len() + total_bytes as usize + blocks.len() * 32);
-    out.push_str(&header);
-    for b in &blocks {
-        let _ = write!(out, "\n\n─── lines {}-{} ───\n", b.start, b.end);
-        out.push_str(&b.text);
-    }
-    Ok(out)
-}
-
-/// Like [`read_ranges`], but with a strict shared token budget across all
-/// sections.
-///
-/// Blocks are emitted in user order. Once the remaining budget cannot hold a
-/// later block, that block is replaced with an omission marker while the marker
-/// itself still fits. If the first block alone exceeds the budget, the standard
-/// truncator cuts that first block and all later blocks are omitted.
-pub fn read_ranges_with_budget(
-    path: &Path,
-    ranges: &[&str],
-    edit_mode: bool,
-    budget: u64,
-) -> Result<String, TilthError> {
-    let (blocks, total_bytes, total_lines) = collect_blocks(path, ranges, edit_mode)?;
-    let header = format::file_header(path, total_bytes, total_lines, ViewMode::Section);
-
-    if blocks.len() == 1 {
-        let single = format!("{header}\n\n{}", blocks[0].text);
-        return Ok(crate::budget::apply(&single, budget));
-    }
-
-    let mut out = String::with_capacity(header.len() + total_bytes as usize + blocks.len() * 32);
-    out.push_str(&header);
-    let mut remaining = budget.saturating_sub(estimate_tokens(header.len() as u64));
-
-    for (i, b) in blocks.iter().enumerate() {
-        let chunk = format!("\n\n─── lines {}-{} ───\n{}", b.start, b.end, b.text);
-        let tokens = estimate_tokens(chunk.len() as u64);
-        if tokens <= remaining {
-            out.push_str(&chunk);
-            remaining -= tokens;
-            continue;
+            Ok(Answer::One {
+                file,
+                units,
+                related,
+                budget,
+            })
         }
-        if i == 0 {
-            let single = format!("{header}{chunk}");
-            return Ok(crate::budget::apply(&single, budget));
+        Show::Section { range, anchors } => answer_section(path, range, *anchors).map(lines),
+        Show::Sections { ranges, anchors } => {
+            let ranges: Vec<&str> = ranges.iter().map(String::as_str).collect();
+            answer_ranges(path, &ranges, *anchors).map(lines)
         }
-        let marker = format!(
-            "\n\n─── lines {}-{} ───\n... section omitted (budget exhausted) ...",
-            b.start, b.end
-        );
-        let marker_tokens = estimate_tokens(marker.len() as u64);
-        if marker_tokens > remaining {
+    }
+}
+
+/// Read each file of a batch once, until `deadline`, into what it needs to
+/// print in any share of `budget`.
+fn answer_batch(
+    paths: &[PathBuf],
+    view: View,
+    budget: Option<u64>,
+    deadline: Option<Instant>,
+    cache: &OutlineCache,
+) -> Batch {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        // The deadline is checked between files, so a single massive file can
+        // still exceed it. The per-request timeout (mcp::calls) catches
+        // that case.
+        if deadline.is_some_and(|end| Instant::now() > end) {
             break;
         }
-        out.push_str(&marker);
-        remaining -= marker_tokens;
+        files.push(answer_view(path, view, cache).map_err(|e| (path.clone(), e)));
     }
-    Ok(out)
-}
-
-fn collect_blocks(
-    path: &Path,
-    ranges: &[&str],
-    edit_mode: bool,
-) -> Result<(Vec<Block>, u64, u32), TilthError> {
-    if ranges.is_empty() {
-        return Err(TilthError::InvalidQuery {
-            query: String::new(),
-            reason: "at least one range is required".into(),
-        });
-    }
-
-    let file = fs::File::open(path).map_err(|e| TilthError::IoError {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| TilthError::IoError {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let buf = &mmap[..];
-
-    let mut line_offsets: Vec<usize> = vec![0];
-    for pos in memchr::memchr_iter(b'\n', buf) {
-        line_offsets.push(pos + 1);
-    }
-    let total = line_offsets.len();
-
-    let mut blocks: Vec<Block> = Vec::with_capacity(ranges.len());
-    let mut total_bytes: u64 = 0;
-    let mut total_lines: u32 = 0;
-
-    for range in ranges {
-        let (start, end) = resolve_range(buf, range)?;
-        let s = start.saturating_sub(1).min(total);
-        let e = end.min(total);
-        if s >= e {
-            return Err(TilthError::InvalidQuery {
-                query: (*range).to_string(),
-                reason: format!("range out of bounds (file has {total} lines)"),
-            });
-        }
-        let start_byte = line_offsets[s];
-        let end_byte = if e < line_offsets.len() {
-            line_offsets[e]
-        } else {
-            buf.len()
-        };
-        let selected = String::from_utf8_lossy(&buf[start_byte..end_byte]);
-        total_bytes += selected.len() as u64;
-        total_lines += (e - s) as u32;
-        let formatted = if edit_mode {
-            format::hashlines(&selected, start as u32)
-        } else {
-            format::number_lines(&selected, start as u32)
-        };
-        blocks.push(Block {
-            start,
-            end: e,
-            text: formatted,
-        });
-    }
-
-    Ok((blocks, total_bytes, total_lines))
-}
-
-/// Parse "45-89" into (45, 89). 1-indexed.
-fn parse_range(s: &str) -> Option<(usize, usize)> {
-    let (a, b) = s.split_once('-')?;
-    let start: usize = a.trim().parse().ok()?;
-    let end: usize = b.trim().parse().ok()?;
-    if start == 0 || end < start {
-        return None;
-    }
-    Some((start, end))
-}
-
-/// List directory contents — treat as glob on dir/*.
-fn list_directory(path: &Path) -> Result<String, TilthError> {
-    let mut entries: Vec<String> = Vec::new();
-    let read_dir = fs::read_dir(path).map_err(|e| TilthError::IoError {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-
-    let mut items: Vec<_> = read_dir.filter_map(std::result::Result::ok).collect();
-    items.sort_by_key(std::fs::DirEntry::file_name);
-
-    for entry in &items {
-        let ft = entry.file_type().ok();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let meta = entry.metadata().ok();
-
-        let suffix = match ft {
-            Some(t) if t.is_dir() => "/".to_string(),
-            Some(t) if t.is_symlink() => " →".to_string(),
-            _ => match meta {
-                Some(m) => {
-                    let tokens = estimate_tokens(m.len());
-                    format!("  ({tokens} tokens)")
-                }
-                None => String::new(),
-            },
-        };
-        entries.push(format!("  {name}{suffix}"));
-    }
-
-    let header = format!("# {} ({} items)", path.display(), items.len());
-    Ok(format!("{header}\n\n{}", entries.join("\n")))
-}
-
-/// Public entry point for did-you-mean on path-like fallthrough queries.
-/// Resolves the query relative to scope and checks the parent directory.
-pub fn suggest_similar_file(scope: &Path, query: &str) -> Option<String> {
-    let resolved = scope.join(query);
-    suggest_similar(&resolved)
-}
-
-/// Suggest a similar file name from the parent directory (edit distance).
-fn suggest_similar(path: &Path) -> Option<String> {
-    let parent = path.parent()?;
-    let name = path.file_name()?.to_str()?;
-    let entries = fs::read_dir(parent).ok()?;
-
-    let mut best: Option<(usize, String)> = None;
-    for entry in entries.flatten() {
-        let candidate = entry.file_name();
-        let candidate = candidate.to_string_lossy();
-        let dist = edit_distance(name, &candidate);
-        if dist <= 3 {
-            match &best {
-                Some((d, _)) if dist < *d => best = Some((dist, candidate.into_owned())),
-                None => best = Some((dist, candidate.into_owned())),
-                _ => {}
-            }
+    let unread = paths[files.len()..].to_vec();
+    let mut batch = Batch { files, unread };
+    let over = |budget| !print::batch_fits(&batch, budget);
+    let small = |file: &FileAnswer| file.is_small(view);
+    if batch.files.iter().flatten().any(small) && budget.is_some_and(over) {
+        for file in batch.files.iter_mut().flatten() {
+            file.add_outline(cache);
         }
     }
-    best.map(|(_, name)| name)
+    batch
 }
 
-/// Levenshtein distance over Unicode scalar values.
-///
-/// Wraps `strsim::levenshtein`, which iterates `.chars()` so a single CJK
-/// or emoji glyph counts as one edit unit (not 3-4 bytes). Used by both
-/// filename suggestion (`suggest_similar`) and heading suggestion
-/// (`suggest_headings`).
-fn edit_distance(a: &str, b: &str) -> usize {
-    strsim::levenshtein(a, b)
-}
-
-/// Guess MIME type from extension for binary file headers.
-fn mime_from_ext(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("svg") => "image/svg+xml",
-        Some("webp") => "image/webp",
-        Some("ico") => "image/x-icon",
-        Some("pdf") => "application/pdf",
-        Some("zip") => "application/zip",
-        Some("gz" | "tgz") => "application/gzip",
-        Some("tar") => "application/x-tar",
-        Some("wasm") => "application/wasm",
-        Some("woff" | "woff2") => "font/woff2",
-        Some("ttf" | "otf") => "font/ttf",
-        Some("mp3") => "audio/mpeg",
-        Some("mp4") => "video/mp4",
-        _ => "application/octet-stream",
+/// Read `path` once, into what `view` prints.
+fn answer_view(path: &Path, view: View, cache: &OutlineCache) -> Result<FileAnswer, Error> {
+    match view {
+        View::Auto { anchors } => answer_file(path, None, anchors, cache),
+        View::Full { cap, anchors } => answer_file(path, Some(cap), anchors, cache),
+        View::Signature => views::signature(path, cache),
+        View::Stripped => views::stripped(path, cache),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn heading_found() {
-        let input = b"# Title\nSome content\n## Section\nSection content\n";
-        let result = resolve_heading(input, "## Section");
-
-        assert_eq!(result, Some((3, 4)));
-    }
-
-    #[test]
-    fn heading_not_found() {
-        let input = b"# Title\nContent\n";
-        let result = resolve_heading(input, "## Missing");
-
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn heading_in_code_block() {
-        let input = b"# Real\n```\n## Fake\n```\n";
-        let result = resolve_heading(input, "## Fake");
-
-        // Heading inside code block should be skipped
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn duplicate_headings() {
-        let input = b"## First\ntext\n## First\ntext\n";
-        let result = resolve_heading(input, "## First");
-
-        // Should return the first occurrence
-        assert_eq!(result, Some((1, 2)));
-    }
-
-    #[test]
-    fn last_heading_to_eof() {
-        let input = b"# Start\ntext\n## End\nfinal line\n";
-        let result = resolve_heading(input, "## End");
-
-        // Last heading should extend to total_lines (4)
-        assert_eq!(result, Some((3, 4)));
-    }
-
-    #[test]
-    fn nested_sections() {
-        let input = b"## A\ncontent\n### B\nmore\n## C\ntext\n";
-        let result = resolve_heading(input, "## A");
-
-        // ## A should include ### B, ending when ## C starts (line 5)
-        // So range is [1, 4]
-        assert_eq!(result, Some((1, 4)));
-    }
-
-    #[test]
-    fn no_hashes() {
-        let input = b"# Heading\ntext\n";
-
-        // Empty string
-        assert_eq!(resolve_heading(input, ""), None);
-
-        // String without hashes
-        assert_eq!(resolve_heading(input, "hello"), None);
-    }
-
-    #[test]
-    fn full_true_size_cap_returns_outline() {
-        use std::io::Write;
-
-        // Create a temp file larger than our small cap (100 bytes)
-        let path = std::env::temp_dir().join("tilth_test_large.rs");
-        let mut f = std::fs::File::create(&path).unwrap();
-        // Write enough to exceed the cap — 200 bytes of Rust code
-        for i in 0..20 {
-            writeln!(f, "pub fn func_{i}() {{ println!(\"hello\"); }}").unwrap();
-        }
-        drop(f);
-
-        // Set a tiny cap so the guard triggers
-        std::env::set_var("TILTH_FULL_SIZE_CAP", "100");
-
-        let cache = OutlineCache::new();
-        let result = read_file(&path, None, true, &cache, false).unwrap();
-
-        // Should contain the warning, not the full file content
-        assert!(
-            result.contains("full=true skipped"),
-            "expected size cap warning, got: {result}"
-        );
-        assert!(
-            result.contains("func_0"),
-            "expected outline content in output"
-        );
-
-        std::env::remove_var("TILTH_FULL_SIZE_CAP");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// The two full-view branches must render a BOM'd file the same way.
-    ///
-    /// Edit mode has no choice — stripping there desynchronises the anchors it hands out
-    /// from `edit::apply_edits`' verification. The plain branch could strip freely, since
-    /// nothing downstream of it hashes, and stripping only it was a live option (#42 offered
-    /// it). It is refused so that "what does this file start with?" does not depend on which
-    /// mode you asked in: agents diff these two outputs against each other, and a full view
-    /// that disagrees with itself is worse than the glyph it would have removed.
-    ///
-    /// Two assertions with different jobs. The `assert_eq!` catches a *one-way* drift — one
-    /// branch stripped and the other not — which is the regression that actually matters,
-    /// and it would hold whichever way a future both-branch reversal went. The final
-    /// `assert!(edit.contains(BOM))` additionally pins today's *keep* decision, so it is not
-    /// reversal-tolerant by design: flipping both branches to strip must edit this test,
-    /// which is the point — a reversal should be a deliberate change to the recorded call,
-    /// not something that slips through green. Without it, "neither has a BOM" would satisfy
-    /// the `assert_eq!` and the test would pass having proved nothing.
-    #[test]
-    fn both_full_view_modes_agree_about_a_bom() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data.csv");
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(b"name,age\nalice,30\n");
-        std::fs::write(&path, &bytes).unwrap();
-
-        let cache = OutlineCache::new();
-        let plain = read_file(&path, None, false, &cache, false).unwrap();
-        let edit = read_file(&path, None, false, &cache, true).unwrap();
-
-        // Small file, so both take the full-content path rather than an outline.
-        assert!(
-            plain.contains("[full]") && edit.contains("[full]"),
-            "fixture must exercise the full view, got:\n{plain}\n---\n{edit}"
-        );
-        assert_eq!(
-            plain.contains('\u{feff}'),
-            edit.contains('\u{feff}'),
-            "the two full-view modes disagree about the BOM:\nplain:\n{plain}\nedit:\n{edit}"
-        );
-        assert!(
-            edit.contains('\u{feff}'),
-            "the full view keeps the BOM in both modes; if that is reversed, reverse it in \
-             both and update this test deliberately:\n{edit}"
-        );
-    }
-
-    /// A heading tilth suggests must be one tilth accepts, on a BOM'd file.
-    ///
-    /// `suggest_headings` rendered line 1 verbatim, so a BOM'd file suggested
-    /// `\u{feff}# Title` as a "Closest match" — and `resolve_range` gates on
-    /// `range.starts_with('#')`, which the BOM defeats, so pasting that suggestion back did
-    /// not even reach the heading resolver. The agent got `expected format: "start-end" or
-    /// heading` for a string tilth had just handed it.
-    ///
-    /// Distinct from the full-view decision: a suggestion is a string tilth synthesised, not
-    /// the file's bytes, and it carries no hash anchor.
-    #[test]
-    fn a_suggested_heading_is_one_the_resolver_accepts_on_a_bom_file() {
-        // Two *same-level* headings, so `# Title` terminates at the line before `# Sub`
-        // rather than running to EOF — a level-2 `## Sub` would nest inside `# Title` and
-        // make its span the whole file, which is a far less discriminating range to assert.
-        let body = "# Title\nfoo\n# Sub\nbar\n";
-        for n in 1..=2 {
-            let mut input = Vec::new();
-            for _ in 0..n {
-                input.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-            }
-            input.extend_from_slice(body.as_bytes());
-
-            let suggestions = suggest_headings(&input, "# Titel", 5);
-            let suggested = suggestions
-                .iter()
-                .find(|h| h.contains("Title"))
-                .unwrap_or_else(|| {
-                    panic!("{n} BOM(s): no suggestion for 'Title': {suggestions:?}")
-                });
-            assert!(
-                !suggested.contains('\u{feff}'),
-                "{n} BOM(s): the suggestion carries a BOM: {suggested:?}"
-            );
-            // The round trip: feed the suggestion back exactly as an agent would, and check
-            // it resolves to the *right* lines — `# Title` runs to the line before `# Sub`,
-            // i.e. lines 1..=2. `is_ok()` alone would pass for a resolver returning any range.
-            assert_eq!(
-                resolve_range(&input, suggested).ok(),
-                Some((1, 2)),
-                "{n} BOM(s): the suggestion {suggested:?} resolved to the wrong range"
-            );
-        }
-    }
-
-    /// A heading query that itself carries a BOM must resolve, not error as malformed.
-    ///
-    /// This is the consumer half of #42's heading fix, and the scenario the producer tests
-    /// miss: an agent copies a heading out of *search* output — which still renders line 1
-    /// verbatim (#51) — and pastes it back as a `section`. So the query arrives as
-    /// `\u{feff}# Title`, and `resolve_range`'s `starts_with('#')` gate sees the BOM first,
-    /// routes to the line-range parser, and returns `expected format: "start-end" ... or
-    /// heading` — a format error for a string that is a perfectly good heading. The query is
-    /// echoed/synthesised text, not the file's bytes, so stripping it costs nothing.
-    ///
-    /// The file here is plain (no BOM); only the *query* carries one. That is deliberate —
-    /// it isolates the query strip from the buf strip, so this fails if and only if the
-    /// consumer-side query strip is removed.
-    #[test]
-    fn a_bom_carrying_heading_query_resolves() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("readme.md");
-        std::fs::write(&path, "# Title\nfoo\n# Sub\nbar\n").unwrap();
-
-        let cache = OutlineCache::new();
-        // `\u{feff}# Title` built so the BOM leads the query, as it would off a BOM'd file.
-        let out = read_file(&path, Some("\u{feff}# Title"), false, &cache, false)
-            .expect("a BOM'd heading query must resolve, not error as malformed");
-        // Resolved to the heading's own line, and only it — `# Title` owns lines 1..=2.
-        assert!(
-            out.contains("Title") && !out.contains("Sub"),
-            "the BOM'd query resolved to the wrong section:\n{out}"
-        );
-    }
-
-    /// The outline and the section resolver must agree about which headings exist, and about
-    /// where they are.
-    ///
-    /// `read::outline::generate` strips a BOM before parsing; while `resolve_heading` did
-    /// not, a doubled-BOM markdown file outlined its headings and then had every one of them
-    /// rejected as "heading not found" — an anchor advertised by one half of the same tool
-    /// and denied by the other. The range is asserted, not just presence: the outline prints
-    /// the line span in `[start-end]`, and the resolver returning a *different* span is the
-    /// same advertise/deny mismatch wearing a subtler disguise. Same-level headings, so
-    /// `# Title` owns lines 1..=2, up to the line before `# Sub`.
-    #[test]
-    fn the_outline_and_the_heading_resolver_agree_on_a_bom_file() {
-        let body = "# Title\nfoo\n# Sub\nbar\n";
-        for n in 0..=2 {
-            let mut input = Vec::new();
-            for _ in 0..n {
-                input.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-            }
-            input.extend_from_slice(body.as_bytes());
-            let content = String::from_utf8(input.clone()).unwrap();
-
-            let outline = outline::generate(
-                Path::new("readme.md"),
-                FileType::Markdown,
-                &content,
-                &input,
-                false,
-            );
-            assert!(
-                outline.contains("[1-2]") && outline.contains("Title"),
-                "{n} BOM(s): the outline lost its heading or its span: {outline:?}"
-            );
-            assert_eq!(
-                resolve_heading(&input, "# Title"),
-                Some((1, 2)),
-                "{n} BOM(s): the resolver disagrees with the span the outline advertised"
-            );
-        }
-    }
-
-    #[test]
-    fn suggest_headings_returns_close_matches() {
-        let input = b"# Architecture\nfoo\n## Getting Started\nbar\n## Configuration\nbaz\n";
-        let suggestions = suggest_headings(input, "## Get Started", 5);
-        assert!(
-            suggestions.iter().any(|h| h.contains("Getting Started")),
-            "expected 'Getting Started' in suggestions, got: {suggestions:?}"
-        );
-    }
-
-    #[test]
-    fn suggest_headings_top_n_orders_by_distance() {
-        let input = b"# A\nfoo\n## Configuration\nbar\n## Authentication\nbaz\n## Settings\nqux\n";
-        // Whole-word typo of "Configuration" — Levenshtein favours close-length
-        // candidates here, so "Configuration" must rank ahead of the others.
-        let suggestions = suggest_headings(input, "## Configurashun", 5);
-        assert!(
-            suggestions[0].contains("Configuration"),
-            "expected 'Configuration' first, got: {suggestions:?}"
-        );
-    }
-
-    #[test]
-    fn suggest_headings_skips_code_blocks() {
-        let input = b"## Real Heading\nfoo\n```md\n## Inside Code\n```\n";
-        let suggestions = suggest_headings(input, "## Heading", 5);
-        // Heading inside code block must NOT appear
-        assert!(
-            !suggestions.iter().any(|h| h.contains("Inside Code")),
-            "fenced heading leaked into suggestions: {suggestions:?}"
-        );
-        assert!(
-            suggestions.iter().any(|h| h.contains("Real Heading")),
-            "expected real heading in suggestions: {suggestions:?}"
-        );
-    }
-
-    #[test]
-    fn suggest_headings_empty_query_returns_empty() {
-        let input = b"# A\n## B\n";
-        assert_eq!(suggest_headings(input, "", 5), [""; 0]);
-        assert_eq!(suggest_headings(input, "###", 5), [""; 0]);
-    }
-
-    /// `CommonMark` allows `~~~` as a fence delimiter. Headings inside
-    /// must not be treated as suggestable.
-    #[test]
-    fn suggest_headings_skips_tilde_fenced_blocks() {
-        let input = b"## Real Heading\nfoo\n~~~md\n## Inside Tilde Fence\n~~~\n";
-        let suggestions = suggest_headings(input, "## Heading", 5);
-        assert!(
-            !suggestions.iter().any(|h| h.contains("Inside Tilde Fence")),
-            "tilde-fenced heading leaked: {suggestions:?}"
-        );
-        assert!(
-            suggestions.iter().any(|h| h.contains("Real Heading")),
-            "real heading missing: {suggestions:?}"
-        );
-    }
-
-    /// `CommonMark` §4.6.1 limits ATX headings to 1–6 `#`s. Lines with 7+
-    /// hashes are not headings, even with a space after.
-    #[test]
-    fn suggest_headings_rejects_seven_or_more_hashes() {
-        let input = b"## Real Heading\nfoo\n####### Not a Heading\n";
-        let suggestions = suggest_headings(input, "## Heading", 5);
-        assert!(
-            !suggestions.iter().any(|h| h.contains("Not a Heading")),
-            "7-hash line leaked as heading: {suggestions:?}"
-        );
-    }
-
-    /// `CommonMark` §4.6.1: hashes must be followed by a space (or EOL).
-    /// `##foo` (no space) is not a heading.
-    #[test]
-    fn suggest_headings_rejects_hashes_without_space() {
-        let input = b"## Real Heading\nfoo\n##NoSpace\n";
-        let suggestions = suggest_headings(input, "## Heading", 5);
-        assert!(
-            !suggestions.iter().any(|h| h.contains("NoSpace")),
-            "##NoSpace leaked as heading: {suggestions:?}"
-        );
-    }
-
-    /// Filename and heading suggestion rely on Unicode-scalar-level edit
-    /// distance, not byte-level — locks in the contract `strsim::levenshtein`
-    /// provides via its char-iterating wrapper. If `strsim` ever switches
-    /// to a byte-level distance, this test fails loudly.
-    #[test]
-    fn edit_distance_is_unicode_aware() {
-        // 设置 (Settings) and 設定 (Configuration) — different chars,
-        // each one Unicode scalar. Distance should be 2, not 6.
-        assert_eq!(edit_distance("设置", "設定"), 2);
-        // emoji single-scalar: 🦀 vs 🐙 = distance 1.
-        assert_eq!(edit_distance("🦀", "🐙"), 1);
-        // ASCII baseline still works.
-        assert_eq!(edit_distance("kitten", "sitting"), 3);
-    }
-
-    fn write_temp(name: &str, content: &str) -> std::path::PathBuf {
-        use std::io::Write;
-        let path = std::env::temp_dir().join(name);
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(content.as_bytes()).unwrap();
-        path
-    }
-
-    #[test]
-    fn read_ranges_single_matches_legacy_section() {
-        // One range produces no `─── lines X-Y ───` delimiter — output is
-        // identical in shape to the pre-multi-section read.
-        let path = write_temp(
-            "tilth_test_ranges_single.txt",
-            "alpha\nbeta\ngamma\ndelta\nepsilon\n",
-        );
-        let out = read_ranges(&path, &["2-3"], false).unwrap();
-        assert!(out.contains("[section]"), "expected section header: {out}");
-        assert!(
-            !out.contains("─── lines"),
-            "single range must not emit delimiter: {out}"
-        );
-        assert!(out.contains("2  beta"), "expected line 2: {out}");
-        assert!(out.contains("3  gamma"), "expected line 3: {out}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_ranges_disjoint_two_blocks() {
-        let path = write_temp(
-            "tilth_test_ranges_disjoint.txt",
-            "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n",
-        );
-        let out = read_ranges(&path, &["1-2", "6-7"], false).unwrap();
-        assert!(out.contains("─── lines 1-2 ───"), "first delimiter: {out}");
-        assert!(out.contains("─── lines 6-7 ───"), "second delimiter: {out}");
-        assert!(
-            out.contains("1  l1") && out.contains("7  l7"),
-            "content: {out}"
-        );
-        // Header reports summed lines — 2 + 2 = 4
-        assert!(out.contains("(4 lines"), "summed line_count: {out}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_ranges_preserves_user_order() {
-        // Out-of-order ranges are NOT sorted — emit verbatim.
-        let path = write_temp("tilth_test_ranges_order.txt", "a\nb\nc\nd\ne\nf\n");
-        let out = read_ranges(&path, &["5-6", "1-2"], false).unwrap();
-        let later = out.find("─── lines 5-6 ───").unwrap();
-        let earlier = out.find("─── lines 1-2 ───").unwrap();
-        assert!(
-            later < earlier,
-            "5-6 must appear before 1-2 (user order): {out}"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_ranges_overlap_is_emitted_verbatim() {
-        // Overlap is honored — duplicated content, no coalescing.
-        let path = write_temp("tilth_test_ranges_overlap.txt", "x1\nx2\nx3\nx4\nx5\n");
-        let out = read_ranges(&path, &["1-3", "2-4"], false).unwrap();
-        assert!(out.contains("─── lines 1-3 ───"), "first block: {out}");
-        assert!(out.contains("─── lines 2-4 ───"), "second block: {out}");
-        // line 2 ("x2") appears in both blocks
-        let occurrences = out.matches("  x2\n").count();
-        assert_eq!(
-            occurrences, 2,
-            "expected x2 to appear twice (overlap): {out}"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_ranges_mixed_line_and_heading() {
-        let path = write_temp(
-            "tilth_test_ranges_mixed.md",
-            "# Top\nintro line\n## Foo\nfoo body\n## Bar\nbar body\n",
-        );
-        let out = read_ranges(&path, &["1-2", "## Bar"], false).unwrap();
-        assert!(
-            out.contains("─── lines 1-2 ───"),
-            "line-range delimiter: {out}"
-        );
-        // "## Bar" lives at lines 5-6 in this fixture
-        assert!(
-            out.contains("─── lines 5-6 ───"),
-            "heading-resolved delimiter: {out}"
-        );
-        assert!(
-            out.contains("intro line") && out.contains("bar body"),
-            "content: {out}"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_ranges_invalid_second_range_fails_whole_call() {
-        let path = write_temp("tilth_test_ranges_invalid.txt", "one\ntwo\nthree\n");
-        let err = read_ranges(&path, &["1-2", "not-a-range"], false).unwrap_err();
-        assert!(
-            matches!(err, TilthError::InvalidQuery { .. }),
-            "expected InvalidQuery, got: {err:?}"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_ranges_empty_input_errors() {
-        let path = write_temp("tilth_test_ranges_empty.txt", "a\nb\n");
-        let err = read_ranges(&path, &[], false).unwrap_err();
-        assert!(
-            matches!(err, TilthError::InvalidQuery { .. }),
-            "expected InvalidQuery for empty input, got: {err:?}"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_ranges_edit_mode_emits_hashlines_per_block() {
-        // Edit-mode output must be hashlined inside every block, not just the first.
-        // Hashline format is `<line>:<3hex>|<content>`.
-        let path = write_temp(
-            "tilth_test_ranges_edit_mode.txt",
-            "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n",
-        );
-        let out = read_ranges(&path, &["1-2", "5-6"], true).unwrap();
-        // Both delimiters present
-        assert!(out.contains("─── lines 1-2 ───"), "first delimiter: {out}");
-        assert!(out.contains("─── lines 5-6 ───"), "second delimiter: {out}");
-        // Hashline anchors present for at least one line in each block (the
-        // exact hash depends on FNV-1a so just check the `<n>:<hex>|` shape).
-        let line_one_match = out
-            .lines()
-            .any(|l| l.starts_with("1:") && l.contains("|alpha"));
-        let line_six_match = out
-            .lines()
-            .any(|l| l.starts_with("6:") && l.contains("|zeta"));
-        assert!(line_one_match, "expected hashline for line 1: {out}");
-        assert!(line_six_match, "expected hashline for line 6: {out}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn budgeted_passes_through_when_budget_ample() {
-        let path = write_temp(
-            "tilth_test_budgeted_passthrough.txt",
-            "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n",
-        );
-        let plain = read_ranges(&path, &["1-2", "5-6"], false).unwrap();
-        let budgeted = read_ranges_with_budget(&path, &["1-2", "5-6"], false, 100_000).unwrap();
-        assert_eq!(plain, budgeted);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn budgeted_omits_later_sections_when_exhausted() {
-        let big_line = "x".repeat(200);
-        let body: String = (0..30).map(|_| format!("{big_line}\n")).collect();
-        let path = write_temp("tilth_test_budgeted_omit.txt", &body);
-        let budget = 240u64;
-        let out =
-            read_ranges_with_budget(&path, &["1-3", "10-12", "20-22"], false, budget).unwrap();
-
-        assert!(out.contains("─── lines 1-3 ───"), "first marker: {out}");
-        assert!(
-            out.contains("─── lines 10-12 ───\n... section omitted (budget exhausted) ..."),
-            "second omitted: {out}"
-        );
-        assert!(
-            out.contains("─── lines 20-22 ───\n... section omitted (budget exhausted) ..."),
-            "third omitted: {out}"
-        );
-        assert!(
-            estimate_tokens(out.len() as u64) <= budget,
-            "output {} tokens > budget {budget}: {out}",
-            estimate_tokens(out.len() as u64)
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn budgeted_truncates_first_section_when_too_large() {
-        let body: String = (0..200)
-            .map(|i| format!("line-{i}-padding-padding-padding\n"))
-            .collect();
-        let path = write_temp("tilth_test_budgeted_first_too_large.txt", &body);
-        let budget = 100u64;
-        let out = read_ranges_with_budget(&path, &["1-150"], false, budget).unwrap();
-        assert!(
-            out.contains("... truncated"),
-            "expected truncation sentinel: {out}"
-        );
-        assert!(
-            estimate_tokens(out.len() as u64) <= budget,
-            "output {} tokens > budget {budget}: {out}",
-            estimate_tokens(out.len() as u64)
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn budgeted_preserves_user_order_until_exhaustion() {
-        let big_line = "y".repeat(200);
-        let body: String = (0..30).map(|_| format!("{big_line}\n")).collect();
-        let path = write_temp("tilth_test_budgeted_order.txt", &body);
-        let budget = 240u64;
-        let out =
-            read_ranges_with_budget(&path, &["20-22", "1-3", "10-12"], false, budget).unwrap();
-        let pos_first = out.find("─── lines 20-22 ───").expect("first marker");
-        let pos_second = out.find("─── lines 1-3 ───").expect("second marker");
-        let pos_third = out.find("─── lines 10-12 ───").expect("third marker");
-        assert!(
-            pos_first < pos_second && pos_second < pos_third,
-            "order: {out}"
-        );
-        assert!(
-            out.contains("─── lines 10-12 ───\n... section omitted (budget exhausted) ..."),
-            "third must be omitted: {out}"
-        );
-        assert!(
-            estimate_tokens(out.len() as u64) <= budget,
-            "output {} tokens > budget {budget}: {out}",
-            estimate_tokens(out.len() as u64)
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn budgeted_never_exceeds_budget_even_when_markers_do_not_fit() {
-        let big_line = "z".repeat(50);
-        let body: String = (0..30).map(|_| format!("{big_line}\n")).collect();
-        let path = write_temp("tilth_test_budgeted_strict_cap.txt", &body);
-        let budget = 80u64;
-        let out =
-            read_ranges_with_budget(&path, &["1-3", "10-12", "20-22"], false, budget).unwrap();
-        assert!(
-            estimate_tokens(out.len() as u64) <= budget,
-            "output {} tokens > budget {budget}: {out}",
-            estimate_tokens(out.len() as u64)
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    // OGATE: "never-worse outline gate" — if the outline barely compresses
-    // (outline_tokens >= 80% of full-file tokens), return full content instead.
-    #[test]
-    fn ogate_flat_file_returns_full_when_outline_barely_compresses() {
-        use std::fmt::Write as _;
-        // A file of empty-body one-liner fns. The signature IS essentially the
-        // whole source line (only ` {}` is dropped), so any signature-bearing
-        // outline is ≥80% of the full-file tokens and OGATE must fire. This holds
-        // regardless of the outline's per-entry formatting overhead, so the test
-        // does not silently break if that format is ever tightened. Enough lines
-        // to clear TOKEN_THRESHOLD (6k) — otherwise the small-file gate returns
-        // full before OGATE is even consulted, passing for the wrong reason.
-        let mut src = String::new();
-        for i in 0..2000 {
-            writeln!(src, "pub fn flat_{i}() {{}}").unwrap();
-        }
-        // ~2000 * ~21 bytes ≈ 43 KB ≈ 10.7k tokens (> TOKEN_THRESHOLD = 6k).
-        // Assert it so the test provably exercises OGATE rather than the
-        // small-file gate (which would also return `[full]`).
-        assert!(
-            estimate_tokens(src.len() as u64) > TOKEN_THRESHOLD,
-            "fixture must exceed TOKEN_THRESHOLD so OGATE, not the small-file gate, returns full"
-        );
-        let path = write_temp("tilth_ogate_flat.rs", &src);
-
-        let cache = OutlineCache::new();
-        let result = read_file(&path, None, false, &cache, false).unwrap();
-
-        // Gate fired → full view. The header tag records the decision directly
-        // (an outline would read `[outline]`), and the trailing fn's body braces
-        // `() {}` only appear in verbatim full content — an outline renders the
-        // signature without the body.
-        assert!(
-            result.contains("[full]"),
-            "OGATE must return the full view; header was: {}",
-            result.lines().next().unwrap_or("")
-        );
-        assert!(
-            result.contains("flat_1999() {}"),
-            "expected verbatim full content (last fn body present)"
-        );
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// Contrasting test: a large file with big function bodies compresses well
-    /// and must still return the OUTLINE (gate must NOT fire).
-    #[test]
-    fn ogate_large_compressible_file_returns_outline() {
-        use std::fmt::Write as _;
-        // Each function has a large body (many comment lines) so the outline
-        // (which only shows the `fn` signature) is a tiny fraction of the
-        // full-file token count.
-        let mut src = String::new();
-        for i in 0..40 {
-            writeln!(src, "pub fn heavy_{i}() {{").unwrap();
-            // 200 lines of body per function → ~200 * 30 = 6 000 bytes each
-            for j in 0..200 {
-                writeln!(
-                    src,
-                    "    let _x_{j}: u64 = {j}_{i}_padding_value_that_fills_space;"
-                )
-                .unwrap();
-            }
-            writeln!(src, "}}").unwrap();
-        }
-        // Total ≈ 40 * 202 lines * ~50 bytes = ~400 KB → well over TOKEN_THRESHOLD
-        let path = write_temp("tilth_ogate_heavy.rs", &src);
-
-        let cache = OutlineCache::new();
-        let result = read_file(&path, None, false, &cache, false).unwrap();
-
-        // Gate must NOT have fired: the output should be an outline, not full content.
-        // An outline shows signatures but omits the body.
-        assert!(
-            result.contains("heavy_0"),
-            "expected outline to mention function name heavy_0: {}",
-            &result[..result.len().min(400)]
-        );
-        // Body variable lines are only in the full file, not in an outline
-        assert!(
-            !result.contains("_x_0: u64"),
-            "outline must not contain body variables; got full content instead"
-        );
-
-        let _ = std::fs::remove_file(&path);
+impl FileAnswer {
+    /// Whether the file shows whole in `view` for being small, so may need
+    /// an outline to show where it does not fit. Only a smart view chooses.
+    fn is_small(&self, view: View) -> bool {
+        matches!((&self.body, view), (Body::Small { .. }, View::Auto { .. }))
     }
 }

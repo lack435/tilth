@@ -4,183 +4,149 @@ Rust MCP server + CLI for AST-aware code intelligence. Tree-sitter outlines, sym
 
 ## Project structure
 
-```
-src/
-  main.rs              CLI entry (clap). Dispatches to MCP, map, or single-query mode.
-  lib.rs               Public API: classify query → read/search/glob → formatted output.
-  mcp/
-    mod.rs             MCP server (JSON-RPC on stdio). Embeds SERVER_INSTRUCTIONS + EDIT_MODE_EXTRA via include_str! from prompts/.
-    write.rs           tilth_write overwrite/append primitives — create-only guard, O_NOFOLLOW symlink refusal, atomic parent-dir creation.
-    tools/
-      mod.rs           Tool dispatch hub — path/scope resolution under the absolute-path discipline (anchor_path, resolve_scope), budget application.
-      definitions.rs   JSON schema definitions for every MCP tool (tilth_search/read/files/deps/grok/diff/savings/write).
-      search.rs        tool_search — symbol/content/regex/callers dispatch, multi-symbol support, scope-warning integration.
-      read.rs          tool_read — smart file reads, batch/section/sections slicing, savings tracking.
-      write.rs         tool_write — batch writes in hash/overwrite/append modes; hash mode delegates to edit::apply_batch.
-      deps.rs          tool_deps — file-level dependency analysis (imports + dependents), bloom-filtered.
-      diff.rs          tool_diff — structural diff dispatch (uncommitted/staged/ref/file-pair/patch/log).
-      files.rs         tool_files — glob file listing, pattern/patterns batch, scope resolution.
-      grok.rs          tool_grok — one-call symbol bundle, default vs full caps.
-      savings.rs       tool_savings — session token-savings summary vs a naive-read baseline.
-  classify.rs          Query type detection (file path, glob, symbol, content, fallthrough).
-  lang/
-    mod.rs             Shared language infrastructure: detect_file_type(), package_root().
-    outline.rs         Tree-sitter outline extraction: outline_language(), walk_top_level(), get_outline_entries().
-    treesitter.rs      Shared AST constants: DEFINITION_KINDS, extract_definition_name(), definition_weight().
-    detection.rs       Generated file detection (lockfiles, .min.js) and binary detection.
-  diff/
-    mod.rs             Structural diff types, source resolution, orchestrator pipeline (diff()).
-    parse.rs           Unified diff parser: git diff output → Vec<FileDiff>.
-    matching.rs        Three-phase symbol matching: identity → structural hash → fuzzy similarity.
-    overlay.rs         Per-file structural overlay: outline old/new, match symbols, attribute hunks.
-    format.rs          Progressive-disclosure formatters: overview, file detail, function detail, log, conflicts.
-  read/
-    mod.rs             File reading with smart view (full vs outline based on token count).
-    outline/
-      mod.rs           generate() — dispatches to the right outline backend by file type, appends the truncation note when a cap is hit.
-      code.rs          Outline string formatting for code files. Uses lang/outline for extraction.
-      markdown.rs      Markdown heading-based outlines.
-      structured.rs    JSON/YAML/TOML structured outlines.
-      tabular.rs       CSV/TSV outline: headers + row count + first 5 / last 3 rows via memchr.
-      fallback.rs      head_tail() / log_view() — unknown files and logs with no outline support.
-      test_file.rs     Test file detection (suppresses outline noise).
-    imports.rs         Import extraction for deps analysis.
-  search/
-    mod.rs             Search orchestration. Symbol, content, regex, callers search types.
-    symbol.rs          AST-based symbol search (definitions first, then usages).
-    content.rs         Literal text / regex search via ripgrep internals.
-    callers.rs         Structural call-site detection (tree-sitter + memchr pre-filter).
-    callees.rs         Callee extraction and resolution for expanded definitions.
-    callee_query.rs    Per-language tree-sitter call-expression queries + compiled-Query cache, shared by callers.rs and callees.rs.
-    siblings.rs        Sibling symbol surfacing in search results.
-    scope.rs           Enclosing-scope lookup: nearest definition at a line, qualified by containing type/module.
-    grok.rs            One-call symbol bundle (def + body + callers + callees + siblings + tests).
-    deps.rs            File-level dependency analysis (imports + dependents with symbols).
-    rank.rs            Result ranking (definition weight, basename boost, context proximity).
-    facets.rs          Faceted result grouping (definitions, usages, implementations).
-    strip.rs           Cognitive load stripping (comments, blank lines in expanded code).
-    truncate.rs        Smart truncation to fit budget constraints.
-    alloc.rs           Value-based budget allocation — keeps the highest-value blocks when output exceeds budget, not just positional tail-cut.
-    bloom_walk.rs      Shared file-prefilter for relational queries (callers/callees/deps): size gate + bloom-filter pre-check before a full parse.
-    glob.rs            File glob search.
-    blast.rs           Blast radius — find callers of definitions touched by edits.
-  index/
-    bloom.rs           Bloom filter cache for fast "file contains symbol?" pre-check.
-  cache.rs             OutlineCache — DashMap of path → (mtime, outline). Shared across tools.
-  session.rs           MCP session state — tracks previously expanded definitions for dedup.
-  edit.rs              Hash-anchored editing (tilth_write hash mode). Hashline verification + atomic apply.
-  edit_parse_check.rs  Post-edit tree-sitter parse check — diffs pre/post ERROR/MISSING nodes so tilth_write reports only errors the edit introduced.
-  install.rs           `tilth install <host>` — writes MCP config for 6 hosts.
-  format.rs            Output formatting helpers.
-  budget.rs            Token budget enforcement.
-  map.rs               Codebase map generation (CLI only, disabled as MCP tool).
-  overview.rs          Project fingerprint for MCP initialization (manifest, languages, modules, deps, git). Instant orientation without a tool call.
-  timeout.rs           Per-request wall-clock timeout for sync tool calls — worker thread + bounded channel, tracks abandoned threads on expiry.
-  util.rs              atomic_write_bytes() — shared by edit.rs and install.rs.
-  types.rs             Shared types (QueryType, Lang, OutlineEntry, etc.).
-  error.rs             Error types with exit codes.
-npm/                   npm wrapper — postinstall downloads binary, run.js proxies to it.
-benchmark/             Evaluation harness (see Benchmarks section below).
-prompts/               MCP server instruction source (mcp-base.md + mcp-edit.md). Embedded into the binary at compile time and regenerated into AGENTS.md.
-AGENTS.md              User-facing copy of the MCP instructions. Generated from prompts/*.md via scripts/regen-agents-md.sh — do not edit directly.
-```
+A Cargo workspace of two crates. `crates/tilth-core` is the parsing substrate as a library: it returns data. The root package is the `tilth` binary: the CLI, the MCP server, and everything that turns that data into text. Other crates depend on `tilth-core` too, so its root re-exports are a public API (`crates/tilth-core/tests/api.rs` pins them).
 
-## Languages supported
+| `crates/tilth-core/src/` | |
+|---|---|
+| `lang/` | What is true of one language, in a file per language, and the shared pieces those files are made of. |
+| `imports/` | Imports as data, and the files they name. |
+| `data/` | The keys and items of JSON, YAML and TOML. |
+| `search/` | Questions asked across files: the walk, call sites, callees, enclosing scopes, and in `deps/` what a file uses and what uses it. |
+| `program.rs` | What the binary uses beyond the public API. |
 
-Rust, TypeScript, TSX, JavaScript, Python, Go, Java, Scala, C, C++, Ruby, PHP, C#, Swift, Kotlin, Elixir, Bash.
-Dockerfile, Make detected but have no tree-sitter grammar (outline returns None).
+| `src/` | |
+|---|---|
+| `mcp/` | The MCP server: messages, sessions, the time limit of a call. `tools/` has one door per tool. |
+| `read/`, `search/`, `list/`, `deps/`, `grok/`, `diff/`, `write/` | One folder per tool. |
+| `overview/` | The project summary an MCP session opens with. |
+| `install/` | `tilth install <host>`: tilth's entry in a host's config. |
 
-## Build, test, install
+| Elsewhere | |
+|---|---|
+| `prompts/` | The MCP server's instructions. `AGENTS.md` is generated from them. |
+| `guide/` | What a user looks up: the command line, and the agents tilth installs into. The README says what tilth is and links here; detail goes in a guide. |
+| `npm/` | The npm wrapper: its postinstall downloads the binary, `run.js` starts it. |
+| `garden.json` | What tilth is to the tools that install it beside others. `tests/mcp/garden.rs` holds it to the code; the release archives carry it and `skills/SKILL.md`. |
+| `benchmark/accuracy/` | How often search and grok find a definition, on labelled files and on real trees. |
+| `tools/` | The local gate, and the cross-model review. |
+| `scripts/fixtures/` | `setup_repos.py` clones four real repositories at pinned commits, for the examples in the README and the checks below. |
+
+Every module opens with a `//!` heading that says what it is for, and that is the one place it is said. To see them all:
 
 ```bash
-cargo build --release        # release build
-cargo test                   # unit tests (in-source #[cfg(test)] modules)
-cargo clippy --all-targets -- -D warnings  # lint (--all-targets so test code is linted too)
-cargo fmt --check            # format check
-cargo install --path .       # install to ~/.cargo/bin/tilth
+grep -rm1 '^//!' src crates/tilth-core/src
 ```
 
-CI runs `fmt --check`, `clippy --all-targets -D warnings`, `cargo test` on every push/PR. Run clippy
-with `--all-targets` locally too — without it nothing behind `#[cfg(test)]` is linted at all.
+Each tool is built the same way: a door (`src/main.rs`, or a file in `src/mcp/tools/`) builds a request; every read happens next, into an answer that is plain data; `fit` cuts it to the budget, so that a larger budget never shows less; `print` writes it and reads nothing. `ARCHITECTURE.md` says why the parts are as they are.
 
-Lint config lives in `[lints.clippy]` in `Cargo.toml`, not as `#![warn(..)]` in `src/lib.rs`. Both
-halves are load-bearing: `--all-targets` decides which targets get *compiled*, `[lints]` decides
-which get the pedantic config. An inner attribute reaches only its own crate root, so while the
-config sat in `lib.rs`, `src/main.rs`, `tests/oracle.rs` and `examples/*` were compiled but never
-linted. Add a new lint allow to the Cargo.toml table, not to `lib.rs`.
+## Rules, and what holds them
+
+| Rule | Held by |
+|---|---|
+| Every module opens with a heading. | `tests/structure/heads.rs` |
+| A module uses only the modules below it. A new module gets its place in the order. | `tests/structure/layers.rs` |
+| What is true of one language is in its file under `lang/`; shared code reads it through `spec(lang)`. | `tests/structure/languages.rs` |
+| The binary takes a documented item from the library's root, and any other from `tilth_core::program`, which names each one. | `tests/structure/program.rs`; an item nothing uses is dead code to the compiler |
+| A line is a `u32` from 1, a tree's row a `usize` from 0, and only `lines.rs` turns one into the other. | `tests/structure/lines.rs` |
+| A range of lines is a `LineRange`, never a pair. | nothing yet |
+| A printer reads nothing. | a test beside each `print.rs` and `src/diff/format.rs` |
+| A function that can fail returns a typed error; only a door turns it into words. | `tests/typed_errors.rs` |
+| A lint's exception is an `#[expect(lint, reason = "by design: …")]`, never an `allow`. Code that breaks a lint for no such reason is fixed. | `allow_attributes`, `tests/expect_reasons.rs` |
+| A workflow has a time limit per job, and a new push ends the run before it. | `tests/workflows.rs` |
+| Each exit code means one thing. | `tests/cli_output.rs` |
+| What `ARCHITECTURE.md` and this file name is there. | `tests/structure/documents.rs` |
+
+Some things are done in one place only. `clippy.toml` forbids the standard library's way everywhere else, and says why:
+
+| To | Go through |
+|---|---|
+| read a file | `source::OpenFile`, or `read_source` beside it |
+| make text of bytes | `source::into_text`; the hash-anchored writes alone read strictly, with `source::read_to_string` |
+| print a path | `shown::path`; code that matches a name compares its bytes (`as_encoded_bytes`) |
+| resolve a path | `canonical::path` |
+| walk a folder | `walk` |
+| parse | `Parsed::new`, or `parser::tree` for a grammar that is no `Lang` |
+| run git, or p4 | `Git` in `src/git.rs`, `Workspace` in `src/p4.rs`; the pager in `main.rs` is the one other program |
+| read the environment, or the working directory | `config::env_var`, `config::launch_dir`; neither is ever changed |
+| write a result, or a diagnostic | `write_stdout` or the MCP transport's writer, `diag::emit` |
+| end the process | return a `Failure` to `main` |
+
+An `#[expect(clippy::disallowed_methods)]` excuses every forbidden call in its item, so put it on the smallest one: a `let` statement where one will do. A helper function in `tests/*.rs` needs its own `#[expect]` to unwrap or print; a `#[test]` function and a `#[cfg(test)]` module do not.
 
 ## How changes land
 
-This is for the `lack435/tilth` fork. `/orchestrate` runs it with subagents; the rules hold either way.
+This is the `lack435/tilth` fork: upstream 0.18.0 plus what the fork adds. The fork as it was before, on upstream 0.9, is the branch `old-fork`. `/orchestrate` runs this with subagents; the rules hold either way.
 
-1. Work on a branch from `origin/main`, never on `main`.
-2. Run the gate, `py -3 tools/gate.py`, until it passes. Push and open a PR against the fork, not `jahala/tilth`.
+1. Work on a branch from `origin/main`, never on `main` itself.
+2. Run the gate, `py -3 tools/gate.py`, until it passes. Push and open a PR against `main` on the fork, not `jahala/tilth`.
 3. Have Codex review it through the `cross-review` MCP server until the review reports `converged`. Any later commit, including a merge from `main`, needs another review turn. A review by the same model doesn't count.
-4. Merge once CI has passed on the reviewed commit. The agent may do this without asking.
+4. Merge once CI has passed on the reviewed commit. The agent may do this without asking. The macOS tests run on `main` after the merge; a failure there is fixed before other work.
 
-Stop and ask the user when a review ends in `escalate`, `rebaseline` or a tool error, and for every release. The release commit is the one commit that goes straight to `main`.
+Stop and ask the user when a review ends in `escalate`, `rebaseline` or a tool error, and for every release.
 
 The repository is public. Never name or quote private repositories, their paths or their code in commits, PRs, issues or review instructions. Turn such a finding into a synthetic fixture first.
 
 Setup is in `tools/cross-review/README.md`.
 
+## Definition accuracy
+
+`benchmark/accuracy/accuracy.py` drives any tilth binary over MCP and needs only Python.
+
+```bash
+python3 benchmark/accuracy/accuracy.py fixture --check            # the labelled files, against target/debug/tilth; the gate and CI run it
+python3 benchmark/accuracy/accuracy.py fixture --update-baseline  # after a change that makes it report NOW PASSES
+python3 benchmark/accuracy/accuracy.py sample --root TREE --probes benchmark/accuracy/local/probes.json --bin old=OLD --bin new=NEW
+```
+
+A trailing `//@ method Run` (`#@` in Python) in `benchmark/accuracy/fixture/` labels a definition, and `//! call Run` a line that must not be reported as one. tilth sees a copy without the markers. `benchmark/accuracy/baseline.json` lists the known failures.
+
+`sample` picks declarations from a real tree by regex and asks every binary the same ones. The regexes are approximate, so compare binaries with it. Its output holds no path or name; the probes and details files do, and belong in the ignored folder `local` beside the script.
+
+## Languages supported
+
+Rust, TypeScript, TSX, JavaScript, Python, Go, Java, Scala, C, C++, Ruby, PHP, C#, Swift, Kotlin, Elixir, Bash.
+Dockerfile, Make detected but have no tree-sitter grammar (outline returns None).
+JSON, YAML and TOML have grammars but are a `DataFormat`, not a `Lang`: an outline of keys and items, and nothing for symbol search.
+
+## Build, test, install
+
+```bash
+cargo build --release        # release build of the tilth binary
+py -3 tools/gate.py          # every local check below that needs no other toolchain or profile
+cargo test --workspace       # unit tests of both crates + tilth-core's tests/api.rs
+TILTH_PIN_ANSWERS=1 cargo test -p tilth --lib pinned  # pin the new text of answers a change means to change, in tests/answers/
+cargo clippy --workspace --all-targets --features tilth/panic-probe -- -D warnings  # lint (incl. tests and the panic probe)
+cargo test --release --features panic-probe --test mcp -- panic:: nesting::  # the MCP server survives a panic and the deepest tree a file gets, in the profile that ships
+cargo fmt --all --check      # format check
+cargo install --path .       # install to ~/.cargo/bin/tilth
+cargo publish --dry-run -p tilth-core  # the library packages on its own
+cargo semver-checks -p tilth-core  # the version covers what changed in the library's public API since the last one published
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps  # the docs of both crates build with no warning (CI holds it)
+python3 scripts/check/output_parity.py --base OLD --new NEW --repos <fixture repos>  # byte-for-byte output parity of two tilth builds
+python3 scripts/check/release_smoke.py BINARY VERSION  # what the release runs on each binary: --version, MCP initialize, one search
+python3 scripts/check/size.py --base REF  # production and test lines per package, and the change since REF: the size a pull request quotes (--self-test checks the counter, in CI)
+python3 scripts/check/read_timing.py --binary TILTH --repos <fixture repos> --pass-ms P --stop-ms S  # cold and warm read times of the 20 largest outlined code files, on one server; run by hand, never in CI
+```
+
+`tests/answers/` holds the exact text of the tools' answers, one file each: searches, reads, listings, diffs, writes, deps, grok, maps, and what is said of each line of a source in each of 17 languages (`tests/definitions/`). `src/mcp/pinned_tests.rs` compares them on every test run, and fails with the answer's name and the lines that changed. A change meant to change output re-pins them with the command above, so its pull request shows the difference. `crates/tilth-core/tests/calls/` holds a source for each language in which every line that calls says so in a comment.
+
+The toolchain is pinned in `rust-toolchain.toml`. Clippy's lints change between releases, so bumping it is a pull request of its own that re-runs clippy. The file lists no components: a local checkout adds them with `rustup component add clippy rustfmt`. `rust-version` in the root `Cargo.toml` is the oldest Rust both crates build on; a change that needs a newer one raises it in the same pull request, or CI's `rust-version` job fails.
+
+| Workflow | Runs |
+|---|---|
+| `ci.yml` | On every push and pull request, on Linux: format, clippy, docs without a warning, the library's publish dry-run, the release-profile panic and nesting tests, both crates on their `rust-version`. It lints `prompts/` and `AGENTS.md`, and fails if `AGENTS.md` is not what its script makes. |
+| `test.yml` | `cargo test --workspace` and the accuracy check on Linux and Windows, and on macOS after a merge, when the code, tests, prompts, documents, toolchain, manifests or workflows change. |
+| `fuzz.yml` | Each target in `fuzz/`, on a pull request that changes the code it tests. |
+| `semver.yml` | `cargo semver-checks`, when `tilth-core` changes. Skipped in a fork. |
+| `release.yml` | On a tag: the checks above on the version, a build per platform, and `release_smoke.py` on each packaged binary before anything is published. A pull request that changes the release runs its build and smoke jobs too. |
+
 ## Version bumps
 
-Update version in **three** places: `Cargo.toml`, `npm/package.json`, and `Cargo.lock` (via `cargo update --workspace`, which relocks only `tilth` itself). Then tag `v<version>` on main. The release workflow builds with `--locked`, which refuses a lockfile whose recorded version disagrees with the manifest, so all three must agree. `version-check` compares all three against the tag and fails the release in one cheap job before the build matrix starts — it names the file and the fix. Verify with `cargo build --release --locked` before tagging.
+`tilth` and `tilth-core` share one version. Update it in `Cargo.toml` (the package version and both `tilth-core` dependency lines, which pin it exactly with `=`), `crates/tilth-core/Cargo.toml`, `npm/package.json` and `garden.json`, then both lockfiles (`cargo update --workspace`, and `cargo update -p tilth -p tilth-core --manifest-path fuzz/Cargo.toml`). The fork's versions are upstream's with a suffix, `0.18.0-lack.1`, and rise only at a release. Tag with `v<version>` on `main`. `release.yml` refuses a tag that any of these disagree with, and publishes `tilth-core` to crates.io before `tilth`, because the binary depends on it by version.
 
-Releases publish **two npm names** from the same `npm/` wrapper: the canonical unscoped `tilth` and the org anchor `@plotplot/tilth` (the `publish-npm` job renames the artifact and republishes with `--access public`). Both names have an OIDC trusted publisher on npmjs.com (`jahala/tilth` + `release.yml`), so releases need no token. `@plotplot/tilth` was bootstrapped with a one-time manual publish — npm cannot configure trusted publishing for a package that does not exist yet.
+Upstream's releases publish **two npm names** from the same `npm/` wrapper: the canonical unscoped `tilth` and the org anchor `@plotplot/tilth` (the `publish-npm` job renames the artifact and republishes with `--access public`). Both names have an OIDC trusted publisher on npmjs.com (`jahala/tilth` + `release.yml`), so releases need no token. `@plotplot/tilth` was bootstrapped with a one-time manual publish — npm cannot configure trusted publishing for a package that does not exist yet.
 
-**In a fork, nothing is published.** `publish-npm` and `publish-crate` are both gated on `if: github.repository == 'jahala/tilth'`, because neither the npm names nor the crate belong to a fork. Tagging in a fork runs `version-check` and the five `build` jobs, attaches the platform archives to a GitHub release, and skips both publish jobs — the run still reports success, so read the job list rather than the overall conclusion if you need to know whether a publish happened.
-
-## Benchmarks
-
-Code navigation tasks across 5 repos (Express/JS, FastAPI/Python, Gin/Go, ripgrep/Rust, leveldb/C++). Each task runs headless `claude -p` with a question, checks answer against ground-truth strings. The published result tables in `benchmark/README.md` cover a 26-task subset from the first four repos.
-
-**Setup** (one-time). `setup_repos.py` clones the five real repos at pinned commits; `setup.py` generates the separate synthetic fixture. Tasks against real repos need the first:
-
-```bash
-python benchmark/fixtures/setup_repos.py
-```
-
-**Run** (from project root — works inside Conductor/Claude Code sessions, `run.py` strips `CLAUDECODE` env var):
-
-```bash
-# Full suite: all tasks, baseline + tilth, 3 reps per task
-python benchmark/run.py --models sonnet --reps 3 --tasks all --modes all
-
-# Specific tasks
-python benchmark/run.py --models haiku --reps 3 --tasks rg_search_dispatch,rg_trait_implementors --modes tilth
-
-# Models: sonnet, opus, haiku, gpt5, o3
-# Modes: baseline (built-in tools), tilth (built-in + tilth MCP), tilth_forced (tilth MCP only)
-# Tasks: all, or comma-separated names from benchmark/tasks/*.py
-```
-
-Hard tasks take 2-5 min each. Run in background for multi-task suites. Do NOT pipe output through `head` or similar — it breaks the pipe and causes timeouts.
-
-**Analyze**:
-
-```bash
-python benchmark/analyze.py benchmark/results/benchmark_<timestamp>_<model>.jsonl
-python benchmark/compare_versions.py old.jsonl new.jsonl
-
-# Quick check of a results file:
-jq -r '[.task, (.correct|tostring), (.total_cost_usd|tostring), (.tool_calls.tilth_search // 0 | tostring)] | join("\t")' benchmark/results/<file>.jsonl
-```
-
-Results written to `benchmark/results/benchmark_<timestamp>_<model>.jsonl`. Each line is JSON with: `task`, `mode`, `model`, `correct`, `total_cost_usd`, `num_turns`, `tool_calls` (map of tool name → count), `tool_sequence`, `tilth_version`, `duration_ms`, token counts.
-
-Key metric: **cost per correct answer** = total_spend / correct_count. This is the expected cost under retry (geometric model: `avg_cost / accuracy`).
-
-That model assumes `correct` measures the answer. For the three `leveldb_*` tasks it does not: they declare `requires_tool_use`, so `correct` means answer **and** intended route, and a right answer reached with grep is reported false. Use `answer_correct` for cost-per-correct and for any baseline comparison on those tasks. See "Tasks that guard a specific tilth path" in `benchmark/README.md`.
-
-Task definitions are in `benchmark/tasks/*.py`. Each has `name`, `prompt`, `ground_truth` (required strings), `repo`, and difficulty tier. Hard tasks for testing instruction changes: `rg_search_dispatch`, `rg_trait_implementors`, `gin_servehttp_flow`. Prefer these three for instruction work — `leveldb_corruption_callers` is hard too, but its route requirement makes it fail on route choice in roughly 3 runs of 8, which is noise you don't want when measuring a prompt change.
-
-The harness has unit tests: `python -m unittest discover -s benchmark -p 'test_*.py'`.
-
-Definition lookup has its own check, `benchmark/accuracy/accuracy.py`, which the gate and CI run. If a change
-makes it report `NOW PASSES`, run it with `fixture --update-baseline` and commit `baseline.json`. Its `sample` mode
-compares binaries on real trees. See "Definition accuracy" in `benchmark/README.md`.
+In a fork nothing is published: `publish-crate`, `publish-npm` and the semver checks run only in `jahala/tilth`. A tag still builds, smoke-checks and attaches the archives to a GitHub release.
 
 ## MCP instructions
 
@@ -189,7 +155,7 @@ Server instructions sent via MCP protocol live in `prompts/`:
 - `prompts/mcp-base.md` — base instructions for all modes (wired in as `SERVER_INSTRUCTIONS`)
 - `prompts/mcp-edit.md` — appended in edit mode (wired in as `EDIT_MODE_EXTRA`)
 
-`src/mcp/mod.rs` embeds both at compile time via `include_str!`. `AGENTS.md` is the user-facing copy; regenerate it via `./scripts/regen-agents-md.sh` after any change so both surfaces stay in lockstep. The byte-lock tests in `src/mcp/mod.rs` (`server_instructions_byte_lock`, `edit_mode_extra_byte_lock`) flag accidental drift and must be updated alongside intentional prompt edits.
+`src/mcp/mod.rs` embeds both at compile time via `include_str!`. `AGENTS.md` is the user-facing copy; regenerate it via `./scripts/regen-agents-md.sh` after any change so both surfaces stay in lockstep. Tests in `src/mcp/mod.rs` hold each string's first and last sentence and the few rules agents were seen to need: an edit that means to change one changes its test too.
 
 Changes to MCP instructions must be surgical — no bloat. Haiku is sensitive to:
 
@@ -197,4 +163,4 @@ Changes to MCP instructions must be surgical — no bloat. Haiku is sensitive to
 - Framing ("DO NOT" works better than "IMPORTANT:" for weaker models)
 - Concrete examples (tool call patterns, not abstract descriptions)
 
-Test instruction changes with haiku benchmarks on hard tasks (`rg_search_dispatch`, `rg_trait_implementors`, `gin_servehttp_flow`).
+No benchmark harness runs for tilth today: the in-repo one was retired in September 2026 (preserved under the `benchmark-archive` tag), and nothing replaced it. Decide an instruction or description change from evidence that is at hand: what agents that used tilth on real work did and reported, and the size of what an agent is sent. Say in the pull request what the evidence was. tilth publishes no cost, accuracy or turn figures.

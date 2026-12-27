@@ -1,940 +1,161 @@
-# Tilth — architectural review
-
-This document walks a reader unfamiliar with the source through tilth's
-subsystems, data flow, key types, and extension points. The intent is
-to capture the *durable* shape — the type alphabet, dispatch flow, and
-extension seams — not file sizes or specific commits, which decay
-faster than they can be re-checked.
-
-Tilth is a single Rust binary that exposes two surfaces: a CLI
-(`tilth`) and an MCP server (`tilth --mcp`). Both speak to the same
-core: a query classifier, a tree-sitter-driven search engine, a smart
-file reader, and supporting subsystems for diff, edit, blast-radius
-analysis, and codebase mapping. There's also a Cargo workspace, an
-`install.rs` that writes MCP-host configs, a benchmark harness, and an
-npm wrapper that fetches a prebuilt binary on `npm install`.
-
-The single most useful function for orienting yourself is
-`lib.rs::run_inner` — every search query funnels through it.
-
-## Layout map
-
-```
-src/
-├── lib.rs           Public API + dispatch (run / run_full / run_expanded /
-│                    run_callers / run_deps)
-├── main.rs          CLI binary (clap parser → lib calls or mcp::run)
-├── mcp.rs           MCP server: JSON-RPC stdio loop, tool dispatch,
-│                    per-request timeout / abandoned-thread tracking
-├── classify.rs      Query string → QueryType (8-rule precedence ladder)
-├── types.rs         Shared types: QueryType, Lang, FileType, ViewMode,
-│                    Match, SearchResult, FacetTotals, OutlineEntry
-├── error.rs         TilthError (NotFound, PermissionDenied,
-│                    InvalidQuery, IoError, ParseError)
-├── format.rs        Output headers, line numbering, hashlines
-├── budget.rs        Token cap (truncate output to a token budget)
-├── session.rs       Per-MCP-process state: expanded-set dedup +
-│                    token-savings counters
-├── cache.rs         OutlineCache: rendered outlines + parsed
-│                    tree_sitter::Tree, both keyed by (path, mtime)
-├── overview.rs      Project fingerprint emitted at MCP `initialize`
-├── map.rs           tilth --map: structural tree of the codebase
-├── install.rs       Writes MCP server entries into ~20 host configs
-├── edit.rs          Hash-anchored line edits + EditResult diff preview
-│
-├── search/          Search engine
-│   ├── mod.rs           Walker, ignore policy, formatter, dispatch
-│   ├── symbol.rs        Tree-sitter definition detection per language;
-│   │                    markdown-heading defs; usage matching
-│   ├── content.rs       Literal content search (ripgrep internals)
-│   ├── rank.rs          Match scoring: 11 boosts/penalties + recency
-│   ├── facets.rs        Group matches into definitions /
-│   │                    implementations / tests / usages_local /
-│   │                    usages_cross
-│   ├── truncate.rs      Display cap policy (per-facet limits)
-│   ├── strip.rs         Cognitive-load stripping in expanded source
-│   ├── siblings.rs      Tree-sitter sibling extraction (with cached
-│   │                    Query objects)
-│   ├── callers.rs       Find call sites of a symbol (`tilth_search
-│   │                    kind:callers`); enclosing-scope annotation
-│   ├── callees.rs       Resolve function calls inside a definition
-│   ├── deps.rs          Blast-radius analysis (`tilth_deps`)
-│   ├── grok.rs          One-call symbol bundle (`tilth_grok`)
-│   ├── glob.rs          Glob query → file list (`tilth_files`)
-│   ├── blast.rs         Symbol-level blast radius
-│   ├── bloom_walk.rs    Shared walker preamble (size gating, mtime,
-│   │                    bloom filter) factored out of callers/callees
-│   ├── callee_query.rs  Cached tree-sitter `Query` objects for callee
-│   │                    extraction across languages
-│   └── scope.rs         `enclosing_definition_at` — walks up the AST
-│                        from a match to find the enclosing function /
-│                        type, used by both `callers` annotation and
-│                        the search-time `[in foo]` suffix
-│
-├── read/            Read engine
-│   ├── mod.rs           read_file decision tree, multi-section reader
-│   │                    (`read_ranges`), heading resolver, suggestion
-│   │                    fallback
-│   ├── imports.rs       Resolve "Related: file1, file2" hints
-│   └── outline/
-│       ├── mod.rs       Dispatch by FileType
-│       ├── code.rs      Tree-sitter outline for code
-│       ├── markdown.rs  Tree-sitter-md outline: walks `section` nodes
-│       ├── structured.rs JSON/YAML/TOML "keys" view
-│       ├── tabular.rs   CSV/TSV head/tail + column count
-│       ├── test_file.rs Test-suite outline (describe/it grouping)
-│       └── fallback.rs  Last-resort head/tail
-│
-├── lang/            Language detection + tree-sitter wrapper
-│   ├── mod.rs           detect_file_type, package_root, FileType ↔ Lang
-│   ├── detection.rs     Binary / generated / minified detection
-│   ├── treesitter.rs    DEFINITION_KINDS, extract_definition_name
-│   └── outline.rs       outline_language(Lang) → tree_sitter::Language;
-│                        node_to_entry walker (the bulk of this file);
-│                        parse_markdown / heading_level / heading_text
-│                        helpers shared by markdown outline + search defs
-│
-├── index/           Pre-computed indexes used by the relational-query paths
-│   ├── mod.rs
-│   └── bloom.rs         Per-file Bloom filter for fast "does X contain Y?"
-│                        (BloomFilterCache wraps the per-file filters)
-│
-└── diff/            Structural diff
-    ├── mod.rs           DiffSource resolution; diff() pipeline orchestrator
-    ├── parse.rs         Parse unified diff text → FileDiff structs
-    ├── overlay.rs       FileDiff + on-disk source → structural FileOverlay
-    │                    (changed symbols with confidence scores);
-    │                    cross-file move detection
-    ├── matching.rs      Symbol identity matching across before/after
-    └── format.rs        FileOverlay → human-readable output
-```
-
-## Two entry surfaces
-
-Both surfaces produce the same string outputs from the same internals.
-The CLI is a thin shell around `lib.rs`; the MCP server is a thicker
-shell with its own concurrency model.
-
-### CLI (`src/main.rs`)
-
-A clap `derive`-style parser (`Cli` struct) accepts a free-form `query`
-plus flags. The mode is determined by mutually-exclusive flags
-(`--callers`, `--deps`, `--map`, `--mcp`, `--edit`, `--full`,
-`--expand`, `--section`). Three subcommands sit alongside the
-free-form path:
-
-- `tilth install <host>` — delegates to `install::run`.
-- `tilth diff [<source>]` — bypasses `lib.rs` entirely and goes
-  through `diff::resolve_source` + `diff::diff`.
-- `tilth overview` — prints the project fingerprint that the MCP
-  `initialize` response would inject.
-
-The default (no-subcommand) mode dispatches into `lib::run` (or
-`run_full`, `run_expanded`, `run_callers`, `run_deps`,
-`map::generate`) based on the active flags. The output is printed
-verbatim to stdout. JSON output (`--json`) emits a serde-serialized
-`SearchResult`; otherwise the human-readable formatter wins.
-
-`main.rs` also handles two operational concerns the MCP path doesn't
-touch: it detects terminal height via `TIOCGWINSZ` (so paging respects
-the actual terminal, not a stale 24-row fallback) and writes shell
-completions (`--completions <shell>`) using `clap_complete`.
-
-### MCP server (`src/mcp.rs`)
-
-Invoked as `tilth --mcp` (or `tilth --mcp --edit` for edit mode). The
-binary becomes a JSON-RPC server speaking newline-delimited messages
-over stdio. The body is a hand-rolled loop, not a framework.
-
-Startup (`mcp::run`) resolves a project root in priority order:
-explicit `--scope` argument > MCP `roots/list` response > nearest
-`package_root(cwd)` > `cwd`. The chosen root becomes the process's
-working directory, so every later tool call resolves relative paths
-against it. This was added specifically to handle MCP hosts (Codex was
-the documented case) that launch tilth with `cwd=/`.
-
-The request loop (`mcp.rs:139-219`) parses each line as JSON and hands
-off to `handle_request`, which switches on `method`. The handler
-recognises `initialize`, `tools/list`, `tools/call`, and `ping`;
-anything else returns a JSON-RPC `method not found` error. The two
-methods worth describing in detail:
-
-- `initialize` — emits `protocolVersion`, capabilities, `serverInfo`,
-  and an `instructions` string. The instructions are the
-  `SERVER_INSTRUCTIONS` constant, loaded at compile time via
-  `include_str!("../../prompts/mcp-base.md")` and rewritten on `fd3de77`
-  as a pre-flight gate naming the exact Bash commands and host tools to
-  avoid, with concrete `<bad>→<good>` rewrites. When
-  `TILTH_NO_OVERVIEW` is unset, `overview::fingerprint(cwd)` is
-  prepended — a project summary built in <250ms (a stderr warning fires
-  if it overruns).
-- `tools/list` — returns the tool schemas. `tools/call` is the workhorse
-  and goes through `handle_tool_call`.
-
-Tool dispatch is routed by name through `dispatch_tool` to
-`tool_read` / `tool_search` / `tool_files` / `tool_deps` / `tool_grok` /
-`tool_diff` / `tool_savings` / `tool_write` (the last only in edit mode).
-`dispatch_tool` gates on `DISPATCHABLE_TOOLS` before matching, and that
-list must equal what `tool_definitions` advertises in the same mode —
-`every_dispatchable_tool_is_advertised` in `mcp/bom_surfaces.rs` pins it.
-`tilth_map` is no longer reachable through MCP — its schema is omitted
-from `tools/list` and the dispatch stub has been removed. The CLI
-still has `tilth --map`; the MCP boundary was retired after benchmark
-data showed structural maps hurt agent task success rates.
-
-Concurrency: each `tools/call` spawns a worker thread, communicates via
-`mpsc::channel`, and waits with `recv_timeout`. The default per-tool
-timeout is 90s (`TILTH_TIMEOUT` env override). On timeout, the response
-goes back immediately with an `isError: true` payload; the worker thread
-is **abandoned** (not joined, not killed) — this is the safest option in
-Rust since cancelling a thread mid-tree-sitter-parse is unsound. A
-process-wide `ABANDONED_THREADS` counter logs to stderr once
-accumulation hits 3.
-
-Edit mode (`--edit`) appends an `EDIT_MODE_EXTRA` instruction block
-describing `tilth_write` and unlocks the `tilth_write` dispatch arm.
-
-## Query pipeline
-
-The whole search/read/glob/regex flow funnels through one function:
-`lib.rs::run_inner`. It is the single most useful place to set a
-breakpoint when learning the codebase.
-
-```
-        run / run_full / run_expanded
-                    ↓
-             ┌──────────────┐
-             │  run_inner   │
-             └──────┬───────┘
-                    │
-        classify(query, scope) → QueryType
-                    │
-            ┌───────┴───────┐
-            │               │
-   contains ',' &&     QueryType arms
-   2..=5 idents             │
-   (multi-symbol)           │
-            │       ┌───────┼─────────┐
-            │  FilePath   Glob    other QT
-            │       │       │         │
-            │   read_file  glob   use_expanded?
-            │       │       │       │       │
-            │       │       │      yes      no
-            │       │       │       ↓        ↓
-            │       │       │   run_query_   run_query_
-            │       │       │   expanded     basic
-            │       │       │       │        │
-            └───────┴───────┴───────┴────────┴────► budget::apply
-```
-
-`use_expanded` is `expand > 0 && QueryType is search-like`. Its purpose
-is to gate the inline-source paths from the outline-only paths: read
-queries (`FilePath`, `Glob`) ignore `--expand` because their output
-shape is already determined.
-
-The two dispatch helpers (`run_query_basic`, `run_query_expanded`) match
-on the `QueryType` arms. They look almost identical, but with two
-non-obvious twists:
-
-- **Single-word concept fallthrough.** `Concept(text)` (when
-  `text.contains(' ')` is false) drops into `single_query_search` in the
-  basic path: try `search_symbol_raw`; if it returned definitions
-  (concept queries prefer real defs), accept; otherwise try
-  `search_content_raw`; otherwise — if the original symbol search had
-  any usages even without definitions — fall back to those; otherwise
-  `NotFound` with a similar-file suggestion. The `Fallthrough` arm
-  (path-like-but-didn't-resolve queries) shares the same cascade with
-  `prefer_definitions: false` so any symbol match is accepted.
-- **Multi-word concept relaxation.** `Concept(text)` with whitespace
-  goes through `multi_word_concept_search`. First tries an exact-phrase
-  content search; on no hits, escapes each word and runs a relaxed
-  regex (`a.*b|b.*a` for two words; full OR for 3+). Then ranking's
-  `multi_word_boost` does the actual relevance lifting.
-
-The expanded path skips the cascades — `Concept` and `Fallthrough` go
-straight to `search_symbol_expanded`. The comment explains why: the
-expanded variant already carries the inline source so the
-definitions-vs-content distinction doesn't earn its keep.
-
-Multi-symbol search (`search_multi_symbol_expanded`) sits at the top of
-`run_inner`, before the `QueryType` dispatch. It activates when the
-query contains a comma, every comma-separated piece is an identifier
-(per `classify::is_identifier`), and the count is 2 to 5. Six or more
-identifiers are an explicit `InvalidQuery` error. Below 2 is "just look
-up the one symbol." This explicit gate prevents collisions with regex
-(`/foo,bar/`) and brace globs (`*.{rs,ts}`).
-
-Token budgeting (`budget::apply`) is a final filter applied to whatever
-string came out of the dispatch. It walks the output and snips off
-content past the budget; the entry-format header is preserved so the
-caller knows truncation happened.
-
-## Classification (`src/classify.rs`)
-
-Tilth's "what kind of query is this" decision is an 8-rule byte-pattern
-ladder, in priority order:
-
-1. **Slash-wrapped regex** — `/pattern/` with regex metacharacters
-   inside. Must come before glob detection because `[`, `{`, `*`
-   overlap. The metachar guard means `/src/` isn't misclassified as
-   regex when it's actually a path.
-2. **Glob** — contains `*`, `?`, `{`, or `[` and no spaces. The
-   no-spaces guard distinguishes real globs from content like
-   `import { X }`.
-3. **Path** — starts with `./` or `../`, or contains `/` without
-   spaces. If the resolved path exists, returns `FilePath`; otherwise
-   `Fallthrough` so the symbol/content cascades still get a shot.
-4. **Dotfile** — starts with `.`; check the filesystem for an exact
-   match (catches `.gitignore` etc.).
-5. **Pure numeric** — all ASCII digits → `Content` search (HTTP codes,
-   error numbers).
-6. **Bare filename** — has an extension or is a known
-   extensionless-name (README, Makefile, etc.); check the filesystem.
-7. **Identifier vs concept** — starts with letter/underscore/$/@, no
-   whitespace. `looks_like_exact_symbol` (case + length heuristics)
-   splits `Symbol` from `Concept`.
-8. **Multi-word phrase** — 2-4 simple words → `Concept`.
-
-When nothing else matches, the catch-all is `Content` (the query was
-typed by a user who didn't quote it, but it doesn't look like a path,
-glob, identifier, or short concept phrase, so treat it as a literal
-text search). The narrower `Fallthrough` variant is reserved for
-queries that *did* look path-shaped (rule 3) but failed to resolve on
-disk; downstream callers (`run_query_basic`, `run_query_expanded`)
-hand `Fallthrough` to the same single-symbol cascade as `Concept` but
-with `prefer_definitions: false`, so any symbol or content match is
-accepted.
-
-Classification is deliberately syntactic — no regex engine, no fuzzy
-matching — so adding a query type means adding a `QueryType` enum arm
-and one rule. The ordering encodes the precedence policy ("globs
-before paths," "regex first if metachars present," "filesystem only
-checked when the shape suggests a file").
-
-## Search subsystem (`src/search/`)
-
-The search subsystem is the largest area of code. The walker preamble
-(size gating + mtime + bloom filter) is factored into `bloom_walk.rs`
-so all relational paths share it; AST-scope walking is in `scope.rs`;
-cached tree-sitter `Query` objects live in `callee_query.rs`.
-
-### Walker and ignore policy (`mod.rs`)
-
-`walker(scope, glob)` builds an `ignore::WalkParallel` with tilth's
-opinionated defaults:
-
-- **Always-skipped directories** (`SKIP_DIRS`): build artifacts,
-  dependency caches, VCS internals — `.git`, `node_modules`, `target`,
-  `dist`, `build`, `__pycache__`, `vendor`, `.next`, `.venv`,
-  `.mypy_cache`, etc. ~30 entries.
-- **`.gitignore`, global gitignore, `.git/info/exclude`, and custom
-  `.ignore` files are all deliberately never consulted**
-  (`git_ignore(false)`, `git_global(false)`, `git_exclude(false)`,
-  `ignore(false)`). This is not an oversight: grep-style queries need
-  to see gitignored-but-locally-relevant files (docs/, configs,
-  generated code, per-engineer agent state) that a `.gitignore` would
-  hide from a normal directory listing. A per-project `.tilthignore`
-  override was proposed and **rejected 2026-07-03** — it would
-  special-case one tool's walker instead of fixing the underlying
-  need (which is `SKIP_DIRS`-style unconditional exclusion, already
-  covered above).
-- **Symlinks are followed** (`follow_links(true)`). This is the
-  upstream `feat: follow symlinks in all file walkers (#46)` change
-  and creates a known duplicate-match problem when a path is reachable
-  via multiple symlink chains — see [Open
-  threads](#open-architectural-threads).
-- **Threads**: `TILTH_THREADS` env, else `available_parallelism / 2`
-  clamped to `[2, 6]` — so at most 6 however large the machine. One
-  policy, in `util::worker_threads`, read by both the walkers and the
-  rayon pool.
-
-  Raising it costs **memory as well as CPU**: parses hold one
-  tree-sitter tree per thread, and a tree is ~26x its file's bytes for
-  ordinary source and ~65x for a line-dense one. That term used to
-  scale linearly with the thread count — ~448 MB at 32 threads on
-  ordinary 499 KB files, ~1.1 GB line-dense — and is now bounded by
-  `lang::parse_budget` instead. See `util::worker_threads` for the
-  measurements and #70.
-- **Parse memory**: `TILTH_PARSE_BUDGET_MB` (default 384) caps the
-  bytes of tree-sitter tree held concurrently, by reserving an
-  estimate per file before parsing and waiting when it would not fit.
-  The estimate is `source_bytes x 128` — per *byte*, because node
-  count is bounded by token count which is bounded by bytes, so the
-  ratio has a ceiling that holds by construction. A per-*line*
-  estimator shipped first and bounded nothing: bytes-per-line is
-  unbounded, so a minified bundle behind a license banner estimated
-  92 KB against a real 21 MB tree and the budget was inert on exactly
-  the input it existed to bound.
-
-  Inert at the default thread count on every shape measured; at
-  `TILTH_THREADS=32` it holds peak to 110-266 MB where it was
-  442-1093 MB, a 2.6-4.1x reduction for 15-29% wall. `0` disables it.
-  Deadlock-free by construction: a file whose estimate exceeds the
-  whole ceiling is still parsed, so a tiny ceiling degrades to serial
-  parsing rather than hanging. The default is *derived* — the smallest
-  multiple of 64 MiB admitting six worst-case parses — so it is
-  coupled to the thread clamp above and to the walks' 500 KB size
-  gate. See `lang::parse_budget`, and
-  `cargo run --release --example calibrate_parse_budget -- <dir>` to
-  re-derive the estimator constant.
-
-The glob filter, when present, is applied via `OverrideBuilder` —
-gitignore-style with whitelist, negation (`!`), and brace expansion.
-
-### Symbol search (`symbol.rs`)
-
-The biggest production-only file in the subsystem. Three layers stacked:
-
-1. **`search()`** — top-level entry. Walks files via `walker`, parses
-   each via `OutlineCache::get_or_parse` (cap: 500 KB), dispatches to
-   the right per-language definition extractor, runs a usage scan,
-   merges definitions + usages, ranks, facets (when >5 matches), and
-   computes `FacetTotals` from the pre-cap merged set. Returns a
-   `SearchResult`.
-2. **Per-language definition extraction**:
-   - `find_defs_treesitter` walks the tree-sitter tree and picks
-     definitions whose name field equals the query. Uses
-     `DEFINITION_KINDS` from `lang/treesitter.rs` (37 node-kind strings
-     spanning every supported grammar, plus three language-scoped
-     lists — see the `lang/` section).
-   - `find_defs_heuristic_buf` is a regex-free fallback for languages
-     without grammars (Dockerfile, Make).
-   - `find_defs_markdown_buf` handles ATX headings as
-     `def_weight = 30` definitions by walking `section` nodes from the
-     tree-sitter-md block grammar (no manual fence pre-pass needed —
-     the grammar owns the fenced/indented-code-block distinction).
-     Section span (`def_range`) comes from the section node's end
-     position; trailing blank lines are trimmed.
-3. **Usage matching** (`find_usages`) — line-level identifier
-   matching, with word-boundary checks to avoid substring false hits.
-   Each usage is annotated with its enclosing definition via
-   `scope::walk_to_enclosing_definition`. The `stratum_for_display`
-   sort key in `symbol.rs` ensures real code defs (weight ≥60) outrank
-   doc-heading defs (weight 30) when the display cap is binding.
-
-Both markdown paths (`read/outline/markdown.rs` for outlines and
-`find_defs_markdown_buf` for search defs) share the same parser and
-heading helpers via `lang/outline.rs::{parse_markdown, heading_level,
-heading_text}`. Each walks `section` nodes from the same tree, so the
-fence-state tracking that used to live in two places now lives at the
-parser level — adding a markdown edge case (lazy continuations, info
-strings, …) means teaching the helpers, not chasing copies.
-
-### Content / regex search (`content.rs`, regex paths)
-
-Both layers use the ripgrep crates (`grep-regex`, `grep-searcher`).
-Content search escapes the query into a regex literal and runs a
-case-sensitive search by default; regex search passes through verbatim
-with the `/pattern/` wrapper stripped. Both paths return a
-`SearchResult` with `definitions = 0` and all matches in `usages`. They
-do not populate `FacetTotals` (the `Default` zero-value is correct here
-because the renderer suppresses facet headers on zero totals).
-
-### Ranking (`rank.rs`)
-
-`sort(matches, query, scope, context)` runs a single-pass scoring loop
-using 11 boosts/penalties:
-
-- `basename_boost` — files whose basename matches the query rank
-  higher.
-- `definition_name_boost` — exact-vs-fuzzy match between `def_name` and
-  query.
-- `query_intent_boost` — heuristics like "looks like a test query."
-- `exported_api_boost` — public/exported defs outrank internals.
-- `multi_word_boost` — for relaxed multi-word queries, reward matches
-  containing more of the words.
-- Penalties: `fixture_penalty` (test fixtures), `non_code_penalty`
-  (markdown for code-shaped queries), `incidental_text_penalty` (the
-  word appearing in a comment but not as a symbol).
-- `scope_proximity` and `context_proximity` — closer-to-the-edited-file
-  matches outrank distant ones (the MCP `context` argument feeds this).
-- `recency` — recently-modified files outrank stale ones.
-
-### Faceting and truncation (`facets.rs`, `truncate.rs`, `strip.rs`)
-
-`facet_matches` partitions a `Vec<Match>` into five groups:
-`definitions`, `implementations`, `tests`, `usages_local`,
-`usages_cross`. "Local" means same package root as the primary
-definition (`lang::package_root`). The faceted output shows facet
-headers and per-facet limits.
-
-`truncate.rs` enforces those limits. Two display behaviors worth knowing:
-
-- `FacetTotals` on `SearchResult` lets the renderer print
-  `displayed/total` headers (`Definitions (10/24)`).
-- Per-facet hidden-count tails appear under each facet
-  (`... and 14 more definitions. Narrow with scope.`); the global
-  "more matches" tail is suppressed when faceting is active.
-
-`strip.rs` ("cognitive load stripping") prunes line-level noise from
-expanded source bodies — logging statements, redundant comments,
-consecutive blank lines — to fit more useful content in the same
-budget. Per-language rules in `StripLang` (Rust, Python, Go, JS/TS,
-Java/Kotlin/C#, C/C++).
-
-### Relational queries (`callers.rs`, `callees.rs`, `siblings.rs`, `deps.rs`, `blast.rs`)
-
-These produce derived views from the same walker + tree-sitter
-machinery:
-
-- **Callers** (`callers.rs`). `find_callers_batch` is the single
-  tree-sitter walk that resolves call sites for any number of target
-  symbols (1 to N) — `search_callers_expanded` calls it with a
-  one-element set, the deps / blast / 2nd-hop paths call it with the
-  full set. Each caller is annotated with its enclosing scope via
-  `scope::walk_to_enclosing_definition` so the user sees
-  `[caller: foo]` instead of just a line number. When the walk returns
-  empty, a small `target_seen_in_scope` helper does an mmap-based
-  literal scan so `no_callers_message` can distinguish typo from
-  "real symbol with no direct callers" (indirect dispatch, dead code,
-  framework registration).
-- **Callees** (`callees.rs`) — resolve outgoing calls inside a
-  definition body. Drives the `── calls ──` footer under each
-  expanded match. Cached `Query` compilation lives in
-  `callee_query.rs`.
-- **Siblings** (`siblings.rs`) — extract the surrounding outline
-  context (the entries immediately before and after the matched
-  definition). Compiles tree-sitter `Query` objects lazily and caches
-  them in a process-wide `LazyLock<Mutex<HashMap>>`. The cache key
-  uses the query string's pointer address (`&'static str`) so distinct
-  queries against the same language stay separated.
-- **Deps** (`deps.rs`) — `analyze_deps` is what `tilth_deps` runs.
-  Returns a `DepsResult` with `Uses` (local + external) and `Used by`.
-  `format_deps` does the human output. The external-dep stdlib
-  heuristic (`is_stdlib`) is per-language; module-path validation
-  (`is_valid_module_path`) avoids treating relative paths as packages.
-- **Blast** (`blast.rs`) — symbol-level blast radius for diff
-  workflows; called by `tilth_diff --blast`.
-
-### Glob (`glob.rs`)
-
-Thin wrapper that builds a walker with a single override pattern and
-emits `path  (~N tokens)` lines, sorted by relevance. The token
-estimate comes from `estimate_tokens(byte_len)` — `bytes / 4` ceiling
-division.
-
-## Read subsystem (`src/read/`)
-
-`read::read_file(path, section, full, cache, edit_mode)` is the
-gateway. The decision tree, in order:
-
-1. `metadata` errors → typed `TilthError::NotFound` /
-   `PermissionDenied` / `IoError` with a `suggest_similar` fallback
-   (Levenshtein on directory siblings).
-2. **Directory** → `list_directory` (sorted entries, file types).
-3. **Empty file** → header with `ViewMode::Empty`.
-4. **`section: Some(...)` or `sections: [...]`** → `read_ranges`.
-   Each range is either a line range (`"45-89"`) or a heading address
-   (`"## Architecture"`, resolved by `resolve_heading`'s walk over
-   tree-sitter-md `section` nodes — the same parser the search-side
-   `find_defs_markdown_buf` uses, so fenced and indented code blocks
-   never surface as headings). Single-section reads stay
-   shape-identical (no delimiter); multiple ranges share one `[section]`
-   header followed by per-block `─── lines X-Y ───` delimiters and are
-   emitted in user-supplied order — overlap is honored verbatim, no
-   coalescing. Returns the verbatim slice regardless of file size.
-5. **mmap + binary check** — `is_binary` looks for null bytes in the
-   first 512 bytes via `memchr`. Binary files emit just a header.
-6. **Generated** — by name (`Cargo.lock`, `package-lock.json`, etc.) or
-   content marker (`@generated`, `DO NOT EDIT`, `auto-generated`,
-   etc.).
-7. **Minified** — `.min.<ext>` convention or, for files >100KB, a
-   newline-density heuristic.
-8. **Full mode + oversized** — guard for `--full` on huge files. Caps
-   at `TILTH_FULL_SIZE_CAP` (default in `full_read_size_cap()`); above
-   the cap, returns the outline with a banner explaining how to
-   override.
-9. **Below the token threshold or `--full`** → return full content
-   (with `format::hashlines` if `edit_mode`, plain `number_lines`
-   otherwise).
-10. **Otherwise** → `outline::generate` per `FileType`, cached in
-    `OutlineCache::get_or_compute`.
-
-The `outline/` submodule dispatches on `FileType`:
-
-- `code.rs` — calls `lang::outline::walk_top_level` with the parsed
-  tree-sitter tree, formats `OutlineEntry` instances as `[start-end]
-  symbol_name signature`.
-- `markdown.rs` — ATX headings outline via tree-sitter-md `section`
-  walk (no manual fence pre-pass; the grammar handles fenced and
-  indented code blocks).
-- `structured.rs` — JSON/YAML/TOML "keys" view (top-level keys + their
-  shapes).
-- `tabular.rs` — CSV/TSV header + first/last few rows.
-- `test_file.rs` — describe/it grouping for test files.
-- `fallback.rs` — last-resort head/tail when nothing else applies.
-
-Two helpers feed the MCP layer:
-
-- `would_outline(path)` lets MCP decide whether to append related-file
-  hints (`"Related: foo.ts, bar.ts"`) — only meaningful when the user
-  is going to see an outline.
-- `imports::resolve_related_files` does the related-file resolution
-  for the same hint.
-
-## Language layer (`src/lang/`)
-
-`Lang` and `FileType` are carried through the type system so downstream
-code never re-detects file kind. Adding a language is mechanical — the
-compiler tells you every site to update:
-
-- Add an arm to the `Lang` enum (`types.rs`).
-- Add an extension match to `lang::detect_file_type`.
-- Add a tree-sitter binding to `lang::outline::outline_language` (or
-  return `None` to skip outlines).
-- Optionally add per-language strip rules in `search/strip.rs`.
-
-The set today is 18 languages: Rust, TypeScript, TSX, JavaScript,
-Python, Go, Java, Scala, C, C++, Ruby, PHP, Swift, Kotlin, C#, Elixir,
-Dockerfile, Make. Tree-sitter grammars exist for all but Dockerfile and
-Make.
-
-`lang::detection` is the heuristic layer:
-
-- `is_binary(buf)` — null byte in first 512 bytes (single SIMD
-  `memchr` pass).
-- `is_generated_by_name`, `is_generated_by_content` — lockfile names
-  and `@generated`/`DO NOT EDIT`-style markers (12 variants).
-- `is_minified_by_name`, `is_minified_by_content` — naming convention
-  - density check.
-
-`lang::treesitter::DEFINITION_KINDS` holds the node kinds tilth treats
-as definitions in *every* language (37 strings). It is not the whole
-answer: three companion lists are language-scoped, and
-`is_definition_node` consults them first —
-`C_FAMILY_DEFINITION_KINDS` (`field_declaration`, a class member in
-C/C++ but a struct field in Rust/Go/Java/C#),
-`RUBY_DEFINITION_KINDS` (`class`, `method`, `singleton_method`,
-`module`) and `GO_DEFINITION_KINDS` (`var_declaration`).
-
-**Adding a kind is not a line-noise edit**, which is what this said
-before and is how several cross-language defects shipped. A kind string
-is matched against every grammar tilth loads, and the bare words are
-shared: `class` is also the JS/TS class *expression*, `module` also a
-TypeScript ambient module whose `name` field is a string literal, and
-`var_declaration` also Scala's abstract member form. Registering those
-globally made a quoted string a symbol name and made a Scala `var` a
-definition while its `val` stayed a usage. Check ownership across
-grammars first — `definition_kinds_are_not_ambiguous_across_grammars`
-and `language_scoped_definition_kinds_do_not_leak` are where that gets
-pinned — and scope the kind to its language if it is shared.
-
-A kind also needs an arm in `lang/outline.rs`, not just registration
-here. `record_declaration` was added without one, so a C# record
-resolved in search and was absent from the outline — the two-walk
-drift the outline/definition parity tests exist to catch.
-
-`lang::package_root(path)` walks up looking for known manifests
-(`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, etc.) and is
-used by both ranking (`scope_proximity`) and faceting
-(`is_same_package`). It's also what the MCP server uses at startup to
-resolve a project root from cwd.
-
-## Caches and indexes
-
-Tilth keeps three pieces of state across calls. Lifetimes are
-deliberately scoped — only `OutlineCache`, `Session`, and
-`BloomFilterCache` survive between MCP requests.
-
-### `OutlineCache` (`cache.rs`)
-
-Two `DashMap` tables, both keyed by `(PathBuf, SystemTime)`:
-
-- `entries`: rendered outline strings (`Arc<str>`).
-- `parsed`: parsed tree-sitter trees (`Arc<ParsedFile>`,
-  carrying `Arc<String>` content, `tree_sitter::Tree`, and `Lang`).
-
-Entries are computed lazily via `get_or_compute` and `get_or_parse`.
-Both use the entry-API to avoid TOCTOU races. There is no eviction —
-`mtime` change on the keyed file means the old entry is never hit
-again, and idle entries simply sit there. For long-running MCP
-processes this is an O(touched files) cache; the trade-off is that a
-file repeatedly modified will accumulate stale entries until the
-process exits. In practice the working set of active files is small
-enough that this hasn't been a concern.
-
-The 500 KB ceiling on `get_or_parse` keeps tree-sitter parses from
-blowing up memory on generated TypeScript bundles or vendored
-single-file libraries. Above the cap, `get_or_parse` returns `None` and
-callers fall back to text-based heuristics.
-
-### `Session` (`session.rs`)
-
-Per-MCP-process state, all of it read by a tool a client can call: an
-`expanded` map keyed by `path:line` (with the file's mtime at expand
-time) so re-expanding a previously shown definition returns
-`[shown earlier]` instead of duplicating the source body, and two
-cumulative token counters that are the sole input to `tilth_savings`.
-
-It used to hold more — read counts, search counts, top queries and hot
-directories — whose only reader was the `tilth_session` tool. #86
-removed that tool, which left them write-only, so they went with it.
-Anything added here needs a reader a client can reach.
-
-Concurrency: `AtomicU64` for the token counters, `Mutex<HashMap>` for
-`expanded`. Poison handling is uniform via
-`unwrap_or_else(PoisonError::into_inner)` — tilth deliberately doesn't
-try to handle a poisoned mutex specially. Note this is no longer
-best-effort telemetry: `expanded` decides whether a client is shown a
-body or a `[shown earlier]` marker, so a lost write is a visible
-difference in output rather than a counter being off by one. Both
-writers refuse an abandoned request for that reason (see
-`cancel::worker_request_cancelled`).
-
-### `BloomFilterCache` (`index/bloom.rs`)
-
-Per-file Bloom filters that answer "does file X contain symbol Y?" in
-constant time. Used by `callers.rs` and `callees.rs` to skip files
-that can't possibly contain a referenced identifier, before the
-expensive tree-sitter parse. Identifier extraction is a byte-level
-state machine — fast enough to run on every cache miss without needing
-a tree-sitter pass.
-
-This is actively used in the relational-query paths (it's why
-`tilth_search kind:callers` doesn't take O(N files) tree-sitter parses
-on every query).
-
-## Diff and edit subsystems
-
-These two are separate from the search/read pipeline but share the same
-walker and tree-sitter infrastructure. Both are large enough to be
-peers of the search subsystem but stay quiet because they sit behind a
-single tool each.
-
-### Diff (`src/diff/`)
-
-`tilth_diff` (and the `tilth diff` CLI subcommand) ends up in
-`diff::diff`. The pipeline:
-
-1. **Resolve source** (`resolve_source`) — `DiffSource` is a
-   six-armed enum: `GitUncommitted` (default), `GitStaged`, `GitRef`
-   (any rev or rev range), `Files(a, b)` (file-to-file), `Patch(path)`
-   (read a `.patch` file), `Log(range)` (per-commit summaries).
-2. **`run_git_diff`** shells out to `git diff` with the right args
-   (or reads the patch file).
-3. **`parse::parse_unified_diff`** turns the raw text into
-   `Vec<FileDiff>` — header, hunks, lines.
-4. **`overlay::compute_overlay`** combines each `FileDiff` with the
-   on-disk source to produce a `FileOverlay` — a structural view of
-   changed *symbols* with confidence scores
-   (`MatchConfidence::High/Medium/Low/None`).
-5. **`overlay::cross_file_matching`** detects symbols moved between
-   files.
-6. **`overlay::signature_warnings`** flags signature changes that
-   might break callers.
-7. **Search filter** (`filter_by_search`) — narrows to symbols/files
-   matching a substring, if `--search` was passed.
-8. **Blast radius** (`compute_blast`) — for each signature-changed
-   symbol, list of impacted files, gated on `--blast`.
-9. **Format** — dispatched by scope shape: `format::format_overview`
-   (no scope), `format::format_file_detail` (single file scope), or
-   `format::format_function_detail` (`file:fn` scope). Marker line
-   prefixes are `[+]`/`[-]`/`[~]`/`[~:sig]`; the overview header is
-   budgeted via `budget::apply`.
-10. **Conflict detection** — only on `DiffSource::GitUncommitted`,
-    `overlay::detect_conflicts` scans each affected file for git
-    merge-conflict markers and `format::format_conflicts` appends the
-    findings to the output.
-
-`diff_log(range, scope, budget)` is a separate pipeline for `--log
-HEAD~5..HEAD` summaries — runs `git log --pretty + git show` per commit
-and emits a structural change list per commit.
-
-### Edit (`src/edit.rs`)
-
-Hash-anchored line edits. The `Edit` struct carries a start line
-and hash (`<line>:<hash>`), an end line and hash (equal to the start
-for single-line edits — the MCP `tool_write` parser fills these in
-when the JSON payload omits `end`), and a content string (empty =
-delete). `apply_edits` reads the file, hashes each line, validates
-that the supplied anchors match, and rewrites the file with the
-substituted content. The hash mismatch case is the primary safety: if
-the file changed since `tilth_read`, the agent gets a `HashMismatch`
-back with hashlined context around each failing site, and is forced
-to re-read.
-
-`EditResult` is the two-armed enum
-`Applied { diff, context } | HashMismatch(String)` — `diff` is a
-compact `-`/`+` rendering of every edit site, `context` is the
-hashlined window around each rewrite. The formatter (`format_diffs`,
-also in `edit.rs`) produces the diff string itself.
-
-The callee-callers warning lives one layer up. `mcp::tool_write`, on a
-successful `Applied` result, calls `search::blast::blast_radius` with
-the same `Edit` list and appends its output. The check is
-unconditional in MCP (every successful edit gets the warning); the
-`diff: true` argument controls whether the per-edit `-`/`+` block is
-shown alongside the hashlined context, *not* whether the blast
-radius runs.
-
-## MCP server (`src/mcp.rs`)
-
-(Briefly above, in detail here.)
-
-The MCP server is a single hand-rolled JSON-RPC loop reading
-newline-delimited JSON from stdin and writing to stdout. Three concerns
-beyond the surface API are worth understanding:
-
-**Roots discovery.** After answering `initialize`, if the client
-declared `roots` capability and `--scope` wasn't explicit, the server
-sends a `roots/list` request to the client. The client's response (if
-any) becomes the new working directory. This is what makes tilth work
-correctly with hosts that launch it from a non-project directory.
-
-**Per-request thread model.** Every `tools/call` is run on a fresh
-`std::thread::spawn`-ed worker. The main loop waits with
-`mpsc::recv_timeout` (90s default). On timeout, the response goes
-back; the worker is **abandoned**, not joined. There's a counter and
-a stderr warning at 3 abandoned threads. The reason this design is
-necessary: aborting a thread mid-tree-sitter-parse is unsafe, so
-"forget about it" is the only correct option short of a full async
-rewrite.
-
-**Tool definitions.** `tool_definitions(edit_mode)` returns the schemas
-emitted at `tools/list`. These are the canonical source for argument
-shapes; the in-process `dispatch_tool` and the per-tool functions
-(`tool_search`, `tool_read`, etc.) parse them by `serde_json::Value`
-lookups rather than typed structs.
-
-**Instructions injection.** The `SERVER_INSTRUCTIONS` constant is the
-strategic guidance every host gets at `initialize`. It lives in
-`prompts/mcp-base.md` and is wired in at compile time via
-`include_str!`. The text names exact bad commands
-(`Bash(grep/cat/find)`) and provides `<bad>→<good>` rewrites because
-agents kept reaching for those despite earlier "DO NOT use
-Grep/Read/Glob" rules. Edit mode appends an `EDIT_MODE_EXTRA` block
-from `prompts/mcp-edit.md` with the `tilth_write` instructions.
-`overview::fingerprint(cwd)` is prepended unless `TILTH_NO_OVERVIEW`
-is set — a brief summary of language counts, manifests, hot files,
-and git context.
-
-`AGENTS.md` at the repo root is the user-facing copy of these
-instructions for hosts that read prompts from disk rather than via
-the MCP `instructions` field. It is regenerated from the same
-`prompts/*.md` files via `scripts/regen-agents-md.sh`, so editing the
-markdown and re-running the script keeps both surfaces in lockstep.
-Byte-equality tests in `src/mcp/mod.rs` lock the runtime strings to
-their refactor baseline and flag accidental drift.
-
-## Cross-cutting modules
-
-A handful of small files cut across every subsystem.
-
-- **`format.rs`** — `file_header` / `binary_header` / `search_header`
-  produce the `# path (N lines, ~Mk tokens) [outline]`-style banners.
-  `number_lines(content, start)` and `hashlines(content, start)` are
-  the line-numbering / hash-anchored variants.
-- **`budget.rs`** — `apply(output, budget)` truncates a finished
-  output string to a token budget. Used by every entry point and tool.
-- **`error.rs`** — `TilthError` enum (`NotFound`, `PermissionDenied`,
-  `InvalidQuery`, `IoError`, `ParseError`) with `Display` impls that
-  format human-readable messages and include suggestions where
-  relevant.
-- **`types.rs`** — already covered above; the type alphabet that every
-  module speaks. `Match` / `SearchResult` / `FacetTotals` / `Lang` /
-  `FileType` / `ViewMode` / `OutlineEntry` / `OutlineKind` are the
-  ones that span many modules.
-
-## Auxiliary modules
-
-Three modules sit outside the search/read flow but are still
-user-facing.
-
-- **`overview.rs`** — `fingerprint(root)` walks files (depth 2),
-  detects primary language, parses the project manifest (`Cargo.toml`,
-  `package.json`, `go.mod`, `pyproject.toml`), reads `git` context
-  (`branch`, `uncommitted`, `recent commits`), and emits a few
-  hot-file lines. Wrapped in `catch_unwind` and a 250ms wall-clock
-  budget; warn-on-overrun via stderr. Output is the project summary
-  that the MCP `initialize` response prepends to `SERVER_INSTRUCTIONS`.
-- **`map.rs`** — `tilth --map` generates a structural codebase tree:
-  per-directory token estimates, top-level symbols per file, depth
-  control. CLI-only — the MCP boundary doesn't expose it (no schema
-  in `tools/list`, no dispatch arm).
-- **`install.rs`** — `tilth install <host>` writes tilth's MCP server
-  entry into a host's config file. Supports 22 hosts: claude-code,
-  cursor, windsurf, vscode, claude-desktop, opencode, gemini, codex,
-  amp, droid, antigravity, zed, copilot-cli, augment, kiro, kilo-code,
-  cline, roo-code, trae, qwen-code, crush, pi. Each host has its own
-  config-file location and JSON/TOML format quirks; `resolve_host`
-  returns a `HostInfo` that drives the right writer.
-
-## Extension points
-
-Concrete "if you wanted to change X, edit Y":
-
-- **Add a new language.** `Lang` arm in `types.rs` → extension match in
-  `lang::detect_file_type` → tree-sitter binding in
-  `lang::outline::outline_language`. The compiler will tell you what
-  else needs touching (the `match` over `Lang` in
-  `read/outline/code.rs::format_signature`, etc.). Optionally
-  per-language stripping rules in `search/strip.rs::detect_lang`.
-- **Add a new query type.** `QueryType` arm in `types.rs` → rule in
-  `classify::classify` (place by precedence) → match arms in
-  `lib::run_query_basic` and `lib::run_query_expanded` → handler in
-  `search/`.
-- **Add a new MCP tool.** Name in `mcp::DISPATCHABLE_TOOLS` → schema in
-  `mcp::tool_definitions(edit_mode)` → dispatch arm in
-  `mcp::dispatch_tool` → `tool_*` function near the others → row in
-  `mcp::bom_surfaces::SURFACES` with its arguments in `args_for`. The
-  first step is not optional: `dispatch_tool` gates on that list and
-  answers `unknown tool` before matching, so an arm without an entry is
-  unreachable. Skipping the second gives the inverse — a tool the
-  server answers and never announces, which is #86. Both directions are
-  asserted, per mode, so either omission fails the suite rather than
-  shipping. If the tool needs cross-call state, add it to the
-  `Session`/`OutlineCache` argument list and propagate — but only if a
-  tool a client can call will read it.
-- **Add a new search facet.** `FacetTotals` field in `types.rs` →
-  `FacetedResult` field + partition rule in `search/facets.rs` →
-  per-facet limit in `search/truncate.rs` → renderer entry in
-  `search/mod.rs::format_search_result`.
-- **Add a new outline strategy** (e.g. for a non-code structured
-  format). `FileType` arm in `types.rs` → extension match in
-  `lang::detect_file_type` → outline file in `read/outline/` →
-  dispatch arm in `read/outline/mod.rs`.
-- **Add a new edit policy** (e.g. structured-edit instead of
-  hash-anchored). New `Edit*` struct in `edit.rs`; new MCP tool
-  schema. The current `apply_edits` is small enough that adding a
-  variant rather than abstracting is the right move.
-- **Add an MCP host** for `tilth install`. New `HostInfo` arm in
-  `install::resolve_host`; choose the writer (`write_json_config` or
-  `write_toml_config`) that matches the host's config format.
-
-## Open architectural threads
-
-Material gaps the review surfaced. None are blocking; all are worth
-tracking.
-
-- **Canonical-path symlink dedup.** Upstream's
-  `feat: follow symlinks in all file walkers (#46)` set `follow_links(true)`
-  on every `WalkBuilder` to make monorepos / symlinked-dependency
-  layouts work. The `ignore` crate's cycle detection only catches
-  loops, not duplicate visits to the same inode — so a file reachable
-  via two paths (e.g. `.agents/RECENT.md` and `.claude/RECENT.md`
-  through a `.claude → .agents/` symlink) matches twice and the
-  post-search dedup misses (the *paths* differ). Workspace fix in
-  this repo: `.claude/` in `.tilthignore`. A more general fix would
-  be a canonical-path dedup at the `Walk` consumer or at
-  `format_search_result`. Worth a small upstream PR once thought
-  through; today it's a known workaround.
-
-- **MCP per-request thread model.** Every `tools/call` spawns a fresh
-  thread; on timeout the thread is abandoned. This is correct given
-  Rust's lack of safe thread cancellation, but it means a
-  pathological query (regex on a giant log file, `tilth_deps` on a
-  symbol with thousands of usages) leaks until process exit. The
-  abandoned-thread counter exists but only warns at 3; nothing
-  aborts the host process when leakage is excessive. Switching to
-  `tokio` with cooperative cancellation points inside the search
-  loop would fix this but is an invasive rewrite. Bounding the
-  walker (max files visited per call) is the lower-cost option and
-  would also prevent the underlying problem.
-
-- **No `OutlineCache` eviction.** Long-running MCP processes
-  accumulate cache entries indefinitely (one per `(path, mtime)`
-  pair touched). For practical workloads the working set stays
-  small enough that this hasn't surfaced, but a session that visits
-  thousands of distinct files would grow the cache without bound.
-  An LRU layer or an mtime-staleness sweeper at request boundaries
-  would be a small, targeted fix.
+# How tilth is built
+
+This is for someone who is about to change tilth. It explains how a question becomes an answer, where each part lives, and the decisions you would otherwise have to rediscover. What one module does is said in the `//!` heading it opens with, and the rules, with the tests that hold them, are in [CLAUDE.md](./CLAUDE.md).
+
+## The shape
+
+tilth is two crates in one Cargo workspace:
+
+- **`tilth-core`** (`crates/tilth-core`) reads code and returns data: languages, syntax trees, outlines, imports, the directory walk, call sites and file dependencies.
+- **`tilth`** (the root package) is the program: the command line, the MCP server, and everything that turns that data into text.
+
+The library prints nothing. A change to the words of an answer therefore stays in the program. Other projects use the library, so the items at its root are a public API, and `crates/tilth-core/tests/api.rs` pins them. What only the program uses is listed in `tilth_core::program`, which promises nothing to anyone else.
+
+Inside each crate, a module uses only those below it. `tests/structure/layers.rs` holds the order and says where a new module goes.
+
+### From question to answer
+
+Every tool works in the same four steps:
+
+1. **A door reads the request.** The command line (`src/main.rs`) and the MCP server (`src/mcp/tools/`, a file per tool) turn their arguments into the same request type. A request that makes no sense cannot be built: a section of a batch of files, for example.
+2. **`answer` does all the reading.** Files, git, the walk of the project. The result is plain data.
+3. **`fit` cuts the data to the token budget.**
+4. **`print` turns it into text.** It reads nothing, and tests delete the files before they print to prove it.
+
+A search is the best place to see this. Both doors call `search::answer`, so a breakpoint there catches everything.
+
+### The budget
+
+An answer has a budget of 24,000 tokens (`DEFAULT_BUDGET`) unless the caller gives another. A token is counted as four bytes.
+
+One rule holds for every tool: **a larger budget never shows less.** Each tool puts the pieces of its answer in one order, by how much each tells the reader, and `fit` keeps the longest beginning of that order that fits. The order does not depend on the budget, which is what makes the rule true. Headers, warnings and the line that says what was left out are always printed.
+
+An answer that leaves something out says how much, and how to get it.
+
+## The two doors
+
+### Command line
+
+`tilth <query>` has to guess what the query is. `src/classify.rs` does it by shape alone, in a fixed order of rules, and the order is the policy: a pattern between slashes comes before a glob, because `[` and `*` appear in both. The rules look at the disk only when the query is shaped like a file. Where the shape settles nothing, `search::answer` tries in turn: symbol, then text. `--kind` skips the guess.
+
+`run` in `main.rs` returns an `Output` or a `Failure`, and `main` alone prints and exits. Each exit code has one meaning, defined in `src/exit.rs`.
+
+### MCP server
+
+`src/mcp/` is a loop that reads one JSON message per line from stdin and answers them in order. It is written by hand and uses no framework. These decisions shape it:
+
+- **The server remembers nothing about what it has shown.** One server can serve a chat, its subagents and other chats, and none says what it still has in its context. A wrong "shown earlier" costs an agent a round trip or leaves it without the code, while a repeated answer costs its tokens once. So the same call gives the same answer. Within one answer, a body is printed once.
+- **A relative path needs a `root`.** The server cannot see the agent's working directory, so it refuses to guess.
+- **The project root** is `--scope`, or else the first usable folder the client names (`roots/list`), or else the project around the launch directory. Some hosts start the server in `/`. The file system's root and the home folder are never searched unless a call names them, since a walk of either only ends at the time limit.
+- **A call has 90 seconds.** Each runs on a thread of its own. Rust cannot stop a thread safely in the middle of a parse, so a late one is abandoned: its walks stop at their next file through a shared flag (`Cancel`), and the server refuses new calls while 8 abandoned threads still run.
+- **A write is never abandoned.** The agent would be told that it failed, and then write twice. `tilth_write` runs to its end, and only its search for affected callers has the time limit.
+- **A panic costs one call.** It is caught, and the server goes on. This needs the release profile to unwind.
+
+An argument that a tool does not know is refused, with the nearest one it does. The names come from the schemas in `src/mcp/tools/definitions.rs`, and a test compares those with what each tool reads.
+
+The instructions every agent receives are in `prompts/`. They open with a short summary of the project (`src/overview/`), which stops after 250 ms and leaves out what it has not finished.
+
+## Reading code
+
+### Languages
+
+Each language has a file in `crates/tilth-core/src/lang/`. Its `LangSpec` holds everything that is true of that language alone: file endings, grammar, what defines a name, what a call looks like, how imports resolve, where tests are. Shared code asks `spec(lang)` and never which language it has. `tests/structure/languages.rs` fails on any that does.
+
+What a syntax node defines is a table, `Definitions`. A row pairs a kind of node with a `Thing`: a function, a class, a field. The label, the rank and the outline's word for it follow from the thing. Search, outlines and the scope of a line all read this one table, so they cannot disagree about what a definition is.
+
+### Parsing
+
+All parsing goes through `parser::tree`, and that of code through `Parsed`, which gives the parser spaces for the macros of C and C++ that their grammars misread (`lang/macros.rs`). It guards against three things a grammar can do:
+
+- **Run away on broken input.** 57 bytes once took the Kotlin grammar 37 seconds. The parser's work is counted and stopped at a limit. It counts work and not time, so that a file gives the same answer on any machine.
+- **Nest too deeply.** tilth walks trees by recursion, and an overflowing stack ends the process. A tree of more than 1,000 levels is refused. The deepest of 36,000 real files had 742.
+- **Lose its way in a merge conflict.** The text is parsed again without the conflict markers, with both sides or with the one that reads best. An answer names a side that could not be read.
+
+Code over 1 MB is not parsed, nor any other file over 500 KB, generated and minified code among them. If one contains the name you look for, the answer says so. Text search has no such limit.
+
+Bytes become text in one place (`source::into_text`). A zero byte in the first 512 means a binary file, and in any other file, bytes that are not UTF-8 become `U+FFFD`. An edit reads strictly and refuses such a file, because it has to write it back.
+
+### Walking the project
+
+All walks use `search/walk.rs`, so every tool sees the same files. Build and dependency folders are skipped. `.tilthignore` always counts. `.gitignore`, `.p4ignore` and `.ignore` count unless the caller turns them off, because a large tree holds more generated files than source. `search/ignored.rs` reads them all, and an answer that found nothing says when they hid something. A `glob` can narrow a walk, and can never bring back what is ignored.
+
+Walks run in parallel and return their results in path order. The same question gives the same bytes every time, and totals are exact.
+
+### Caches
+
+Two caches live between calls: syntax trees and outlines (`cache.rs`), and a small filter per file that says which names it cannot contain (`bloom.rs`). The filter spares most files a parse.
+
+Both answer only for the exact text they were made from, checked by a fingerprint of the text. Modification times are not trusted: `cp -p` and `tar -x` change a file and set the old time back. Each cache has a size limit, and starts over when it reaches it.
+
+## Finding things
+
+### Symbols
+
+A symbol search reads every file once. It collects definitions from the syntax tree and other uses of the name as whole words. `Context.reset` is split into an owner and a name; the owner can be a type, a module or a file.
+
+`rank.rs` orders the matches. A definition in the project's own code comes before one in a test or example, whatever their scores, and definitions come before uses.
+
+### Calls, and what a name means
+
+tilth does not know types, so it cannot always know which function a call reaches. How sure it is depends on how the call is written:
+
+| The call | What tilth concludes |
+|---|---|
+| `run()`, `till.open()` where `till` is a module | what the file defines or imports under that first name |
+| `self.run()`, `this.run()` | a method of the type around the call |
+| `pool.get()` on a value | only the name is known: the answer is marked `by name` |
+
+An import can also rule a call out. `errors.New()` in a file that imports Go's own `errors` is no call of the project's `New`. It is left out and counted in one line. When in doubt, a call stays in.
+
+The same rules serve callers, callees, `grok`, dependencies and the warning after an edit. They live in `crates/tilth-core/src/search/`: `scope.rs` for what is around a line, `form.rs` for what the form of a call says, `leads.rs` for where imports lead, and `deps/bound.rs` for names a file gives a meaning of its own.
+
+### Dependencies
+
+`deps` answers two questions about a file. What it uses comes from its imports, resolved to files by the rules of its language, with the names it takes from each. What uses it takes two walks: one finds the files that import it, also through files that pass its names on, and one finds the files that call its names or use its types.
+
+Each row says how sure it is: `imports it`, `same package` or `by name`. In Java, Kotlin, Scala, C#, PHP and Elixir an import names a type or a package and no file, so tilth ties uses to the target by package and name, and says that the imports themselves were not looked up.
+
+A quoted C or C++ include is a path from a folder that only the build knows. tilth looks beside the file, and then in the folders above it and an `include` or `inc` there. In an Unreal module it looks up to the module's own folder, then in what the other modules of its plugin, project and engine show in `Public`, `Classes` and `Internal`, and only then above the module. The nearest header is the one. An include that no file, or more than one equally near, fits is listed as unresolved. A `*.generated.h` is as a rule one of these: the build writes it elsewhere. `crates/tilth-core/src/lang/c/includes.rs` holds the order.
+
+## Showing files
+
+A file read is shown whole when it is small (about 6,000 tokens) and as an outline when it is large, if the outline saves enough to be worth it. `src/read/file.rs` decides, from cheap checks to dear ones: is it there, is it empty, is it binary, generated or minified by its first bytes, and only then is it read whole. Sections and logs are streamed, so a file of several gigabytes costs little memory.
+
+JSON, YAML and TOML have a reader of their own (`crates/tilth-core/src/data/`). They are no `Lang`, or a YAML key named `run` would turn up as a definition of `run`.
+
+## Changes
+
+### Diff
+
+`src/diff/` asks git for the changed lines, outlines both versions of each file, and matches their symbols: by name, then by the same text, then by similar text. This is how it can tell a renamed or moved function from a deleted one. Each changed line belongs to the innermost symbol that holds it.
+
+All git commands go through `src/git.rs`. It pins the settings that change git's output, so your configuration never changes an answer, and it keeps text from a caller apart from options.
+
+Where git finds no repository, `src/p4.rs` looks for a Perforce workspace. It gives the opened files and their old texts, and `src/diff/perforce.rs` compares the lines itself, so each file is fetched once and no diff program from your `P4DIFF` is started. From there on both take the same path.
+
+### Write
+
+An edit names lines by number and by a short hash of their text (`42:a3f`). If the hash no longer matches, nothing is written and the agent sees the lines as they are now. The file is compared again just before the new version takes its place.
+
+Every write must land inside the call's `scope` or `root`, or else the server's root. `place.rs` checks it after following links, and no write can be made without its answer. One failed file does not stop the others.
+
+After an edit, tilth reports syntax errors the edit introduced, and callers of any function whose signature it changed (`src/blast.rs`). That search stops at 50 calls per function to stay fast, and then says `at least`.
+
+## Errors
+
+A failure is a typed value from where it happens to the door that prints it. `tests/typed_errors.rs` holds this. Only a door turns it into words, and the type decides the exit code.
+
+## Adding something
+
+| To add | Do this |
+|---|---|
+| a language | Add it to `Lang` in `types.rs`, write `lang/<name>.rs`, and add its arm in `lang/table.rs` and its place in `tests/structure/layers.rs`. The build fails until every question about it is answered. Then add a source to `tests/definitions/` and one to `crates/tilth-core/tests/calls/`. |
+| an MCP tool | Its schema in `definitions.rs`, its arm in `dispatch_tool`, and its door in `src/mcp/tools/`. Give it the four steps above. |
+| a kind of query | A variant of `Find`, its rule in `classify.rs`, and its arm in `search::answer`. |
+| an agent for `tilth install` | A row in `HOSTS` (`src/install/hosts.rs`) and a line in `guide/agents.md`. |
+| a data format | A variant of `DataFormat`, and a file beside `data/toml.rs`. |
+
+## Known limits
+
+- **A file reached by two paths matches twice.** Walks follow symbolic links, and two paths to one file are two files to them. Name one of the paths in `.tilthignore`.
+- **Work that is not a walk cannot be stopped.** After a time limit, a git command or the parse of one file runs to its end, and a p4 command to its own limit, on its abandoned thread.

@@ -2,7 +2,7 @@
 name = "tilth-fuzz"
 version = "0.0.0"
 publish = false
-edition = "2021"
+edition = "2024"
 
 [package.metadata]
 cargo-fuzz = true
@@ -30,6 +30,20 @@ bench = false
 [[bin]]
 name = "diff_parse"
 path = "fuzz_targets/diff_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edit"
+path = "fuzz_targets/edit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "budget"
+path = "fuzz_targets/budget.rs"
 test = false
 doc = false
 bench = false

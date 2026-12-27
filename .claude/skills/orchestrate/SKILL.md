@@ -28,7 +28,7 @@ The orchestrator plans, briefs, reviews, merges and talks to the user. Subagents
 
 ## Per branch
 
-1. Check that it is clean, pushed and contains `origin/main`. Open the PR.
+1. Check that it is clean, pushed and contains `origin/main`. Open the PR against `main`.
 2. Call `cross_model_review` with `session` = the branch name, `root` = the worktree path, and instructions saying why, what changed, what to scrutinize and what wasn't run. Collect with `cross_model_review_result`. A review takes 5 to 20 minutes or more.
 3. On `changes_requested`, fix the findings that hold and explain the wrong ones in the next round, on the same session, until `converged`. If rounds keep finding narrower problems in an optional part, cut that part.
 4. On `converged`, check that the `cross-review` status is on the PR's head commit. If the commit was pushed after the review, `cross_model_review_attest` posts it.

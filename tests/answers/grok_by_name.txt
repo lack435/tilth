@@ -1,0 +1,13 @@
+# grok: Pinger.ping [net/ping.py:2]
+
+## signature
+def ping(self, host)
+
+## body
+    def ping(self, host):
+        return host
+
+## callers (1)
+> By name: what a call of `ping` is called on is not checked, so it may be another definition of the name.
+  net/check.py
+    [2]   in check()

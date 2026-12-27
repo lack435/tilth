@@ -1,0 +1,5 @@
+# Diff: uncommitted — 1 file (~34 tokens)
+
+## build/out_000.txt (+1/−0, untracked)
+
+... truncated: 1 untracked file left out. Narrow with scope.

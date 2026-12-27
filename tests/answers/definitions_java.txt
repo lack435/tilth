@@ -1,0 +1,90 @@
+                                            search                      scope                           outline
+// class_declaration
+class Ledger {                              Ledger 100                  class Ledger                    Class Ledger
+}                                           -                           class Ledger                    -
+
+// method_declaration
+class Bank {                                Bank 100                    class Bank                      Class Bank
+void open() {                               open 100                    function Bank.open              Function open
+work();                                     -                           function Bank.open              -
+}                                           -                           function Bank.open              -
+Bank() {                                    Bank 60                     function Bank.Bank              Function Bank
+work();                                     -                           function Bank.Bank              -
+}                                           -                           function Bank.Bank              -
+}                                           -                           class Bank                      -
+
+// field_declaration
+class Purse {                               Purse 100                   class Purse                     Class Purse
+int coins, notes;                           coins 70, notes 70          class Purse                     -
+}                                           -                           class Purse                     -
+
+// record_declaration
+record Line(int amount) {                   Line 100                    class Line                      Class Line
+}                                           -                           class Line                      -
+
+// annotation_type_declaration
+@interface Audited {                        Audited 100                 interface Audited               Interface Audited
+int LEVEL = 1;                              LEVEL 80                    const Audited.LEVEL             Constant LEVEL
+}                                           -                           interface Audited               -
+
+// interface_declaration
+interface Audit {                           Audit 100                   interface Audit                 Interface Audit
+void check();                               check 50                    function Audit.check            Function check, bodiless
+}                                           -                           interface Audit                 -
+
+// constant_declaration
+interface Limits {                          Limits 100                  interface Limits                Interface Limits
+int LIMIT = 1;                              LIMIT 80                    const Limits.LIMIT              Constant LIMIT
+}                                           -                           interface Limits                -
+
+// enum_declaration
+enum Side {                                 Side 100                    enum Side                       Enum Side
+LEFT;                                       LEFT 70                     enum Side                       -
+void turned() {                             turned 100                  function Side.turned            Function turned
+}                                           -                           function Side.turned            -
+}                                           -                           enum Side                       -
+
+// class_declaration
+class Outer {                               Outer 100                   class Outer                     Class Outer
+void locals() {                             locals 100                  function Outer.locals           Function locals
+int localVar = 1;                           -                           function Outer.locals           -
+class Nested {}                             Nested 100                  class Outer.Nested              -
+}                                           -                           function Outer.locals           -
+}                                           -                           class Outer                     -
+
+// constructor_declaration
+class Vault {                               Vault 100                   class Vault                     Class Vault
+Vault() {                                   Vault 60                    function Vault.Vault            Function Vault
+work();                                     -                           function Vault.Vault            -
+}                                           -                           function Vault.Vault            -
+}                                           -                           class Vault                     -
+
+// import_declaration
+import java.util.List;                      -                           -                               Import import java.util.List;
+
+// compact_constructor_declaration
+record Coin(int worth) {                    Coin 100                    class Coin                      Class Coin
+Coin {                                      Coin 60                     function Coin.Coin              Function Coin
+work();                                     -                           function Coin.Coin              -
+}                                           -                           function Coin.Coin              -
+}                                           -                           class Coin                      -
+
+// annotation_type_element_declaration
+@interface Priced {                         Priced 100                  interface Priced                Interface Priced
+int amount() default 1;                     amount 50                   function Priced.amount          Function amount, bodiless
+}                                           -                           interface Priced                -
+
+// constant_declaration
+interface Bounds {                          Bounds 100                  interface Bounds                Interface Bounds
+int FLOOR = 1, CEILING = 2;                 CEILING 80, FLOOR 80        const Bounds.FLOOR              Constant FLOOR, CEILING
+}                                           -                           interface Bounds                -
+
+// enum_constant
+enum Coin {                                 Coin 100                    enum Coin                       Enum Coin
+PENNY, DIME,                                DIME 70, PENNY 70           enum Coin                       -
+@Deprecated NOTE(5) {                       NOTE 70                     enum Coin                       -
+int worth() {                               worth 100                   function Coin.worth             -
+return 5;                                   -                           function Coin.worth             -
+}                                           -                           function Coin.worth             -
+};                                          -                           enum Coin                       -
+}                                           -                           enum Coin                       -

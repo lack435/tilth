@@ -1,0 +1,35 @@
+and_a_project_directory_with_another_long_name/      ~17.8k tokens   284 files
+├── core/      ~1.2k tokens   3 files
+│   ├── context.rs      ~29 tokens
+│   ├── engine.rs      ~1.1k tokens
+│   └── router.rs      ~24 tokens
+├── lib.rs      ~4 tokens
+├── pkg_00/      ~1.5k tokens   20 files
+│   ├── use_000.rs      ~295 tokens
+│   ├── use_001.rs      ~62 tokens
+│   ├── use_002.rs      ~62 tokens
+│   ├── use_003.rs      ~62 tokens
+│   ├── use_004.rs      ~62 tokens
+│   ├── use_005.rs      ~62 tokens
+│   ├── use_006.rs      ~62 tokens
+│   ├── use_007.rs      ~62 tokens
+│   ├── use_008.rs      ~62 tokens
+│   ├── use_009.rs      ~62 tokens
+│   ├── use_010.rs      ~63 tokens
+│   ├── use_011.rs      ~63 tokens
+│   ├── use_012.rs      ~63 tokens
+│   └── ... 7 more files
+├── pkg_01/      ~1.2k tokens   20 files
+├── pkg_02/      ~1.3k tokens   20 files
+├── pkg_03/      ~1.2k tokens   20 files
+├── pkg_04/      ~1.5k tokens   20 files
+├── pkg_05/      ~1.3k tokens   20 files
+├── pkg_06/      ~1.3k tokens   20 files
+├── pkg_07/      ~1.3k tokens   20 files
+├── pkg_08/      ~1.5k tokens   20 files
+├── pkg_09/      ~1.3k tokens   20 files
+├── pkg_10/      ~1.3k tokens   20 files
+├── pkg_11/      ~1.3k tokens   20 files
+└── tests/      ~850 tokens   40 files
+
+... truncated: 267 files left out (budget: 400). Raise budget, or narrow with scope.

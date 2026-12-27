@@ -1,0 +1,79 @@
+                                            search                      scope                           outline
+<?php                                       -                           -                               -
+
+// function_definition
+function post() {                           post 100                    function post                   Function post
+work();                                     -                           function post                   -
+}                                           -                           function post                   -
+
+// class_declaration
+class Ledger {                              Ledger 100                  class Ledger                    Class Ledger
+}                                           -                           class Ledger                    -
+
+// method_declaration
+class Bank {                                Bank 100                    class Bank                      Class Bank
+function open() {                           open 100                    function Bank.open              Function open
+work();                                     -                           function Bank.open              -
+}                                           -                           function Bank.open              -
+}                                           -                           class Bank                      -
+
+// property_declaration
+class Purse {                               Purse 100                   class Purse                     Class Purse
+private $coins, $notes;                     coins 70, notes 70          property Purse.coins            Property coins, notes
+}                                           -                           class Purse                     -
+
+// const_declaration
+class Limits {                              Limits 100                  class Limits                    Class Limits
+const LEFT = 1, RIGHT = 2;                  LEFT 80, RIGHT 80           const Limits.LEFT               Constant LEFT, RIGHT
+}                                           -                           class Limits                    -
+
+// const_declaration
+const LIMIT = 1;                            LIMIT 80                    const LIMIT                     Constant LIMIT
+
+// interface_declaration
+interface Audit {                           Audit 100                   interface Audit                 Interface Audit
+function check();                           check 50                    function Audit.check            Function check, bodiless
+}                                           -                           interface Audit                 -
+
+// trait_declaration
+trait Report {                              Report 100                  trait Report                    Trait Report
+}                                           -                           trait Report                    -
+
+// enum_declaration
+enum Side {                                 Side 100                    enum Side                       Enum Side
+case Left;                                  Left 70                     enum Side                       -
+function turned() {                         turned 100                  function Side.turned            Function turned
+}                                           -                           function Side.turned            -
+}                                           -                           enum Side                       -
+
+// namespace_definition
+namespace Books {                           Books 70                    module Books                    Module Books
+function inside() {}                        inside 100                  function Books.inside           Function inside
+}                                           -                           module Books                    -
+
+// const_declaration
+function locals() {                         locals 100                  function locals                 Function locals
+const LOCAL_CONST = 1;                      -                           function locals                 -
+function nested() {}                        nested 100                  function nested                 -
+}                                           -                           function locals                 -
+
+// use_declaration
+class Counter {                             Counter 100                 class Counter                   Class Counter
+use Report;                                 -                           class Counter                   Import use Report;
+}                                           -                           class Counter                   -
+
+// namespace_use_declaration
+use Books\Shelf;                            -                           -                               Import use Books\Shelf;
+
+// namespace_definition
+namespace Books\Till {                      Till 70                     module Books\Till               Module Books\Till
+class Drawer {                              Drawer 100                  class Books\Till.Drawer         Class Drawer
+function open() {}                          open 100                    function Drawer.open            Function open
+}                                           -                           class Books\Till.Drawer         -
+}                                           -                           module Books\Till               -
+
+// enum_case
+enum Coin: int {                            Coin 100                    enum Coin                       Enum Coin
+case Penny = 1;                             Penny 70                    enum Coin                       -
+case Dime = 2;                              Dime 70                     enum Coin                       -
+}                                           -                           enum Coin                       -
