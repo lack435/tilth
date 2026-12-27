@@ -46,9 +46,8 @@ pub fn read_head(reader: impl Read) -> io::Result<Vec<u8>> {
     read_prefix(reader, HEAD_WINDOW)
 }
 
-/// Check filename against known generated/lock files.
-#[must_use]
-pub fn is_generated_by_name(name: &str) -> bool {
+/// Check filename against known lock files.
+pub(crate) fn is_lockfile(name: &str) -> bool {
     matches!(
         name,
         "package-lock.json"
@@ -68,7 +67,7 @@ const GENERATED_STEMS: &[&str] = &[".gen", ".generated", ".g", ".designer", ".pb
 
 /// Whether a code file's `name` is one a generator gives, in any letter case:
 /// `Actor.generated.h`, `Form.Designer.cs`, `api_pb2.py`.
-pub(crate) fn is_generated_code_by_name(name: &str) -> bool {
+pub(crate) fn is_generated_code(name: &str) -> bool {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let stem = stem.to_ascii_lowercase();
     GENERATED_STEMS.iter().any(|end| stem.ends_with(end))
@@ -169,10 +168,10 @@ mod tests {
             "Form.Designer.cs",
             "api_pb2.py",
         ] {
-            assert!(is_generated_code_by_name(name), "{name}");
+            assert!(is_generated_code(name), "{name}");
         }
         for name in ["Actor.h", "generated.cpp", "oxygen.cpp", "Designer.cs"] {
-            assert!(!is_generated_code_by_name(name), "{name}");
+            assert!(!is_generated_code(name), "{name}");
         }
     }
 

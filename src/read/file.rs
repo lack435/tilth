@@ -17,6 +17,7 @@ use crate::format;
 use crate::types::{ViewMode, estimate_tokens};
 use tilth_core::program::cache::OutlineCache;
 use tilth_core::program::detection;
+use tilth_core::program::lang::is_generated;
 use tilth_core::program::source::{OpenFile, is_binary, strip_bom, strip_bom_bytes};
 use tilth_core::{FileType, detect_file_type, detect_file_type_with_content};
 
@@ -96,7 +97,7 @@ impl Asked<'_> {
         }
         let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let generated =
-            detection::is_generated_by_name(name) || detection::is_generated_by_content(head);
+            is_generated(self.path, byte_len) || detection::is_generated_by_content(head);
         let dense = byte_len >= detection::MINIFIED_CHECK_THRESHOLD
             && detection::is_minified_by_content(head);
         let mode = if generated {

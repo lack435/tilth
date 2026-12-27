@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use rayon::prelude::*;
-use tilth_core::program::lang::outline_language;
+use tilth_core::program::lang::{is_generated, outline_language};
 use tilth_core::program::source::strip_bom;
 use tilth_core::{FileType, detect_file_type_with_content};
 
@@ -88,6 +88,11 @@ pub(super) fn compute_overlay(file_diff: &FileDiff, texts: &Texts) -> Unlinked {
         }
         Ok((old, new)) => {
             let old_path = file_diff.old_path.as_deref().unwrap_or(&file_diff.path);
+            let len = old.len().max(new.len()) as u64;
+            if is_generated(&file_diff.path, len) {
+                overlay.is_generated = true;
+                return overlay.into();
+            }
             let (old, new_text) = (strip_bom(&old), strip_bom(&new));
             let changes = symbol_changes(old_path, &file_diff.path, old, new_text);
             (changes, new)

@@ -1378,3 +1378,51 @@ fn a_large_source_file_is_searched_and_other_large_files_are_named() {
     let note = "3 files over 500 KB contain `WantedCall` and were not searched: ";
     assert!(callers.contains(note), "{callers}");
 }
+
+/// Search took a large `Foo.gen.cpp` for generated, and a read and a diff did
+/// not. One of usual size is read, searched and diffed as any other file.
+#[test]
+fn a_large_generated_file_is_generated_to_every_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        let out = Command::new(program)
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let tilth = |args: &[&str]| run(env!("CARGO_BIN_EXE_tilth"), args);
+    let write = |name: &str, body: &str, lines: usize| {
+        let filler = "// A line that fills the file.\n".repeat(lines);
+        let text = format!("void In{body}() {{ {body}(); }}\n{filler}");
+        std::fs::write(dir.path().join(name), text).unwrap();
+    };
+    run("git", &["init", "-q"]);
+    write("Large.gen.cpp", "Before", 30_000);
+    write("Small.gen.cpp", "Before", 3);
+    run("git", &["add", "."]);
+    let identity = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    run("git", &[&identity[..], &["commit", "-qm", "a"]].concat());
+    write("Large.gen.cpp", "After", 30_000);
+    write("Small.gen.cpp", "After", 3);
+
+    let large = tilth(&["Large.gen.cpp"]);
+    assert!(large.contains("generated"), "{large}");
+    assert!(!large.contains("InAfter"), "{large}");
+    let small = tilth(&["Small.gen.cpp"]);
+    assert!(small.contains("void InAfter()"), "{small}");
+
+    let found = tilth(&["InAfter", "--kind", "symbol"]);
+    assert!(found.contains("Small.gen.cpp:1-1 [definition]"), "{found}");
+    assert!(found.contains("not searched: Large.gen.cpp"), "{found}");
+
+    let diff = tilth(&["diff"]);
+    let (large, small) = diff.split_once("## Small.gen.cpp").unwrap();
+    assert!(
+        large.contains("Large.gen.cpp (+1/\u{2212}1, generated)"),
+        "{diff}"
+    );
+    assert!(!large.contains("InAfter"), "{diff}");
+    assert!(small.contains("InAfter"), "{diff}");
+}

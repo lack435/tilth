@@ -4,8 +4,6 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::str::Lines;
 
-use tilth_core::program::detection::is_generated_by_name;
-
 #[derive(Debug)]
 pub(crate) struct FileDiff {
     pub path: PathBuf,
@@ -82,11 +80,10 @@ pub(crate) enum DiffLineKind {
     Removed,
 }
 
-/// A lockfile or other file a tool writes, by its name.
+/// Whether the name alone says that a tool writes the file, whatever its size.
+/// A patch does not give the size: `compute_overlay` asks again with it.
 pub(super) fn is_generated(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(is_generated_by_name)
+    tilth_core::program::lang::is_generated(path, 0)
 }
 
 /// Parse a unified diff into a list of `FileDiff`s. A file starts at a

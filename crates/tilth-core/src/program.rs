@@ -27,13 +27,14 @@ pub mod deps {
 }
 pub mod detection {
     pub use crate::lang::detection::{
-        MINIFIED_CHECK_THRESHOLD, is_generated_by_content, is_generated_by_name,
-        is_minified_by_content, is_minified_by_name, read_head, read_prefix,
+        MINIFIED_CHECK_THRESHOLD, is_generated_by_content, is_minified_by_content,
+        is_minified_by_name, read_head, read_prefix,
     };
 }
 pub mod lang {
     pub use crate::lang::{
-        is_too_large, outline_language, package_root, refine_lang, test_convention, test_dir,
+        is_generated, is_too_large, outline_language, package_root, refine_lang, test_convention,
+        test_dir,
     };
 }
 pub mod lines {
