@@ -331,6 +331,20 @@ fn a_part_of_a_tree_stands_for_all_of_it() {
     assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Cpp, 400)));
 }
 
+/// A walk that stops early has seen the build rules of the modules and little
+/// of what is in them.
+#[test]
+fn the_build_rules_of_modules_do_not_name_the_language() {
+    let mut files = vec![
+        "Source/Game.Target.cs".to_owned(),
+        "Source/a.cpp".to_owned(),
+    ];
+    files.extend((0..5).map(|n| format!("Source/m{n}/m{n}.Build.cs")));
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let tmp = tree_of_files(&files);
+    assert_eq!(primary_of(tmp.path(), COUNT_CAP), Some((Lang::Cpp, 1)));
+}
+
 /// Generated and other people's code names a project's language only where
 /// there is no other code, and counts among the files of that language.
 #[test]

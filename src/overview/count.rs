@@ -224,6 +224,7 @@ fn visit(
                     tree.add(at, entry.path);
                 } else if let FileType::Code(lang) = detect_file_type(&entry.path) {
                     let path = entry.path;
+                    let is_own = is_own && !is_build_rule(&path);
                     files.push(File { path, lang, is_own });
                 }
             }
@@ -232,6 +233,13 @@ fn visit(
             return WalkEnd::Deadline;
         }
     }
+}
+
+/// Whether the file at `path` tells Unreal how to build a module or a program:
+/// C#, beside code that is not.
+fn is_build_rule(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| name.ends_with(".Build.cs") || name.ends_with(".Target.cs"))
 }
 
 /// The folders the walk knows of, and how many entries it has looked at below
