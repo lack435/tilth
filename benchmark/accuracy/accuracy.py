@@ -400,10 +400,19 @@ def declared_name(lines, index, ext, kind):
 
 
 def read_lines(path):
+    """The lines of a file as tilth counts them: a lone carriage return ends none."""
     try:
-        return path.read_text(encoding="utf-8-sig").split("\n")
+        return path.read_bytes().decode("utf-8-sig").replace("\r\n", "\n").split("\n")
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def without_docs(lines, ext):
+    """`lines`, but those of a Python file with its triple-quoted strings emptied: prose there can read as code."""
+    if ext != ".py":
+        return lines
+    blank = lambda string: '""' + "\n" * string[0].count("\n")
+    return re.sub(r"(\"\"\"|\'\'\').*?\1", blank, "\n".join(lines), flags=re.S).split("\n")
 
 
 def rank(seed, *parts):
@@ -452,9 +461,10 @@ def build_probes(roots, per_kind, seed, scan_files):
                 if all(counts[kind] >= per_kind for kind in kinds):
                     break
                 lines = read_lines(root / path) or []
+                code = without_docs(lines, ext)
                 words = Counter(re.findall(r"\w+", "\n".join(lines)))
                 for kind in kinds:
-                    names = [(i, name) for i in range(len(lines)) if (name := declared_name(lines, i, ext, kind))]
+                    names = [(i, name) for i in range(len(code)) if (name := declared_name(code, i, ext, kind))]
                     # Search shows a limited number of matches, so a very common name proves nothing.
                     names = [(i, name) for i, name in names if words[name] <= 6]
                     names.sort(key=lambda item: rank(seed, path, kind, item[1]))
@@ -466,7 +476,7 @@ def build_probes(roots, per_kind, seed, scan_files):
 
 
 def probe_is_current(roots, probe):
-    lines = read_lines(roots[probe["root"]] / probe["file"])
+    lines = without_docs(read_lines(roots[probe["root"]] / probe["file"]) or [], probe["ext"])
     return bool(lines) and probe["line"] <= len(lines) and \
         declared_name(lines, probe["line"] - 1, probe["ext"], probe["kind"]) == probe["name"]
 

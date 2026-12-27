@@ -89,6 +89,16 @@ class Sampling(unittest.TestCase):
         self.assertIsNone(self.name(".cpp", "function", 'static Setting Debug(\n    "debug", (1),\n    0);\nvoid F() {'))
         self.assertEqual(self.name(".cpp", "function", "static int Clamp(int a,\n    int b)\n{"), "Clamp")
 
+    def test_code_is_told_from_prose_and_lines_from_carriage_returns(self):
+        source = 'class Till:\n    """This\n    class opens it.\n    """\n    def shut(self): pass'
+        code = accuracy.without_docs(source.split("\n"), ".py")
+        names = [accuracy.declared_name(code, i, ".py", kind) for i in range(len(code)) for kind in ("type", "method")]
+        self.assertEqual((len(code), [name for name in names if name]), (5, ["Till", "shut"]))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.py"
+            path.write_bytes(b"a = 1\rb = 2\r\nc = 3")
+            self.assertEqual(accuracy.read_lines(path), ["a = 1\rb = 2", "c = 3"])
+
 
 class Check(unittest.TestCase):
     def check(self, failures, known, errors=()):
