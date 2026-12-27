@@ -45,6 +45,8 @@ jobs:
       # examples/* while pedantic reached none of them, and 23 further warnings hid there.
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # `cargo test` has just built the target/debug/tilth this reads.
+      - run: python benchmark/accuracy/accuracy.py fixture --check
 
   markdown:
     runs-on: ubuntu-latest

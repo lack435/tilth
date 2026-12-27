@@ -28,6 +28,8 @@ benchmark/fixtures/repos/
 benchmark/results/*.jsonl
 benchmark/results/*.md
 !benchmark/results/.gitkeep
+# Probes and details of real source trees, which are private
+benchmark/accuracy/local/
 
 # Brand (petals) — pulled from the plotplot umbrella, kept local (never committed)
 .petalsrc

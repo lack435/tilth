@@ -18,6 +18,8 @@ CHECKS = {
     "bin and oracle tests": ["cargo", "test", "--locked", "--bins", "--test", "oracle"],
     "doc tests": ["cargo", "test", "--locked", "--doc"],
     "benchmark tests": [sys.executable, "-m", "unittest", "discover", "-s", "benchmark", "-p", "test_*.py"],
+    # Uses target/debug/tilth, which the build step brings up to date for the oracle tests.
+    "definition accuracy": [sys.executable, "benchmark/accuracy/accuracy.py", "fixture", "--check"],
 }
 
 

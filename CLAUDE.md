@@ -178,6 +178,10 @@ Task definitions are in `benchmark/tasks/*.py`. Each has `name`, `prompt`, `grou
 
 The harness has unit tests: `python -m unittest discover -s benchmark -p 'test_*.py'`.
 
+Definition lookup has its own check, `benchmark/accuracy/accuracy.py`, which the gate and CI run. If a change
+makes it report `NOW PASSES`, run it with `fixture --update-baseline` and commit `baseline.json`. Its `sample` mode
+compares binaries on real trees. See "Definition accuracy" in `benchmark/README.md`.
+
 ## MCP instructions
 
 Server instructions sent via MCP protocol live in `prompts/`:
