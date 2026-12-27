@@ -6,22 +6,25 @@
 //! because its name comes first. Wherever the walk stops, what it has counted
 //! is spread over the tree. Its order depends on the tree alone.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Instant;
 
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
 use super::{Deadline, OutOfTime};
 use crate::folders;
 use tilth_core::program::canonical;
-use tilth_core::program::source::read_source;
+use tilth_core::program::detection::read_prefix;
+use tilth_core::program::source::{OpenFile, into_text, strip_bom};
 use tilth_core::program::table::spec;
-use tilth_core::program::walk::base_walk_builder;
+use tilth_core::program::walk::{base_walk_builder, narrow};
 use tilth_core::{FileType, Lang, WalkConfig, detect_file_type, detect_file_type_with_content};
 
 /// How many folders are listed at a time, on the walk's threads. The folders
@@ -35,6 +38,9 @@ const WORTH_THREADS: usize = 48;
 
 /// How many files of an ending that languages share are read to settle it.
 const VOTES: usize = 9;
+
+/// How much of each of those files is read, from its start.
+const VOTE_BYTES: usize = 64 * 1024;
 
 /// Source files per language, from a walk of the whole tree that may stop
 /// at its cap or its deadline.
@@ -56,13 +62,14 @@ struct Files {
 
 impl SourceCount {
     /// The language of the most files, and how many are in it. Generated and
-    /// other people's files say so only where there are no others. A tie goes
-    /// to the name first in alphabetical order, since the map iterates in a
+    /// other people's files have a say only where there are no others. A tie
+    /// goes to the name first in alphabetical order, since the map iterates in a
     /// random one.
     pub(super) fn primary(&self) -> Option<(Lang, usize)> {
+        let has_own = self.by_lang.values().any(|files| files.own > 0);
         let rank = |lang, files: &Files| {
-            let name = spec(lang).display;
-            (Reverse(files.own), Reverse(files.all), name)
+            let counted = if has_own { files.own } else { files.all };
+            (Reverse(counted), spec(lang).display)
         };
         let counts = self.by_lang.iter();
         let (&lang, files) = counts.min_by_key(|&(&lang, files)| rank(lang, files))?;
@@ -158,16 +165,23 @@ fn settle(lang: Lang, paths: &[&Path], deadline: Deadline) -> Result<Lang, OutOf
         if deadline.passed() {
             return Err(OutOfTime);
         }
-        let Ok(Some(text)) = read_source(path) else {
+        let Some(text) = start_of(path) else {
             continue;
         };
-        if let FileType::Code(lang) = detect_file_type_with_content(path, &text) {
+        if let FileType::Code(lang) = detect_file_type_with_content(path, strip_bom(&text)) {
             *votes.entry(lang).or_default() += 1;
         }
     }
     let votes = votes.into_iter();
     let most = votes.min_by_key(|&(lang, votes)| (Reverse(votes), spec(lang).display));
     Ok(most.map_or(lang, |(lang, _)| lang))
+}
+
+/// The first [`VOTE_BYTES`] of the file at `path`, `None` when they are no text.
+fn start_of(path: &Path) -> Option<String> {
+    let mut file = OpenFile::open(path).ok()??;
+    let start = read_prefix(file.reader().ok()?, VOTE_BYTES).ok()?;
+    into_text(start)
 }
 
 /// A source file the walk came to.
@@ -188,7 +202,7 @@ fn visit(
     deadline: Deadline,
     files: &mut Vec<File>,
 ) -> WalkEnd {
-    let lister = Lister::new(root, walk);
+    let lister = Lister::new(root, walk, cap);
     let mut tree = Tree::new(root);
     let mut seen = 1; // The root.
     loop {
@@ -329,6 +343,13 @@ impl Tree {
 }
 
 /// Lists folders by the walk policy every search uses.
+///
+/// Of a very large folder it keeps the first `most` entries by name, whatever
+/// order they come in, so what it gives depends on the tree alone and takes
+/// bounded memory. It has to look at every name for that. Where the deadline
+/// passes first, it gives those it came to by then, which differ from run to
+/// run. It looks at the clock between entries: a call into the file system
+/// that blocks, and the search of a folder for ignore files, are not cut short.
 struct Lister {
     root: PathBuf,
     /// A walk of the root's own entries. Its filter reads each ignore file
@@ -336,12 +357,22 @@ struct Lister {
     builder: WalkBuilder,
     /// The volume of the root: a walk does not leave it.
     volume: Option<Volume>,
+    /// The most entries of one folder it gives.
+    most: usize,
+    /// Set once the deadline has passed, so the filter takes nothing more.
+    is_late: Arc<AtomicBool>,
 }
 
 /// What a folder holds.
 struct Entry {
     path: PathBuf,
     is_dir: bool,
+}
+
+impl Entry {
+    fn by_name(&self, other: &Self) -> Ordering {
+        self.path.file_name().cmp(&other.path.file_name())
+    }
 }
 
 struct Listed {
@@ -352,18 +383,33 @@ struct Listed {
 }
 
 impl Listed {
+    /// Adds `entry` of the folder at `at`, and drops the last by name where
+    /// that folder has twice the `most` to keep.
+    fn push(&mut self, at: usize, entry: Entry, most: usize) {
+        let entries = &mut self.entries[at];
+        entries.push(entry);
+        if entries.len() >= most.saturating_mul(2).max(2) {
+            entries.select_nth_unstable_by(most, Entry::by_name);
+            entries.truncate(most);
+        }
+    }
+
     /// The threads find entries in any order, and so do some file systems.
-    fn sorted(mut self) -> Self {
+    fn sorted(mut self, most: usize) -> Self {
         for entries in &mut self.entries {
-            entries.sort_unstable_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
+            entries.sort_unstable_by(Entry::by_name);
+            entries.truncate(most);
         }
         self
     }
 }
 
 impl Lister {
-    fn new(root: &Path, walk: WalkConfig) -> Self {
+    fn new(root: &Path, walk: WalkConfig, most: usize) -> Self {
         let mut builder = base_walk_builder(root, walk);
+        let is_late = Arc::new(AtomicBool::new(false));
+        let late = Arc::clone(&is_late);
+        narrow(&mut builder, root, walk, move |_| !late.load(Relaxed));
         // `leads_away` sees to the volume, once for each folder.
         builder.max_depth(Some(1)).same_file_system(false);
         // The walker reads 0 as "choose for me".
@@ -372,6 +418,8 @@ impl Lister {
             root: root.to_path_buf(),
             builder,
             volume: volume(root),
+            most,
+            is_late,
         }
     }
 
@@ -393,20 +441,19 @@ impl Lister {
                     break;
                 }
                 if let Some((at, entry)) = self.found(entry, &place) {
-                    listed.entries[at].push(entry);
+                    listed.push(at, entry, self.most);
                 }
             }
-            return listed.sorted();
+            return listed.sorted(self.most);
         }
         let (sender, receiver) = mpsc::channel();
-        let is_late = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let (place, is_late) = (&place, &is_late);
+            let (place, is_late) = (&place, &*self.is_late);
             scope.spawn(move || {
                 builder.build_parallel().run(|| {
                     let sender = sender.clone();
                     Box::new(move |entry| {
-                        if is_late.load(Ordering::Relaxed) {
+                        if is_late.load(Relaxed) {
                             return WalkState::Quit;
                         }
                         if let Some(found) = entry.ok().and_then(|entry| self.found(entry, place)) {
@@ -417,16 +464,30 @@ impl Lister {
                     })
                 });
             });
-            for (at, entry) in receiver {
-                if deadline.passed() {
-                    is_late.store(true, Ordering::Relaxed);
-                    listed.is_whole = false;
-                    break;
+            loop {
+                // A thread hands over a folder's entries once it has them all,
+                // so the deadline may pass before the first comes.
+                let left = deadline.at.saturating_duration_since(Instant::now());
+                let found = match receiver.recv_timeout(left) {
+                    Err(RecvTimeoutError::Timeout) if !deadline.passed() => {
+                        receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    }
+                    found => found,
+                };
+                match found {
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Ok((at, entry)) if !deadline.passed() => listed.push(at, entry, self.most),
+                    _ => {
+                        is_late.store(true, Relaxed);
+                        listed.is_whole = false;
+                        break;
+                    }
                 }
-                listed.entries[at].push(entry);
             }
+            // The threads need not send to the end.
+            drop(receiver);
         });
-        listed.sorted()
+        listed.sorted(self.most)
     }
 
     /// `entry` with the folder of `place` it is in. `None` for what is neither a
@@ -477,4 +538,56 @@ fn volume(path: &Path) -> Option<Volume> {
     let path = canonical::path(path).ok()?;
     let drive = path.components().next()?;
     Some(drive.as_os_str().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A folder's entries were all collected before the cap was looked at.
+    #[test]
+    fn a_very_large_folder_gives_its_first_names_alone() {
+        let entry = |name: usize| Entry {
+            path: PathBuf::from(format!("{name:04}")),
+            is_dir: false,
+        };
+        let mut listed = Listed {
+            entries: vec![Vec::new()],
+            is_whole: true,
+        };
+        // Each number under 1,000 once, in no order.
+        for n in 0..1000 {
+            listed.push(0, entry(n * 387 % 1000), 10);
+            assert!(listed.entries[0].len() < 20, "{}", listed.entries[0].len());
+        }
+        let names: Vec<PathBuf> = (0..10).map(|n| entry(n).path).collect();
+        let kept = listed.sorted(10).entries.remove(0);
+        assert_eq!(kept.into_iter().map(|e| e.path).collect::<Vec<_>>(), names);
+    }
+
+    /// A walk whose deadline has passed takes no entry, on threads or not.
+    #[test]
+    fn a_late_walk_lists_nothing_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folders: Vec<PathBuf> = (0..WORTH_THREADS)
+            .map(|n| tmp.path().join(n.to_string()))
+            .collect();
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("a.py"), "").unwrap();
+        }
+        let paths: Vec<&Path> = folders.iter().map(|folder| &**folder).collect();
+        for paths in [&paths[..1], &paths] {
+            let count = |deadline| {
+                let lister = Lister::new(tmp.path(), WalkConfig::default(), 10);
+                let listed = lister.list(paths, deadline);
+                (listed.entries.iter().flatten().count(), listed.is_whole)
+            };
+            let now = Instant::now();
+            assert_eq!(count(Deadline::new(now)), (0, false));
+            let ahead = now + Duration::from_secs(600);
+            assert_eq!(count(Deadline::new(ahead)), (paths.len(), true));
+        }
+    }
 }
