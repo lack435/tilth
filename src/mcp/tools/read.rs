@@ -206,11 +206,11 @@ pub(in crate::mcp) fn tool_read(
     config: &Config,
 ) -> Result<String, String> {
     let request = Request::parse(&Args::new(args)?)?;
-    let revision = request.revision;
+    let (revision, root) = (request.revision, request.root);
     // An anchor is for `tilth_write`, which changes the file on disk.
     let request = request.read(config, edit_mode && revision.is_none())?;
     let snapshot = revision
-        .map(|revision| Snapshot::of_paths(revision, request.paths()))
+        .map(|revision| Snapshot::of_paths(revision, root, request.paths()))
         .transpose()
         .map_err(|e| e.to_string())?;
     let files = snapshot.as_ref().map_or(Store::Disk, Store::At);

@@ -426,7 +426,9 @@ fn other_reading(found: &SearchResult, query: &Query<'_>) -> Option<OtherReading
         Find::Guess(Guess::Path(path) | Guess::File(path)) => {
             let missing = query.walk.scope.join(path);
             let named = files_named_as(&missing, query.place());
-            let similar = named.is_empty().then(|| suggest_similar(&missing));
+            // It reads the folder on disk.
+            let suggests = named.is_empty() && matches!(query.files, Store::Disk);
+            let similar = suggests.then(|| suggest_similar(&missing));
             Some(OtherReading::File {
                 path: path.to_owned(),
                 named,

@@ -5,7 +5,7 @@
 //! whether or not they are there now. It never looks at the working tree for
 //! one: what the commit does not hold is an error or left out.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io;
@@ -25,9 +25,6 @@ use crate::scope::{Scope, ScopeError};
 /// How many links to follow from one to the next before it is a loop.
 const MOST_LINKS: usize = 8;
 
-/// How many files a refusal of a missing path names.
-const SAME_NAME_SHOWN: usize = 3;
-
 /// A commit, as the caller named it.
 #[derive(Debug)]
 struct Commit {
@@ -39,13 +36,22 @@ struct Commit {
     top: String,
 }
 
-/// Where a path is in a repository, whether or not anything is there.
+/// Where a path is in a repository, whether or not anything is there. Links on
+/// disk play no part: the commit may hold others.
+#[derive(Clone)]
 struct Place {
-    /// The nearest folder above it, or itself, that is on disk.
+    /// A folder of the work tree that is on disk.
     dir: PathBuf,
     top: String,
     /// The path below `top`, as git writes one. Empty for `top` itself.
     path: String,
+}
+
+/// The root of a call, and where it is. What is below it is looked for in its
+/// repository, not in one that lies inside that.
+struct Root {
+    path: PathBuf,
+    place: Place,
 }
 
 /// A line of `git ls-tree`.
@@ -60,13 +66,17 @@ struct Listed {
 enum Kind {
     File,
     Link,
+    Folder,
     Submodule,
 }
 
 /// What a commit has at a path.
 enum Found {
-    File { id: String },
-    Folder(Vec<Listed>, PathBuf),
+    File {
+        id: String,
+    },
+    /// The path of the folder, as the commit has it.
+    Folder(PathBuf),
 }
 
 /// What stands at a path a [`Snapshot`] was made of.
@@ -133,6 +143,8 @@ pub enum RevisionError {
         said
     )]
     NoRepository { dir: PathBuf, said: String },
+    #[error("{} is no text, so `ref` cannot ask git for it", shown::path(path))]
+    NotText { path: PathBuf },
     #[error("ref '{name}' names no commit. Name a branch, a tag or a commit")]
     NotACommit { name: String },
     #[error(transparent)]
@@ -148,15 +160,10 @@ pub enum RevisionError {
 /// Why a commit gives no file at a path.
 #[derive(Clone, Debug, Error)]
 pub enum Absent {
-    #[error("{} is not in {commit}{}", shown::path(path), same_name(named))]
-    NotThere {
-        path: PathBuf,
-        commit: String,
-        /// The files of the commit that have its name.
-        named: Vec<PathBuf>,
-    },
+    #[error("{} is not in {commit}", shown::path(path))]
+    NotThere { path: PathBuf, commit: String },
     #[error(
-        "{} is a submodule in {commit}: its files are in a repository of their own",
+        "{} is in a submodule in {commit}: its files are in a repository of their own. To read a commit of that one, name its folder as `root`",
         shown::path(path)
     )]
     Submodule { path: PathBuf, commit: String },
@@ -192,7 +199,7 @@ impl RevisionError {
     pub fn exit(&self) -> Exit {
         match self {
             Self::NoRepository { .. } => Exit::Failed,
-            Self::NotACommit { .. } | Self::Glob(_) => Exit::Refused,
+            Self::NotText { .. } | Self::NotACommit { .. } | Self::Glob(_) => Exit::Refused,
             Self::Absent(absent) => absent.exit(),
             Self::Git(e) => e.exit(),
             Self::Scope(e) => e.exit(),
@@ -210,17 +217,6 @@ impl Absent {
             }
         }
     }
-}
-
-fn same_name(named: &[PathBuf]) -> String {
-    if named.is_empty() {
-        return String::new();
-    }
-    let named: Vec<String> = named
-        .iter()
-        .map(|path| shown::path(path).to_string())
-        .collect();
-    format!(". Files of that name there: {}", named.join(", "))
 }
 
 fn lfs_size(bytes: Option<u64>) -> String {
@@ -267,88 +263,111 @@ impl Commit {
         format!("ref {} @ {}", self.name, &self.id[..self.id.len().min(8)])
     }
 
-    /// Every file at or below `path`, or in the whole commit.
-    fn list(&self, path: Option<&str>) -> Result<Vec<Listed>, GitError> {
+    /// What `git ls-tree` prints of `path`, git's name for one: its entry, or
+    /// with a `/` at the end those in it. An empty one is the whole commit.
+    fn list(&self, args: &[&'static str], path: &str) -> Result<Vec<Listed>, GitError> {
         let mut git = Git::new(&self.dir, "ls-tree")
-            .args(&["-r", "-z", "--full-tree"])
+            .args(&["-z", "--full-tree"])
+            .args(args)
             .revision(&self.id)
             .offline();
-        if let Some(path) = path {
+        if !path.is_empty() {
             git = git.revision(path);
         }
         let printed = git.run_for_bytes()?;
-        Ok(printed
-            .split(|&byte| byte == 0)
-            .filter_map(listed)
-            .collect())
+        let entries = printed.split(|&byte| byte == 0);
+        Ok(entries.filter_map(listed).collect())
     }
 
-    /// What the commit has at `path`, git's name for `asked`. On Windows a
-    /// path in another case than the commit's names the same file, as it does
-    /// on disk.
+    /// The entries of `folder`, by its path in the commit.
+    fn children(&self, folder: &Path) -> Result<Vec<Listed>, GitError> {
+        let path = as_git(folder).unwrap_or_default();
+        let inside = if path.is_empty() { "" } else { "/" };
+        self.list(&[], &(path + inside))
+    }
+
+    /// What the commit has at `path`, git's name for `asked`.
     fn find(&self, asked: &Path, path: &str) -> Result<Found, RevisionError> {
         let mut path = path.to_owned();
         for _ in 0..MOST_LINKS {
-            match self.at(asked, &path)? {
-                At::Found(found) => return Ok(found),
-                At::Link(to) => path = to,
+            if path.is_empty() {
+                return Ok(Found::Folder(PathBuf::new()));
             }
-        }
-        Err(self.not_there(asked, Vec::new()).into())
-    }
-
-    fn at(&self, asked: &Path, path: &str) -> Result<At, RevisionError> {
-        if path.is_empty() {
-            return Ok(At::Found(Found::Folder(self.list(None)?, PathBuf::new())));
-        }
-        let mut real = native(path);
-        let mut listed = self.list(Some(path))?;
-        if listed.is_empty() {
-            let all = self.list(None)?;
-            let same =
-                |listed: &&Listed| cfg!(windows) && starts_with_any_case(&listed.path, &real);
-            let Some(first) = all.iter().find(same) else {
-                let named = all.iter().map(|listed| &listed.path);
-                let named = named.filter(|path| path.file_name() == real.file_name());
-                let named = named.take(SAME_NAME_SHOWN).cloned().collect();
-                return Err(self.not_there(asked, named).into());
+            let (entry, rest) = match self.list(&[], &path)?.pop() {
+                Some(entry) => (entry, Vec::new()),
+                None => self.step_to(asked, &path)?,
             };
-            real = first.path.iter().take(real.iter().count()).collect();
-            listed = all;
-        }
-        listed.retain(|listed| listed.path.starts_with(&real));
-        let own = listed.iter().position(|listed| listed.path == real);
-        let Some(own) = own else {
-            return Ok(At::Found(Found::Folder(listed, real)));
-        };
-        let own = listed.swap_remove(own);
-        match own.kind {
-            Kind::File => Ok(At::Found(Found::File { id: own.id })),
-            Kind::Submodule => Err(Absent::Submodule {
-                path: asked.to_path_buf(),
-                commit: self.label(),
-            }
-            .into()),
-            Kind::Link => {
-                let target = self.link_target(&real, &own.id)?;
-                target
-                    .map(At::Link)
-                    .ok_or_else(|| self.not_there(asked, Vec::new()).into())
+            match entry.kind {
+                Kind::Submodule => {
+                    return Err(Absent::Submodule {
+                        path: asked.to_path_buf(),
+                        commit: self.label(),
+                    }
+                    .into());
+                }
+                Kind::Link => {
+                    let to = self.link_target(&entry)?;
+                    let to = to.ok_or_else(|| self.not_there(asked))?;
+                    let to = std::iter::once(to.as_str()).chain(rest);
+                    let steps: Vec<&str> = to.filter(|step| !step.is_empty()).collect();
+                    path = steps.join("/");
+                }
+                Kind::File if rest.is_empty() => return Ok(Found::File { id: entry.id }),
+                Kind::Folder if rest.is_empty() => return Ok(Found::Folder(entry.path)),
+                Kind::File | Kind::Folder => break,
             }
         }
+        Err(self.not_there(asked).into())
     }
 
-    /// Where the link at `path` leads, or `None` out of the repository.
-    fn link_target(&self, path: &Path, id: &str) -> Result<Option<String>, GitError> {
+    /// The entry that `path` leads to a step at a time, where it is not one's
+    /// own path: the last one, or the first that is no folder, with the steps
+    /// after it. On Windows a step in another case than the commit's names the
+    /// same entry, as it does on disk.
+    fn step_to<'p>(
+        &self,
+        asked: &Path,
+        path: &'p str,
+    ) -> Result<(Listed, Vec<&'p str>), RevisionError> {
+        let mut steps = path.split('/');
+        let mut folder = PathBuf::new();
+        while let Some(step) = steps.next() {
+            let mut entries = self.children(&folder)?;
+            let name = |entry: &Listed| {
+                entry
+                    .path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .map(str::to_owned)
+            };
+            let is_same = |entry: &Listed| name(entry).as_deref() == Some(step);
+            let is_alike = |entry: &Listed| {
+                cfg!(windows)
+                    && name(entry).is_some_and(|name| name.to_lowercase() == step.to_lowercase())
+            };
+            let at = entries.iter().position(is_same);
+            let at = at.or_else(|| entries.iter().position(is_alike));
+            let entry = entries.swap_remove(at.ok_or_else(|| self.not_there(asked))?);
+            let rest: Vec<&str> = steps.clone().collect();
+            if entry.kind != Kind::Folder || rest.is_empty() {
+                return Ok((entry, rest));
+            }
+            folder = entry.path;
+        }
+        Err(self.not_there(asked).into())
+    }
+
+    /// Where `link` leads, or `None` out of the repository.
+    fn link_target(&self, link: &Listed) -> Result<Option<String>, GitError> {
         let mut objects = Objects::of(&self.dir)?;
         let read = objects
-            .ask(std::iter::once(id))
+            .ask(std::iter::once(link.id.as_str()))
             .and_then(|()| objects.next(Hold::Any));
         let Ok(Object::Held(target)) = read else {
             return Ok(None);
         };
         let mut steps: Vec<PathBuf> = Vec::new();
-        let folder = path.parent().unwrap_or(path);
+        let folder = link.path.parent().unwrap_or(&link.path);
         for part in folder.join(path_of(&target)).components() {
             match part {
                 Component::Normal(name) => steps.push(name.into()),
@@ -360,35 +379,47 @@ impl Commit {
         Ok(as_git(&steps.iter().collect::<PathBuf>()))
     }
 
-    fn not_there(&self, asked: &Path, named: Vec<PathBuf>) -> Absent {
+    fn not_there(&self, asked: &Path) -> Absent {
         Absent::NotThere {
             path: asked.to_path_buf(),
             commit: self.label(),
-            named,
         }
     }
 }
 
-/// What [`Commit::at`] comes to.
-enum At {
-    Found(Found),
-    /// A link to this path.
-    Link(String),
-}
-
 impl Place {
-    /// Where the absolute path `path` is.
-    fn of(path: &Path) -> Result<Self, RevisionError> {
+    /// Where the absolute path `path` is, by `root` where that is above it.
+    fn of(path: &Path, root: Option<&Root>) -> Result<Self, RevisionError> {
         let path = canonical::normalize_path(path);
-        let on_disk = path.ancestors().find(|dir| dir.is_dir());
+        if let Some(root) = root
+            && let Ok(below) = path.strip_prefix(&root.path)
+        {
+            return root.place.below(below);
+        }
+        // A link on disk may lead elsewhere than the commit's, so where one is
+        // in a work tree itself, the path is looked for beside it.
+        let mut above: Vec<&Path> = path.ancestors().collect();
+        above.reverse();
+        let links = above.iter().filter(|path| path.is_symlink());
+        for dir in links.filter_map(|link| link.parent()) {
+            match Self::folder(dir) {
+                Err(RevisionError::NoRepository { .. }) => {}
+                place => return place?.below(path.strip_prefix(dir).unwrap_or(&path)),
+            }
+        }
+        let nearest = above.iter().rev().find(|dir| dir.is_dir());
+        let dir = nearest.copied().unwrap_or(&path);
+        Self::folder(dir)?.below(path.strip_prefix(dir).unwrap_or(&path))
+    }
+
+    /// Where the folder `dir`, which is on disk, is.
+    fn folder(dir: &Path) -> Result<Self, RevisionError> {
         let nowhere = |said: String| RevisionError::NoRepository {
-            dir: on_disk.unwrap_or(&path).to_path_buf(),
+            dir: dir.to_path_buf(),
             said,
         };
-        let dir = on_disk.ok_or_else(|| nowhere(String::new()))?;
-        let below = path.strip_prefix(dir).unwrap_or_else(|_| Path::new(""));
-        let dir = canonical::path(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let printed = Git::new(&dir, "rev-parse")
+        let real = canonical::path(dir).map_err(|e| nowhere(e.to_string()))?;
+        let printed = Git::new(&real, "rev-parse")
             .args(&["--show-toplevel", "--show-prefix"])
             .offline()
             .run()
@@ -398,23 +429,57 @@ impl Place {
             })?;
         let (top, prefix) = printed.split_once('\n').unwrap_or((&printed, ""));
         let prefix = prefix.trim_end_matches(['\n', '\r']);
-        let below = as_git(below).ok_or_else(|| nowhere(String::new()))?;
         Ok(Self {
             top: top.trim_end_matches('\r').to_owned(),
-            path: format!("{prefix}{below}").trim_end_matches('/').to_owned(),
-            dir,
+            path: prefix.trim_end_matches('/').to_owned(),
+            dir: real,
+        })
+    }
+
+    /// Where `path`, which is below this place, is.
+    fn below(&self, path: &Path) -> Result<Self, RevisionError> {
+        let below = as_git(path).ok_or_else(|| RevisionError::NotText {
+            path: path.to_path_buf(),
+        })?;
+        let steps = [self.path.as_str(), &below];
+        let steps: Vec<&str> = steps.into_iter().filter(|step| !step.is_empty()).collect();
+        Ok(Self {
+            path: steps.join("/"),
+            ..self.clone()
         })
     }
 }
 
+impl Root {
+    /// `root`, where it is in a repository. One that is in none may still
+    /// hold some.
+    fn of(root: Option<&Path>) -> Result<Option<Self>, RevisionError> {
+        let Some(root) = root else { return Ok(None) };
+        match Place::of(root, None) {
+            Ok(place) => Ok(Some(Self {
+                path: canonical::normalize_path(root),
+                place,
+            })),
+            Err(RevisionError::NoRepository { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl Snapshot {
-    /// The files that `paths`, absolute, name in the commit `name`. What is
-    /// wrong with one of several is told when it is read.
-    pub(crate) fn of_paths(name: &str, paths: &[PathBuf]) -> Result<Self, RevisionError> {
+    /// The files that `paths`, absolute, name in the commit `name`, of the
+    /// repository that `root` is in, or else the first of them. What is wrong
+    /// with one of several is told when it is read.
+    pub(crate) fn of_paths(
+        name: &str,
+        root: Option<&Path>,
+        paths: &[PathBuf],
+    ) -> Result<Self, RevisionError> {
+        let root = Root::of(root)?;
         let first = paths
             .first()
             .map_or_else(|| Path::new("."), PathBuf::as_path);
-        let place = Place::of(first)?;
+        let place = Place::of(first, root.as_ref())?;
         let commit = Commit::named(name, &place)?;
         let mut stands = HashMap::new();
         let mut place = Some(place);
@@ -423,7 +488,9 @@ impl Snapshot {
                 continue;
             }
             // The first one's is known.
-            let place = place.take().map_or_else(|| Place::of(path), Ok);
+            let place = place
+                .take()
+                .map_or_else(|| Place::of(path, root.as_ref()), Ok);
             stands.insert(path.clone(), commit.stands(path, place)?);
         }
         Ok(Self::new(commit, Scope::File(first.to_path_buf()), stands))
@@ -433,19 +500,22 @@ impl Snapshot {
     /// `name`, by the policy of a walk with this `glob`.
     pub(crate) fn under(
         name: &str,
+        root: Option<&Path>,
         scope: &Path,
         glob: Option<&str>,
         config: WalkConfig<'_>,
     ) -> Result<Self, RevisionError> {
-        let place = Place::of(scope)?;
+        let scope = &canonical::normalize_path(scope);
+        let place = Place::of(scope, Root::of(root)?.as_ref())?;
         let commit = Commit::named(name, &place)?;
         let (scope, mut files) = match commit.find(scope, &place.path)? {
             Found::File { id } => {
-                let path = scope.to_path_buf();
+                let path = scope.clone();
                 (Scope::File(path.clone()), vec![File { path, id }])
             }
-            Found::Folder(listed, real) => {
-                let files = listed
+            Found::Folder(real) => {
+                let files = commit
+                    .list(&["-r"], &as_git(&real).unwrap_or_default())?
                     .into_iter()
                     .filter(|listed| listed.kind == Kind::File);
                 let files = files.filter_map(|listed| {
@@ -455,7 +525,7 @@ impl Snapshot {
                         id: listed.id,
                     })
                 });
-                (Scope::Dir(scope.to_path_buf()), files.collect())
+                (Scope::Dir(scope.clone()), files.collect())
             }
         };
         let mut kept = Kept::new(scope.walk(glob, config)?)?;
@@ -586,7 +656,7 @@ impl Snapshot {
                     .binary_search_by(|file| file.path.as_path().cmp(path));
                 match at {
                     Ok(at) => &self.files[at].id,
-                    Err(_) => return Err(self.commit.not_there(path, Vec::new()).into()),
+                    Err(_) => return Err(self.commit.not_there(path).into()),
                 }
             }
         };
@@ -639,9 +709,7 @@ impl Commit {
         let absent = match place {
             Ok(place) if place.top == self.top => match self.find(path, &place.path) {
                 Ok(Found::File { id }) => return Ok(Stands::File { id }),
-                Ok(Found::Folder(listed, real)) => {
-                    return self.entries(&listed, &real).map(Stands::Folder);
-                }
+                Ok(Found::Folder(folder)) => return self.entries(&folder).map(Stands::Folder),
                 Err(RevisionError::Absent(absent)) => absent,
                 Err(e) => return Err(e),
             },
@@ -653,27 +721,18 @@ impl Commit {
         Ok(Stands::Absent(absent))
     }
 
-    /// The entries of the folder `real`, which holds `listed`.
-    fn entries(&self, listed: &[Listed], real: &Path) -> Result<Vec<Entry>, RevisionError> {
-        let mut own: BTreeMap<&OsStr, (Kind, Option<&str>)> = BTreeMap::new();
-        for listed in listed {
-            let Ok(below) = listed.path.strip_prefix(real) else {
-                continue;
-            };
-            let mut parts = below.iter();
-            if let Some(name) = parts.next() {
-                let is_folder = parts.next().is_some() || listed.kind == Kind::Submodule;
-                own.insert(name, (listed.kind, (!is_folder).then_some(&listed.id)));
-            }
-        }
-        let ids = own.values().filter_map(|&(_, id)| id);
-        let sizes = git::sizes(&self.dir, ids)?;
-        let entries = own.into_iter().map(|(name, (kind, id))| Entry {
-            name: name.into(),
-            kind: match (kind, id) {
-                (_, None) => EntryKind::Folder,
-                (Kind::Link, _) => EntryKind::Link,
-                (_, Some(id)) => EntryKind::File(sizes.get(id).copied()),
+    /// The entries of `folder`, by its path in the commit, sorted by name.
+    fn entries(&self, folder: &Path) -> Result<Vec<Entry>, RevisionError> {
+        let mut listed = self.children(folder)?;
+        listed.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let files = listed.iter().filter(|listed| listed.kind == Kind::File);
+        let sizes = git::sizes(&self.dir, files.map(|file| file.id.as_str()))?;
+        let entries = listed.iter().map(|listed| Entry {
+            name: listed.path.file_name().unwrap_or_default().into(),
+            kind: match listed.kind {
+                Kind::Folder | Kind::Submodule => EntryKind::Folder,
+                Kind::Link => EntryKind::Link,
+                Kind::File => EntryKind::File(sizes.get(&listed.id).copied()),
             },
         });
         Ok(entries.collect())
@@ -732,6 +791,7 @@ fn listed(entry: &[u8]) -> Option<Listed> {
         kind: match mode {
             "120000" => Kind::Link,
             "160000" => Kind::Submodule,
+            "040000" => Kind::Folder,
             _ => Kind::File,
         },
         id: id.to_owned(),
@@ -760,13 +820,4 @@ fn native(path: &str) -> PathBuf {
 fn as_git(path: &Path) -> Option<String> {
     let parts: Option<Vec<&str>> = path.iter().map(OsStr::to_str).collect();
     parts.map(|parts| parts.join("/"))
-}
-
-/// Whether `path` is `start` or below it, in any case.
-fn starts_with_any_case(path: &Path, start: &Path) -> bool {
-    let lower = |part: &OsStr| part.to_str().map(str::to_lowercase);
-    let mut parts = path.iter();
-    start
-        .iter()
-        .all(|part| parts.next().is_some_and(|own| lower(own) == lower(part)))
 }

@@ -154,10 +154,7 @@ fn a_section_and_a_file_of_one_side_come_from_the_commit() {
         "{untracked}"
     );
     assert!(renamed.contains("renamed_later"), "{renamed}");
-    assert!(
-        missing.ends_with(&format!("{v1}. Files of that name there: src/gone.rs")),
-        "{missing}"
-    );
+    assert!(missing.ends_with(&format!("is not in {v1}")), "{missing}");
 }
 
 #[test]
@@ -353,26 +350,38 @@ fn a_partial_clone_says_what_it_does_not_hold_and_fetches_nothing() {
 fn links_and_submodules_are_told_from_files() {
     let repo = Repo::new();
     // Written to the index, since Windows seldom lets a test make a link.
-    let link = repo.path().join("target");
-    std::fs::write(&link, "src/shape.rs").unwrap();
-    let id = repo.git(&["hash-object", "-w", "target"]);
-    std::fs::remove_file(link).unwrap();
+    let link_to = |target: &str| {
+        let file = repo.path().join("target");
+        std::fs::write(&file, target).unwrap();
+        let id = repo.git(&["hash-object", "-w", "target"]);
+        std::fs::remove_file(file).unwrap();
+        id
+    };
     let head = repo.git(&["rev-parse", "HEAD"]);
-    let link = format!("120000,{id},link.rs");
+    let link = format!("120000,{},link.rs", link_to("src/shape.rs"));
+    let folder_link = format!("120000,{},big/up", link_to("../src"));
     let module = format!("160000,{head},vendored");
-    for entry in [&link, &module] {
+    for entry in [&link, &folder_link, &module] {
         repo.git(&["update-index", "--add", "--cacheinfo", entry]);
     }
     repo.git(&["commit", "-q", "-m", "links"]);
-    let [read, module, search, folder] = repo.ask([
+    let [read, through, module, search, folder] = repo.ask([
         ("tilth_read", json!({ "path": "link.rs", "ref": "HEAD" })),
+        (
+            "tilth_read",
+            json!({ "path": "big/up/new_name.rs", "ref": "HEAD" }),
+        ),
         ("tilth_read", json!({ "path": "vendored", "ref": "HEAD" })),
         ("tilth_search", json!({ "query": "area", "ref": "HEAD" })),
         ("tilth_read", json!({ "path": ".", "ref": "HEAD" })),
     ]);
     assert!(read.contains("pub fn area"), "{read}");
-    assert!(module.contains("is a submodule in ref HEAD @"), "{module}");
+    assert!(
+        module.contains("is in a submodule in ref HEAD @"),
+        "{module}"
+    );
     assert!(!search.contains("link.rs"), "{search}");
+    assert!(through.contains("renamed_later"), "{through}");
     assert!(folder.contains("link.rs →"), "{folder}");
     assert!(folder.contains("vendored/"), "{folder}");
 }
@@ -499,4 +508,71 @@ fn a_search_of_a_commit_skips_what_a_walk_skips() {
             "{answer}"
         );
     }
+}
+
+/// Files of a submodule that is checked out are of its own repository, and
+/// `HEAD` there is another commit.
+#[test]
+fn a_file_of_a_checked_out_submodule_is_not_read_from_its_own_commits() {
+    let module = Repo::new();
+    let repo = Repo::new();
+    let from = module.path().to_str().unwrap();
+    repo.git(&["submodule", "--quiet", "add", from, "vendored"]);
+    repo.git(&["commit", "-q", "-m", "module"]);
+    let read = |root: &Path, path: &str| {
+        let arguments = json!({ "root": root, "path": path, "ref": "HEAD" });
+        let run =
+            Server::at(repo.path()).run(&[initialize(false), call(1, "tilth_read", &arguments)]);
+        run.text(1).to_owned()
+    };
+    let outer = read(repo.path(), "vendored/src/shape.rs");
+    assert!(outer.contains("is in a submodule in ref HEAD @"), "{outer}");
+    let own = read(&repo.path().join("vendored"), "src/shape.rs");
+    assert!(own.contains("pub fn area"), "{own}");
+}
+
+/// The commit's link counts, not the one on disk, and a path may lead through
+/// a link of the commit.
+#[test]
+#[cfg(unix)]
+fn a_link_on_disk_does_not_lead_a_ref_astray() {
+    use std::os::unix::fs::symlink;
+    let repo = Repo::empty();
+    repo.write("one/a.rs", "pub fn in_one() {}\n");
+    repo.write("two/a.rs", "pub fn in_two() {}\n");
+    let link = repo.path().join("link");
+    symlink("one", &link).unwrap();
+    repo.commit("one");
+    std::fs::remove_file(&link).unwrap();
+    symlink("two", &link).unwrap();
+    let [search, list, read] = repo.ask([
+        (
+            "tilth_search",
+            json!({ "query": "in_one", "scope": "link", "ref": "HEAD" }),
+        ),
+        (
+            "tilth_list",
+            json!({ "patterns": ["*"], "scope": "link", "ref": "HEAD" }),
+        ),
+        ("tilth_read", json!({ "path": "link/a.rs", "ref": "HEAD" })),
+    ]);
+    assert!(search.contains("1 definition"), "{search}");
+    assert!(list.contains("a.rs"), "{list}");
+    assert!(read.contains("in_one"), "{read}");
+    // Without a root the path alone says where to look.
+    let path = link.join("a.rs");
+    let arguments = json!({ "path": path, "ref": "HEAD" });
+    let run = Server::at(repo.path()).run(&[initialize(false), call(1, "tilth_read", &arguments)]);
+    assert!(run.text(1).contains("in_one"), "{}", run.text(1));
+}
+
+/// What is named like a missing file is looked for in the commit alone.
+#[test]
+fn a_search_for_a_missing_path_names_no_file_on_disk() {
+    let repo = Repo::new();
+    let [search] = repo.ask([(
+        "tilth_search",
+        json!({ "query": "src/untrackd.rs", "ref": "HEAD" }),
+    )]);
+    assert!(!search.contains("untracked.rs"), "{search}");
 }

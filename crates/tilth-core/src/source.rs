@@ -815,7 +815,10 @@ mod tests {
         let path = dir.path().join("a.rs");
         std::fs::write(&path, "fn a() {}\n").unwrap();
         let file = OpenFile::open(&path).unwrap().unwrap();
-        let flags = fcntl_getfl(&file.file).unwrap();
+        let Contents::Disk(handle, _) = &file.contents else {
+            panic!("a file on disk is read from it");
+        };
+        let flags = fcntl_getfl(handle).unwrap();
         assert!(!flags.contains(OFlags::NONBLOCK), "{flags:?}");
     }
 

@@ -21,7 +21,7 @@ pub(super) use read::tool_read;
 pub(super) use search::tool_search;
 pub(super) use write::tool_write;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tilth_core::WalkConfig;
 
@@ -40,10 +40,11 @@ const fn walk_for_call(gitignore: Option<bool>, walk: WalkConfig) -> WalkConfig 
     }
 }
 
-/// The files under `scope` in the commit that a call's `revision` names, or
+/// The files under `scope`, below `root`, in the commit that a call's `revision` names, or
 /// `None` for a call that names none.
 fn snapshot_for(
     revision: Option<&str>,
+    root: Option<&Path>,
     scope: impl FnOnce() -> Result<PathBuf, ScopeError>,
     glob: Option<&str>,
     gitignore: Option<bool>,
@@ -52,7 +53,7 @@ fn snapshot_for(
     let Some(revision) = revision else {
         return Ok(None);
     };
-    let snapshot = Snapshot::under(revision, &scope()?, glob, walk)?;
+    let snapshot = Snapshot::under(revision, root, &scope()?, glob, walk)?;
     Ok(Some(snapshot.told_gitignore(gitignore.is_some())))
 }
 

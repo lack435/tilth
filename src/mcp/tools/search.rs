@@ -78,6 +78,7 @@ pub(in crate::mcp) fn tool_search(
     let root = request.root;
     let snapshot = snapshot_for(
         request.revision,
+        root,
         || scope::mcp_path(request.scope, root, server_root),
         request.glob,
         request.gitignore,
