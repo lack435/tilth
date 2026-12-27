@@ -86,7 +86,7 @@ pub(super) fn tree(tree: &Tree, kept: &[Count], left: Option<&LeftOut>) -> Strin
     if let Some(Cut { depth, folders }) = tree.cut {
         let _ = writeln!(
             out,
-            "\n> Not looked into: {folders} {} at `depth: {depth}`. Leave `depth` out to list the matches below.",
+            "\n> Not looked into: {folders} {} at `depth: {depth}`. Leave `depth` out to search below.",
             noun(folders, "folder", "folders")
         );
     }

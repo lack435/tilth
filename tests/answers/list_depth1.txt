@@ -1,2 +1,4 @@
 and_a_project_directory_with_another_long_name/      ~4 tokens   1 file
 └── lib.rs      ~4 tokens
+
+> Not looked into: 18 folders at `depth: 1`. Leave `depth` out to search below.
