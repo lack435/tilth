@@ -80,7 +80,7 @@ This is the `lack435/tilth` fork: upstream 0.18.0 plus what the fork adds. The f
 1. Work on a branch from `origin/main`, never on `main` itself.
 2. Run the gate, `py -3 tools/gate.py`, until it passes. Push and open a PR against `main` on the fork, not `jahala/tilth`.
 3. Have Codex review it through the `cross-review` MCP server until the review reports `converged`. Any later commit, including a merge from `main`, needs another review turn. A review by the same model doesn't count.
-4. Merge once CI has passed on the reviewed commit. The agent may do this without asking. The macOS tests run on `main` after the merge; a failure there is fixed before other work.
+4. Merge once CI has passed on the reviewed commit. The agent may do this without asking. The tests run again on `main` after the merge; a failure there is fixed before other work.
 
 Stop and ask the user when a review ends in `escalate`, `rebaseline` or a tool error, and for every release.
 
@@ -135,7 +135,7 @@ The toolchain is pinned in `rust-toolchain.toml`. Clippy's lints change between 
 | Workflow | Runs |
 |---|---|
 | `ci.yml` | On every push and pull request, on Linux: format, clippy, docs without a warning, the library's publish dry-run, the release-profile panic and nesting tests, both crates on their `rust-version`. It lints `prompts/` and `AGENTS.md`, and fails if `AGENTS.md` is not what its script makes. |
-| `test.yml` | `cargo test --workspace` and the accuracy check on Linux and Windows, and on macOS after a merge, when the code, tests, prompts, documents, toolchain, manifests or workflows change. |
+| `test.yml` | `cargo test --workspace` and the accuracy check on Linux and Windows, when the code, tests, prompts, documents, toolchain, manifests or workflows change. |
 | `fuzz.yml` | Each target in `fuzz/`, on a pull request that changes the code it tests. |
 | `semver.yml` | `cargo semver-checks`, when `tilth-core` changes. Skipped in a fork. |
 | `release.yml` | On a tag: the checks above on the version, a build per platform, and `release_smoke.py` on each packaged binary before anything is published. A pull request that changes the release runs its build and smoke jobs too. |
@@ -146,7 +146,7 @@ The toolchain is pinned in `rust-toolchain.toml`. Clippy's lints change between 
 
 Upstream's releases publish **two npm names** from the same `npm/` wrapper: the canonical unscoped `tilth` and the org anchor `@plotplot/tilth` (the `publish-npm` job renames the artifact and republishes with `--access public`). Both names have an OIDC trusted publisher on npmjs.com (`jahala/tilth` + `release.yml`), so releases need no token. `@plotplot/tilth` was bootstrapped with a one-time manual publish — npm cannot configure trusted publishing for a package that does not exist yet.
 
-In a fork nothing is published: `publish-crate`, `publish-npm` and the semver checks run only in `jahala/tilth`. A tag still builds, smoke-checks and attaches the archives to a GitHub release.
+In a fork nothing is published: `publish-crate`, `publish-npm` and the semver checks run only in `jahala/tilth`. A tag still builds, smoke-checks and attaches the archives to a GitHub release, for Linux and Windows only: the fork neither builds nor tests on macOS.
 
 ## MCP instructions
 
