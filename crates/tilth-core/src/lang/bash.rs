@@ -132,6 +132,7 @@ const IMPORTS: ImportRules = ImportRules {
         target: sourced_file,
         reached_by_import: |_, _| true,
         outside: None,
+        may_name: None,
     }),
     module_name: module_by_stem,
     around: None,

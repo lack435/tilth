@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
 
@@ -23,7 +23,7 @@ use crate::search::callers::{Scan, split_scans};
 use crate::search::scope::is_word_char;
 use crate::search::walk::Walk;
 use crate::source::{mentions, mentions_of};
-use crate::types::FileType;
+use crate::types::{FileType, Lang};
 
 /// A file found to import one of the files it was searched for.
 pub(super) struct Importer {
@@ -322,8 +322,11 @@ impl<'a> Wanted<'a> {
 
     /// Whether `file`, with the text `content`, can import it.
     fn can_be_taken_by(&self, file: &Path, content: &str, manifests: &Manifests) -> bool {
-        let holds =
-            |word: &str| memchr::memmem::find(content.as_bytes(), word.as_bytes()).is_some();
+        let any_case = cfg!(windows) && names_files_in_any_case(file);
+        let holds = |word: &str| {
+            memchr::memmem::find(content.as_bytes(), word.as_bytes()).is_some()
+                || any_case && holds_in_any_case(content.as_bytes(), word.as_bytes())
+        };
         let around = self.around.iter().filter(|(dir, _)| file.starts_with(dir));
         let mut words = around.flat_map(|(_, words)| words.iter());
         let is_named =
@@ -337,6 +340,28 @@ impl<'a> Wanted<'a> {
                         .is_some_and(|rules| (rules.may_pass_all)(file, content, manifests))
             })
     }
+}
+
+/// Whether an import in `file` finds the file it names in any case, where the
+/// file system does.
+fn names_files_in_any_case(file: &Path) -> bool {
+    let resolver = import_rules_of(file).and_then(|rules| rules.resolver.as_ref());
+    resolver.is_some_and(|resolver| resolver.may_name.is_some())
+}
+
+/// Whether `text` may hold `word` in any case. Of a word with other letters
+/// than ASCII's, its longest part without them is looked for.
+fn holds_in_any_case(text: &[u8], word: &[u8]) -> bool {
+    let parts = word.split(|byte| !byte.is_ascii());
+    let word = parts.max_by_key(|part| part.len()).unwrap_or(word);
+    let Some(first) = word.first() else {
+        return true;
+    };
+    let (lower, upper) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    memchr::memchr2_iter(lower, upper, text).any(|at| {
+        let there = text.get(at..at + word.len());
+        there.is_some_and(|there| there.eq_ignore_ascii_case(word))
+    })
 }
 
 /// `file` as an `Importer` of one of the `wanted` targets, if its imports
@@ -397,6 +422,11 @@ fn importer_from(file: &Path, wanted: &[Wanted<'_>], search: Search<'_>) -> Opti
     };
     let own_path = canonical::path(file).ok()?;
     for import in &read.imports {
+        let mut targets = wanted.iter();
+        if !targets.any(|wanted| import.reference.may_name(wanted.path, read.lang)) {
+            continue;
+        }
+        let taken = import.taken(file, read.lang, search.manifests);
         let named_by = |taken: &Taken| {
             let files = taken.files.iter();
             let mut files = files
@@ -409,11 +439,12 @@ fn importer_from(file: &Path, wanted: &[Wanted<'_>], search: Search<'_>) -> Opti
                 .filter(|file| *file != own_path);
             files.find_map(|file| wanted.iter().find(|wanted| wanted.path == file).copied())
         };
-        let Some(from) = import.taken.iter().find_map(named_by) else {
+        let Some(from) = taken.iter().find_map(named_by) else {
             continue;
         };
-        let taken = import.taken.iter();
-        let bound = taken.filter(|taken| named_by(taken).is_some_and(|w| w.path == from.path));
+        let bound = taken
+            .iter()
+            .filter(|taken| named_by(taken).is_some_and(|w| w.path == from.path));
         let bound: Vec<&Binding> = bound.flat_map(|taken| &taken.bindings).collect();
         let of_target = |binding| from.passes_on.of_target(binding, search.names, &uses);
         let bindings: Vec<Binding> = bound.iter().copied().flat_map(of_target).collect();
@@ -457,6 +488,7 @@ fn importer_from(file: &Path, wanted: &[Wanted<'_>], search: Search<'_>) -> Opti
 
 /// What the imports of a file take, whatever is looked for in them.
 pub(super) struct FileImports {
+    lang: Lang,
     imports: Vec<FileImport>,
     /// It passes on every name its imports bind.
     passes_imports: bool,
@@ -469,8 +501,9 @@ struct FileImport {
     lines: LineRange,
     /// The names it gives the file.
     names: Vec<String>,
-    taken: Vec<Taken>,
-    passes: Passes,
+    reference: Reference,
+    /// What it takes, once that is asked for.
+    taken: OnceLock<Vec<Taken>>,
     /// The names it binds are the file's.
     is_of_file: bool,
     /// It sits in test code inside the file.
@@ -497,14 +530,15 @@ impl FileImports {
                 .map(move |reference| FileImport {
                     lines: reference.lines(),
                     names: reference.bound().map(str::to_owned).collect(),
-                    taken: reference.takes(file, lang, manifests),
+                    taken: OnceLock::new(),
                     is_of_file,
                     in_test,
                     declares: matches!(reference, Reference::Mod(_)),
-                    passes: reference.into_passes(),
+                    reference,
                 })
         });
         Some(Self {
+            lang,
             imports: imports.collect(),
             passes_imports: reexports.is_some_and(|rules| (rules.passes_imports)(file, manifests)),
             exported: exported.unwrap_or_default(),
@@ -514,7 +548,8 @@ impl FileImports {
     /// What `import`, one of these, passes on of its module by a statement that
     /// says so, where it has `bound` these names of it.
     fn exports_of(&self, import: &FileImport, bound: &[&Binding]) -> PassesOn {
-        let mut passed = match &import.passes {
+        let passes = import.reference.passes();
+        let mut passed = match passes {
             Passes::CommonJs(CommonJsExport::Module) => return PassesOn::Module,
             Passes::Names(names) => names.clone(),
             // Which name of the exports it is, is not read.
@@ -523,7 +558,7 @@ impl FileImports {
         };
         let bound = bound.iter().copied();
         // An inline module passes on too: `pub mod shop { pub use crate::Till; }`.
-        if matches!(import.passes, Passes::Bound) {
+        if matches!(passes, Passes::Bound) {
             passed.extend(bound.clone().filter(|one| import.gives(one)).cloned());
         }
         if import.is_of_file {
@@ -535,6 +570,12 @@ impl FileImports {
 }
 
 impl FileImport {
+    /// What it takes, where it stands in `file`, of `lang`.
+    fn taken(&self, file: &Path, lang: Lang, manifests: &Manifests) -> &[Taken] {
+        let take = || self.reference.takes(file, lang, manifests);
+        self.taken.get_or_init(take)
+    }
+
     /// Whether `binding` is by a name the import gives the file, not by the
     /// path to it as code can write it out: Rust's `use a::b` gives `b` and
     /// not `a`.
@@ -597,5 +638,27 @@ fn import_rules_of(path: &Path) -> Option<&'static ImportRules> {
     match detect_file_type(path) {
         FileType::Code(lang) => Some(&spec(lang).imports),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds_in_any_case;
+
+    #[test]
+    fn a_word_is_looked_for_by_its_letters_that_have_one_other_case() {
+        for (text, word, holds) in [
+            ("#include \"PANEL.h\"", "Panel", true),
+            ("#include \"Pane.h\"", "Panel", false),
+            ("#include \"\u{fc}ber.h\"", "\u{dc}ber", true),
+            ("#include \"Panel.h\"", "\u{dc}ber", false),
+            ("anything", "\u{dc}", true),
+        ] {
+            assert_eq!(
+                holds_in_any_case(text.as_bytes(), word.as_bytes()),
+                holds,
+                "{word}"
+            );
+        }
     }
 }

@@ -51,7 +51,9 @@ pub use lines::LineRange;
 pub use outline::{Outline, outline_entries};
 pub use parsed::Parsed;
 pub use search::callers::{CallerMatch, CallerWalk, UnreadSide, find_callers_batch};
-pub use search::deps::{Call, Dependent, DepsResult, ImportLine, Link, LocalDep, analyze_deps};
+pub use search::deps::{
+    Call, Dependent, DepsResult, ImportLine, Link, LocalDep, Unresolved, analyze_deps,
+};
 pub use search::scope::{Caller, SymbolPath};
 pub use search::walk::{Cancel, Flag, Walk, WalkConfig};
 pub use test_structure::test_entries;
