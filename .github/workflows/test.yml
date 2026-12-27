@@ -7,7 +7,7 @@ name: Test
 # manifests or a workflow.
 on:
   push:
-    branches: [main, next]
+    branches: [main]
     paths: &paths
       - "src/**"
       - "crates/**"

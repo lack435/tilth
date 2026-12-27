@@ -16,10 +16,10 @@
    (Get-FileHash tools/cross-review/cross-review.exe).Hash -eq '8482851d742ae8e736d8344c9eccb63e9bea449aacc883f03cc2c61f2d1ca23a'
    ```
 
-3. The reviewer compares a branch with `origin/HEAD`. Point it at `next`; once `next` has replaced `main`, undo it with `git remote set-head origin --auto`.
+3. The reviewer compares a branch with `origin/HEAD`. That must be `main`; a checkout that still names `next` is put right with this.
 
    ```powershell
-   git remote set-head origin next
+   git remote set-head origin --auto
    ```
 
 4. Start Claude Code in the main checkout and approve the `cross-review` server.

@@ -75,14 +75,14 @@ An `#[expect(clippy::disallowed_methods)]` excuses every forbidden call in its i
 
 ## How changes land
 
-This is the `lack435/tilth` fork: upstream 0.18.0 plus what the fork adds. `next` is the working branch until it replaces `main`, which still holds the fork as it was. `/orchestrate` runs this with subagents; the rules hold either way.
+This is the `lack435/tilth` fork: upstream 0.18.0 plus what the fork adds. The fork as it was before, on upstream 0.9, is the branch `old-fork`. `/orchestrate` runs this with subagents; the rules hold either way.
 
-1. Work on a branch from `origin/next`, never on `next` itself.
-2. Run the gate, `py -3 tools/gate.py`, until it passes. Push and open a PR against `next` on the fork, not `jahala/tilth`.
-3. Have Codex review it through the `cross-review` MCP server until the review reports `converged`. Any later commit, including a merge from `next`, needs another review turn. A review by the same model doesn't count.
-4. Merge once CI has passed on the reviewed commit. The agent may do this without asking. The macOS tests run on `next` after the merge; a failure there is fixed before other work.
+1. Work on a branch from `origin/main`, never on `main` itself.
+2. Run the gate, `py -3 tools/gate.py`, until it passes. Push and open a PR against `main` on the fork, not `jahala/tilth`.
+3. Have Codex review it through the `cross-review` MCP server until the review reports `converged`. Any later commit, including a merge from `main`, needs another review turn. A review by the same model doesn't count.
+4. Merge once CI has passed on the reviewed commit. The agent may do this without asking. The macOS tests run on `main` after the merge; a failure there is fixed before other work.
 
-Stop and ask the user when a review ends in `escalate`, `rebaseline` or a tool error, before `next` replaces `main`, and for every release.
+Stop and ask the user when a review ends in `escalate`, `rebaseline` or a tool error, and for every release.
 
 The repository is public. Never name or quote private repositories, their paths or their code in commits, PRs, issues or review instructions. Turn such a finding into a synthetic fixture first.
 
@@ -142,7 +142,7 @@ The toolchain is pinned in `rust-toolchain.toml`. Clippy's lints change between 
 
 ## Version bumps
 
-`tilth` and `tilth-core` share one version. Update it in `Cargo.toml` (the package version and both `tilth-core` dependency lines, which pin it exactly with `=`), `crates/tilth-core/Cargo.toml`, `npm/package.json` and `garden.json`, then both lockfiles (`cargo update --workspace`, and `cargo update -p tilth -p tilth-core --manifest-path fuzz/Cargo.toml`). The fork's versions are upstream's with a suffix, `0.18.0-lack.1`, and rise only at a release. Tag with `v<version>` on `next`, or on `main` once `next` has replaced it. `release.yml` refuses a tag that any of these disagree with, and publishes `tilth-core` to crates.io before `tilth`, because the binary depends on it by version.
+`tilth` and `tilth-core` share one version. Update it in `Cargo.toml` (the package version and both `tilth-core` dependency lines, which pin it exactly with `=`), `crates/tilth-core/Cargo.toml`, `npm/package.json` and `garden.json`, then both lockfiles (`cargo update --workspace`, and `cargo update -p tilth -p tilth-core --manifest-path fuzz/Cargo.toml`). The fork's versions are upstream's with a suffix, `0.18.0-lack.1`, and rise only at a release. Tag with `v<version>` on `main`. `release.yml` refuses a tag that any of these disagree with, and publishes `tilth-core` to crates.io before `tilth`, because the binary depends on it by version.
 
 Upstream's releases publish **two npm names** from the same `npm/` wrapper: the canonical unscoped `tilth` and the org anchor `@plotplot/tilth` (the `publish-npm` job renames the artifact and republishes with `--access public`). Both names have an OIDC trusted publisher on npmjs.com (`jahala/tilth` + `release.yml`), so releases need no token. `@plotplot/tilth` was bootstrapped with a one-time manual publish — npm cannot configure trusted publishing for a package that does not exist yet.
 
