@@ -49,7 +49,8 @@ fn is_macro_shaped(word: &str) -> bool {
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn is_annotation(word: &str) -> bool {
+/// Whether `word` is an annotation of Unreal: `UPROPERTY`.
+pub(crate) fn is_annotation(word: &str) -> bool {
     word.starts_with(['U', 'G']) && (STATEMENTS.contains(&word) || INSIDE.contains(&word))
 }
 
