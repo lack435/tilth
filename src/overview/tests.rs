@@ -904,7 +904,7 @@ fn an_empty_folder_has_the_header_alone() {
     assert_eq!(
         fingerprint(tmp.path(), WalkConfig::default(), far_off()).text,
         format!(
-            "[tilth] Unknown project in {} — 0 source files, 0 directories",
+            "[tilth] Unknown project in {} — 0 source files",
             shown::path(tmp.path())
         )
     );
@@ -924,4 +924,19 @@ fn a_count_cut_short_still_names_the_engine() {
         shown::path(tmp.path())
     );
     assert!(overview.text.starts_with(&want), "{overview:?}");
+}
+
+/// The directories are looked for near the top alone, so a tree whose files
+/// all lie deeper has some, and "0 directories" would deny it.
+#[test]
+fn a_tree_with_files_only_deep_down_counts_no_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let deep = tmp.path().join("a/b/c/d");
+    fs::create_dir_all(&deep).unwrap();
+    for name in ["one.py", "two.py"] {
+        fs::write(deep.join(name), "x = 1\n").unwrap();
+    }
+    let text = fingerprint(tmp.path(), WalkConfig::default(), far_off()).text;
+    let header = text.lines().next();
+    assert_eq!(header, Some(&*python_header(tmp.path(), "2 source files")));
 }
