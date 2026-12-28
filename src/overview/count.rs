@@ -94,8 +94,8 @@ pub(super) enum WalkEnd {
     /// It reached its cap with entries left, so the count is a lower bound,
     /// as it is on every run over a tree that large.
     Cap,
-    /// Its deadline passed with entries left, so the count is a lower bound
-    /// a faster run would have raised.
+    /// Its deadline passed with entries left, so what it counted depends on
+    /// how fast it ran.
     Deadline,
 }
 

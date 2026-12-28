@@ -53,7 +53,7 @@ An answer that leaves something out says how much, and how to get it.
 
 An argument that a tool does not know is refused, with the nearest one it does. The names come from the schemas in `src/mcp/tools/definitions.rs`, and a test compares those with what each tool reads.
 
-The instructions every agent receives are in `prompts/`. They open with a short summary of the project (`src/overview/`), which stops after 250 ms and leaves out what it has not finished.
+The instructions every agent receives are in `prompts/`. They open with a short summary of the project (`src/overview/`), which stops after 250 ms and leaves out what it has not finished, the language and the file count among them. In a project outside git they do not mention `ref`.
 
 ## Reading code
 

@@ -839,8 +839,8 @@ fn a_deadline_that_cuts_the_git_line_names_it() {
 
 /// Wherever the deadline falls, the overview names each part it cut:
 /// an earlier deadline cuts every part a later one cut, every part is
-/// cut by some deadline, and a file count cut short reads as a lower
-/// bound.
+/// cut by some deadline, and a file count cut short leaves out both the count
+/// and the language, which differ from run to run then.
 #[test]
 fn every_part_the_deadline_cuts_is_named() {
     let tmp = project_of_every_line();
@@ -859,7 +859,12 @@ fn every_part_the_deadline_cuts_is_named() {
         );
         if overview.cut.contains(&Part::SourceFiles) && !overview.text.is_empty() {
             let header = overview.text.lines().next().unwrap_or_default();
-            assert!(header.contains("+ source"), "{header}");
+            let alone = format!("[tilth] project in {}", shown::path(tmp.path()));
+            assert_eq!(header, alone);
+            assert_eq!(
+                overview.text.contains("engine:"),
+                whole.text.contains("engine:")
+            );
         }
         for part in &overview.cut {
             if !named.contains(part) {
@@ -903,4 +908,20 @@ fn an_empty_folder_has_the_header_alone() {
             shown::path(tmp.path())
         )
     );
+}
+
+/// The engine is told by one file at the top, so a walk that takes all the
+/// time there is does not hide it.
+#[test]
+fn a_count_cut_short_still_names_the_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("Game.uproject"), "{}").unwrap();
+    fs::write(tmp.path().join("a.py"), "x = 1\n").unwrap();
+    let (overview, _) = overview_by(tmp.path(), far_off(), 1);
+    assert!(overview.cut.contains(&Part::SourceFiles), "{overview:?}");
+    let want = format!(
+        "[tilth] project in {}\n  engine: Unreal (Game.uproject)",
+        shown::path(tmp.path())
+    );
+    assert!(overview.text.starts_with(&want), "{overview:?}");
 }

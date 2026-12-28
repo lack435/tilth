@@ -44,12 +44,11 @@ pub const DEADLINE_NOTE: &str = "[tilth] the overview stopped at its deadline";
 /// overview's own lines name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// The header's count of source files, then shown as a lower bound
-    /// (`N+ source files`).
+    /// The header's language and count of source files.
     SourceFiles,
     /// The `dirs:` line and the header's count of directories.
     Dirs,
-    /// The `engine:`, `deps:` and `manifest:` lines.
+    /// The `deps:` and `manifest:` lines.
     Manifest,
     /// The `git:` line.
     Git,
@@ -140,9 +139,8 @@ impl Deadline<'_> {
 /// `root`, which callers pass as an absolute path.
 ///
 /// Every part stops at `deadline`, and [`Overview::cut`] names each part
-/// that had not finished by then: a file count cut short reads as a lower
-/// bound (`N+`), any other part is left out, and a deadline already past
-/// gives an empty text. A part checks the deadline between its steps, so
+/// that had not finished by then and is left out, so what it does say is the
+/// same however fast it ran. A deadline already past gives an empty text. A part checks the deadline between its steps, so
 /// one step that blocks (a slow read or stat) can still run past it.
 ///
 /// A panic gives an empty overview that names no part.
@@ -185,6 +183,8 @@ fn overview_of(
     deadline: Deadline,
     git: impl FnOnce() -> Result<Option<String>, OutOfTime>,
 ) -> Overview {
+    // Looked for before the walk, which may take all the time there is.
+    let unreal = unreal_sign(root);
     // Out of time before the walk began, so there is nothing to describe.
     let Ok(count) = count_sources(root, walk, cap, deadline) else {
         return Overview {
@@ -199,7 +199,6 @@ fn overview_of(
     } else {
         Ok(find_manifest(root).map(|manifest| (manifest, parse_manifest(root, manifest))))
     };
-    let unreal = manifest.as_ref().ok().and_then(|_| unreal_sign(root));
     let members = match &manifest {
         Ok(Some((_, Ok(info)))) => &info.members[..],
         _ => &[],
@@ -222,10 +221,16 @@ fn overview_of(
     let git = kept(&mut cut, Part::Git, git());
     let tests = kept(&mut cut, Part::Tests, test_style(sample, lang, deadline));
 
-    let is_whole = count.end == WalkEnd::Finished;
+    let languages = match count.end {
+        WalkEnd::Finished => Some((primary, "")),
+        WalkEnd::Cap => Some((primary, "+")),
+        // What the walk had come to by then differs from one run to the next,
+        // and may be a corner of the tree in another language.
+        WalkEnd::Deadline => None,
+    };
     let info = manifest.as_ref().and_then(|(_, info)| info.as_ref().ok());
     let lines = [
-        Some(header(root, primary, is_whole, dirs.as_ref().map(Vec::len))),
+        Some(header(root, languages, dirs.as_ref().map(Vec::len))),
         unreal.map(|sign| format!("  engine: Unreal ({})", shown::path(&sign))),
         dirs.and_then(|dirs| dirs_line(&dirs)),
         info.and_then(|info| deps_line(&info.deps)),
@@ -241,21 +246,23 @@ fn overview_of(
     }
 }
 
-/// The first line: the language most files are in, how many are, at least
-/// when the count is not whole, and in how many directories. It names the
+/// The first line: the language most files are in, how many are, with a `+`
+/// where there are more, and in how many directories. `languages` is `None`
+/// where they were not counted, and the line then says neither. It names the
 /// directory it describes, since a reader may work in another one: a worktree,
 /// or a client root elsewhere.
 fn header(
     root: &Path,
-    primary: Option<(Lang, usize)>,
-    is_whole: bool,
+    languages: Option<(Option<(Lang, usize)>, &str)>,
     dirs: Option<usize>,
 ) -> String {
+    let root = shown::path(root);
+    let Some((primary, at_least)) = languages else {
+        return format!("[tilth] project in {root}");
+    };
     let (lang, files) = primary.map_or(("Unknown", 0), |(lang, files)| (spec(lang).display, files));
-    let at_least = if is_whole { "" } else { "+" };
     let mut header = format!(
-        "[tilth] {lang} project in {} — {files}{at_least} source {}",
-        shown::path(root),
+        "[tilth] {lang} project in {root} — {files}{at_least} source {}",
         noun(files, "file", "files")
     );
     if let Some(dirs) = dirs {
