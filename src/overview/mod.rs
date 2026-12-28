@@ -183,14 +183,18 @@ fn overview_of(
     deadline: Deadline,
     git: impl FnOnce() -> Result<Option<String>, OutOfTime>,
 ) -> Overview {
+    // Out of time before the walk began, so there is nothing to describe.
+    let nothing = || Overview {
+        text: String::new(),
+        cut: Part::ALL.to_vec(),
+    };
+    if deadline.passed() {
+        return nothing();
+    }
     // Looked for before the walk, which may take all the time there is.
     let unreal = unreal_sign(root);
-    // Out of time before the walk began, so there is nothing to describe.
     let Ok(count) = count_sources(root, walk, cap, deadline) else {
-        return Overview {
-            text: String::new(),
-            cut: Part::ALL.to_vec(),
-        };
+        return nothing();
     };
     // The manifest lists the members of a workspace, which say where to
     // sample.

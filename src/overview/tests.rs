@@ -917,7 +917,7 @@ fn a_count_cut_short_still_names_the_engine() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("Game.uproject"), "{}").unwrap();
     fs::write(tmp.path().join("a.py"), "x = 1\n").unwrap();
-    let (overview, _) = overview_by(tmp.path(), far_off(), 1);
+    let (overview, _) = overview_by(tmp.path(), far_off(), 2);
     assert!(overview.cut.contains(&Part::SourceFiles), "{overview:?}");
     let want = format!(
         "[tilth] project in {}\n  engine: Unreal (Game.uproject)",

@@ -101,8 +101,8 @@ pub(super) enum WalkEnd {
 
 /// Count the source files under `root` by the walk policy every search
 /// uses. The walk looks at no more than `cap` entries and stops at
-/// `deadline`, so a huge tree stays within the overview's time limit and
-/// its count reads as a lower bound. `Err` when the deadline had passed
+/// `deadline`, so a huge tree stays within the overview's time limit.
+/// [`SourceCount::end`] says which of them ended it. `Err` when the deadline had passed
 /// before the walk began.
 pub(super) fn count_sources(
     root: &Path,

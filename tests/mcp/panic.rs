@@ -96,6 +96,8 @@ fn an_overview_panic_leaves_initialize_answered() {
     let root = parent.path().join("tilth-panic-probe");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"probe\"\n").unwrap();
+    // The instructions are whole only in a git checkout.
+    std::fs::create_dir(root.join(".git")).unwrap();
     with_source(&root);
     let run = Server::at(&root)
         .with_overview()
