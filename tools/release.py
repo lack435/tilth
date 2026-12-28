@@ -1,7 +1,7 @@
 """The mechanical steps of a release, around its review.
 
-    py -3 tools/release.py prepare 0.18.0-lack.3    # raise the version, run the gate, open the pull request
-    py -3 tools/release.py publish 0.18.0-lack.3    # after the merge: tag, wait for the build, check the download
+    py -3 tools/release.py prepare VERSION    # raise the version, run the gate, open the pull request
+    py -3 tools/release.py publish VERSION    # after the merge: tag, wait for the build, check the download
 
 Whether to release is the maintainer's to say; run neither before they have. `prepare` works on a
 branch of its own from origin/main, in this checkout, which must be clean. `publish` refuses a
