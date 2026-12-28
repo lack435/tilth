@@ -546,3 +546,24 @@ fn without_client_roots_the_overview_stays_in_the_instructions() {
     );
     assert!(!run.text(1).contains(OVERVIEW), "{}", run.text(1));
 }
+
+/// Outside git every call with `ref` fails, so nothing asks for one there.
+/// With no project yet, the client may still name one in git.
+#[test]
+fn the_instructions_ask_for_a_ref_only_where_there_may_be_git() {
+    let asks = |dir: &Path| {
+        let run = Server::at(dir).run(&[initialize(false)]);
+        let instructions = run.instructions();
+        assert!(instructions.contains("DO NOT use Bash(git diff)"));
+        assert!(instructions.ends_with("shown in expanded search results."));
+        instructions.contains("pass ref:")
+    };
+    let dir = tempfile::tempdir().unwrap();
+    assert!(asks(dir.path()), "no project");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+    assert!(!asks(&project), "a project outside git");
+    std::fs::create_dir(project.join(".git")).unwrap();
+    assert!(asks(&project.join("src")), "below a git checkout");
+}

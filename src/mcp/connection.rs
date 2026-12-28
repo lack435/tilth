@@ -14,7 +14,7 @@ use super::message::{Request, Response, write_line};
 use super::roots::{RootsRequests, launch_root, offered_roots, readable_dir};
 use super::tools::tool_definitions;
 use crate::config::Config;
-use crate::scope::{ServerRoot, home, in_a_checkout};
+use crate::scope::{ServerRoot, home, in_a_checkout, is_in_git};
 use crate::{diag, overview};
 
 /// One MCP connection: what the server holds between the messages it reads.
@@ -159,11 +159,14 @@ impl<W: Write> Connection<W> {
             && !self.scope_is_explicit
             && req.params["capabilities"].get("roots").is_some();
         self.client_roots |= asks;
+        // With no project yet, the client may still name one in git.
+        let in_git = self.described.as_deref().is_none_or(is_in_git);
+        let overview = self.overview();
         let about = json!({
             "protocolVersion": "2024-11-05",
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "tilth", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": instructions(self.services.edit_mode, self.overview().as_deref()),
+            "instructions": instructions(self.services.edit_mode, in_git, overview.as_deref()),
         });
         self.send(&Response::result(req.id, about))?;
         if asks {

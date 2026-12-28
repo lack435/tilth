@@ -511,10 +511,18 @@ pub(crate) fn wide(dir: &Path) -> Option<Wide> {
 /// `dir` and `home` are canonical.
 pub(crate) fn in_a_checkout(dir: &Path, home: Option<&Path>) -> bool {
     let bounds = |d: &Path| Wide::of(d, home).is_none();
-    dir.ancestors()
-        .any(|d| bounds(d) && d.join(".git").exists())
+    dir.ancestors().any(|d| bounds(d) && holds_git(d))
         || tilth_core::program::lang::package_root(dir).is_some_and(bounds)
         || bounds(dir) && (is_perforce(dir) || unreal_sign(dir).is_some())
+}
+
+/// Whether `dir` is in a git work tree, by the look of its folders.
+pub(crate) fn is_in_git(dir: &Path) -> bool {
+    dir.ancestors().any(holds_git)
+}
+
+fn holds_git(dir: &Path) -> bool {
+    dir.join(".git").exists()
 }
 
 /// Whether `dir` holds a file that Perforce users keep at the top of a

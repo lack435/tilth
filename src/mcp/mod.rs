@@ -33,12 +33,22 @@ use connection::Connection;
 const SERVER_INSTRUCTIONS: &str = include_str!("../../prompts/mcp-base.md");
 const EDIT_MODE_EXTRA: &str = include_str!("../../prompts/mcp-edit.md");
 
+/// The line of [`SERVER_INSTRUCTIONS`] that is about git's commits.
+const REF_LINE: &str = "To read, search or list another branch or commit, pass ref: \
+    tilth_read(path: \"src/a.rs\", ref: \"origin/main\"). DO NOT use Bash(git show/git grep).\n";
+
 /// What an agent reads of the server at the start of a session, opened by
-/// `overview` when there is one.
-fn instructions(edit_mode: bool, overview: Option<&str>) -> String {
+/// `overview` when there is one. In a project outside git, where `ref` always
+/// fails, it does not ask for one.
+fn instructions(edit_mode: bool, in_git: bool, overview: Option<&str>) -> String {
     let overview = overview.map_or_else(String::new, |overview| format!("{overview}\n\n"));
     let extra = if edit_mode { EDIT_MODE_EXTRA } else { "" };
-    format!("{overview}{SERVER_INSTRUCTIONS}{extra}")
+    let base = if in_git {
+        SERVER_INSTRUCTIONS.to_owned()
+    } else {
+        SERVER_INSTRUCTIONS.replace(REF_LINE, "")
+    };
+    format!("{overview}{base}{extra}")
 }
 
 /// MCP server over stdio, run with `config`. When `edit_mode` is true,
@@ -147,6 +157,7 @@ mod tests {
         assert!(
             SERVER_INSTRUCTIONS.contains("DO NOT use Bash(git diff) or Bash(git log --patch).")
         );
+        assert!(SERVER_INSTRUCTIONS.contains(REF_LINE));
         assert!(
             !SERVER_INSTRUCTIONS.contains("expand (default 2)"),
             "per-tool parameter manuals belong in the tool schemas, not the instructions field"
