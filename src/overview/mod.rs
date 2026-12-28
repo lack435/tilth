@@ -251,10 +251,10 @@ fn overview_of(
 }
 
 /// The first line: the language most files are in, how many are, with a `+`
-/// where there are more, and in how many directories. `languages` is `None`
-/// where they were not counted, and the line then says neither. It names the
-/// directory it describes, since a reader may work in another one: a worktree,
-/// or a client root elsewhere.
+/// where there are more, and how many directories the `dirs:` line is of, if
+/// any. `languages` is `None` where they were not counted, and the line then
+/// says neither. It names the directory it describes, since a reader may work
+/// in another one: a worktree, or a client root elsewhere.
 fn header(
     root: &Path,
     languages: Option<(Option<(Lang, usize)>, &str)>,
@@ -269,7 +269,8 @@ fn header(
         "[tilth] {lang} project in {root} — {files}{at_least} source {}",
         noun(files, "file", "files")
     );
-    if let Some(dirs) = dirs {
+    // Only folders near the top are looked at, so none there does not mean none.
+    if let Some(dirs) = dirs.filter(|&dirs| dirs > 0) {
         let _ = write!(
             header,
             ", {dirs} {}",
